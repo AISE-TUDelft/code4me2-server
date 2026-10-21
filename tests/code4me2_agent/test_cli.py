@@ -16,3 +16,17 @@ def test_resolve_agent_command_checks_the_full_console_script_name():
         "unavailable-launcher",
         "code4me2-agent",
     ]
+
+
+def test_the_package_runs_as_a_module():
+    # The Windows runtime launches the agent as ``python -m code4me2_agent``.
+    import subprocess
+    import sys
+
+    from code4me2_agent.cli import _runtime_version
+
+    result = subprocess.run(
+        [sys.executable, "-m", "code4me2_agent", "--version"], capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == _runtime_version()

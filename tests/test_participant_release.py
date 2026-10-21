@@ -25,6 +25,7 @@ from research.study.agents.participant_release import (
     file_sha256,
     load_prepared,
     prepare,
+    runtime_launch_command,
     write_json,
 )
 
@@ -409,3 +410,93 @@ def test_recipe_rejects_a_credential_binding_on_argv(tmp_path):
     with pytest.raises(ValueError) as error:
         ParticipantRecipe.model_validate(document)
     assert "world-readable" in str(error.value) or "env transport" in str(error.value)
+
+
+def _embedded_windows_builder():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "packaging" / "build_embedded_windows.py"
+    spec = importlib.util.spec_from_file_location("build_embedded_windows", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_runtime_launch_command_uses_the_embedded_runtime_descriptor(tmp_path):
+    builder = _embedded_windows_builder()
+    executable = tmp_path / "code4me2-agent.exe"
+    executable.write_bytes(b"")
+    assert runtime_launch_command(executable) == [str(executable)]
+
+    (tmp_path / builder.LAUNCH_DESCRIPTOR).write_text(json.dumps(builder.launch_descriptor("code4me2_agent")))
+
+    assert runtime_launch_command(executable) == [str(executable), "-I", "-B", "-X", "utf8", "-m", "code4me2_agent"]
+
+
+@pytest.mark.parametrize(
+    "document",
+    [[], {"schema_version": 2, "args": ["-I"]}, {"schema_version": 1, "args": []},
+     {"schema_version": 1, "args": [""]}, {"schema_version": 1, "args": "-I"}],
+)
+def test_runtime_launch_command_rejects_a_malformed_descriptor(tmp_path, document):
+    executable = tmp_path / "code4me2-agent.exe"
+    executable.write_bytes(b"")
+    (tmp_path / "code4me-launch.json").write_text(json.dumps(document))
+
+    with pytest.raises(ValueError):
+        runtime_launch_command(executable)
+
+
+def test_embedded_runtime_import_path_lists_the_zip_the_lib_dir_and_pth_paths():
+    builder = _embedded_windows_builder()
+
+    assert builder.pth_text("python313", ["lib\\win32"]).splitlines() == [
+        "python313.zip", ".", "lib", "lib.zip", "lib\\win32", "import site",
+    ]
+    assert builder.EMBED_URL.endswith(f"python-{builder.EMBED_VERSION}-embed-amd64.zip")
+
+
+def test_embedded_layout_zips_pure_packages_and_keeps_the_rest_sourceless_on_disk(tmp_path):
+    builder = _embedded_windows_builder()
+    site = tmp_path / "work" / "site"
+    files = {
+        "pure_pkg/__init__.py": "VALUE = 1\n",
+        "pure_pkg/deep/__init__.py": "from pure_pkg import VALUE\n",
+        "pure_pkg-1.0.dist-info/METADATA": "Name: pure-pkg\n",
+        "single.py": "NAME = 'single'\n",
+        "native_pkg/__init__.py": "",
+        "native_pkg/_ext.pyd": "not really a module",
+        "ns_pkg/mod.py": "X = 2\n",
+        "own_pkg/__init__.py": "import json, pathlib\nDATA = json.loads((pathlib.Path(__file__).parent / 'data.json').read_text())\n",
+        "own_pkg/data.json": '{"ok": true}',
+        "win32/win32api.pyd": "stub",
+        "win32/lib/pywintypes.py": "",
+        "pywin32_system32/pywintypes313.dll": "stub",
+        "pywin32.pth": "# comment\nwin32\nwin32/lib\nimport pywin32_bootstrap\n",
+        "bin/tool.exe": "launcher",
+    }
+    for name, text in files.items():
+        (site / name).parent.mkdir(parents=True, exist_ok=True)
+        (site / name).write_text(text)
+    output = tmp_path / "out"
+    output.mkdir()
+
+    extra_paths = builder.layout_site(site, output, {"own_pkg"})
+
+    assert extra_paths == ["lib\\win32", "lib\\win32\\lib"]
+    names = set(zipfile.ZipFile(output / "lib.zip").namelist())
+    assert {"pure_pkg/__init__.pyc", "pure_pkg/deep/__init__.pyc", "single.pyc", "pure_pkg-1.0.dist-info/METADATA"} <= names
+    assert not any(name.endswith(".py") for name in names)
+    lib = output / "lib"
+    assert sorted(p.name for p in lib.iterdir()) == ["native_pkg", "ns_pkg", "own_pkg", "pywin32_system32", "win32"]
+    assert not list(lib.rglob("*.py")) and not list(lib.rglob("__pycache__"))
+    assert (lib / "native_pkg" / "_ext.pyd").is_file() and (output / "pywintypes313.dll").is_file()
+    imported = subprocess.run(
+        [sys.executable, "-I", "-c",
+         "import sys; sys.path[:0] = sys.argv[1:]; import pure_pkg.deep, single, ns_pkg.mod, own_pkg; "
+         "print(pure_pkg.deep.VALUE, single.NAME, ns_pkg.mod.X, own_pkg.DATA['ok'])",
+         str(lib), str(output / "lib.zip")],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert imported.stdout.split() == ["1", "single", "2", "True"], imported.stderr

@@ -61,6 +61,29 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+#: Optional file next to the runtime executable listing the arguments that go
+#: before the agent's own (the Windows runtime is a renamed signed python.exe).
+LAUNCH_DESCRIPTOR = "code4me-launch.json"
+
+
+def runtime_launch_command(executable: Path) -> list[str]:
+    """The argv prefix that starts a packaged runtime, as the plugin builds it."""
+    descriptor = executable.parent / LAUNCH_DESCRIPTOR
+    if not descriptor.is_file():
+        return [str(executable)]
+    document = json.loads(descriptor.read_text(encoding="utf-8"))
+    args = document.get("args") if isinstance(document, dict) else None
+    if (
+        not isinstance(document, dict)
+        or document.get("schema_version") != 1
+        or not isinstance(args, list)
+        or not 0 < len(args) <= 16
+        or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in args)
+    ):
+        raise ValueError(f"{descriptor} must declare schema_version 1 and 1-16 non-empty string args")
+    return [str(executable), *args]
+
+
 def canonical_platform(value: str) -> str:
     """Normalise ``os-arch`` to the single canonical spelling (``arm64``/``x64``).
 
@@ -405,14 +428,15 @@ def main() -> None:
             executable = "code4me2-agent.exe" if target.startswith("windows") else "code4me2-agent"
             binary = (extracted / executable).resolve()
             binary.chmod(0o755)
-            version = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            command = runtime_launch_command(binary)
+            version = subprocess.run([*command, "--version"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
             if version != args.version:
                 raise ValueError("packaged executable version does not match the release")
-            checked = subprocess.run([str(binary), "--self-check"], check=True, capture_output=True, text=True, timeout=60)
+            checked = subprocess.run([*command, "--self-check"], check=True, capture_output=True, text=True, timeout=60)
             if json.loads(checked.stdout).get("status") != "ok":
                 raise ValueError("packaged self-check failed")
             request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "code4me-release-test", "version": "1"}}}) + "\n"
-            process = subprocess.Popen([str(binary), "--managed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=extracted)
+            process = subprocess.Popen([*command, "--managed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=extracted)
             try:
                 stdout, stderr = process.communicate(request, timeout=60)
             except subprocess.TimeoutExpired:

@@ -116,7 +116,33 @@ jobs:
           python -m pip install -r packaging/requirements-test.lock
           python -m pytest -q tests/code4me2_agent tests/test_participant_release.py
       - name: Build one-folder bundle
+        if: matrix.platform != 'windows-x64'
         run: python -m PyInstaller --clean --noconfirm packaging/code4me2-agent.spec
+      # Windows Smart App Control blocks the unsigned PyInstaller executable, so
+      # Windows starts the agent through the PSF-signed embeddable python.exe
+      # (renamed code4me2-agent.exe) with the locked wheels left byte-identical.
+      - name: Assemble embedded-Python bundle
+        if: matrix.platform == 'windows-x64'
+        shell: bash
+        run: >-
+          python packaging/build_embedded_windows.py --output dist/code4me2-agent
+          --exe-name code4me2-agent.exe --module code4me2_agent
+          --requirements packaging/requirements-runtime.lock
+          --requirements packaging/requirements-runtime-windows.txt
+          --install . --keep-on-disk code4me2_agent
+      - name: Check the Windows launcher signature
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path dist\code4me2-agent).Path
+          Get-ChildItem $root -Recurse -File | Where-Object Extension -In '.exe', '.dll', '.pyd' | ForEach-Object {
+            $signature = Get-AuthenticodeSignature $_.FullName
+            [pscustomobject]@{ Status = $signature.Status; File = $_.FullName.Substring($root.Length + 1); Signer = $signature.SignerCertificate.Subject }
+          } | Sort-Object Status, File | Format-Table -AutoSize | Out-String -Width 400 | Write-Output
+          $launcher = Get-AuthenticodeSignature (Join-Path $root 'code4me2-agent.exe')
+          if ($launcher.Status -ne 'Valid' -or $launcher.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
+            throw "code4me2-agent.exe is not the PSF-signed python.exe ($($launcher.Status))"
+          }
       # Signing is opt-in. The plugin downloads, verifies (SHA-256 pinned by the
       # study server) and launches these archives itself, so neither Gatekeeper
       # nor SmartScreen assesses them; signing mainly helps on Windows hosts with
@@ -184,7 +210,10 @@ jobs:
           $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
             Where-Object FullName -Match '\\x64\\signtool.exe$' | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signTool) { throw "signtool.exe was not found" }
-          Get-ChildItem dist\code4me2-agent -Recurse -File | Where-Object Extension -In '.exe', '.dll' | ForEach-Object {
+          # Already-signed files (the PSF interpreter, Microsoft runtime DLLs) keep their signature.
+          Get-ChildItem dist\code4me2-agent -Recurse -File | Where-Object {
+            $_.Extension -in '.exe', '.dll', '.pyd' -and (Get-AuthenticodeSignature $_.FullName).Status -eq 'NotSigned'
+          } | ForEach-Object {
             & $signTool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /sha1 $certificate.Thumbprint $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "Signing failed for $($_.FullName)" }
           }
