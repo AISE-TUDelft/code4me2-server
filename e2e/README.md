@@ -396,10 +396,11 @@ paths first.
 `.github/workflows/windows-chain.yml` runs it on `macos-15` and `ubuntu-24.04`
 without a policy, and on Windows in two legs after a `build-windows` job that only
 builds the inputs. Each Windows leg first runs the chain **without any policy**
-(functional proof). Then `chain/provenance.py` checks that every shipped PE file is
-Authenticode-signed with a current certificate, or byte-identical to a file in the
-exact PyPI wheels the lock files name or in the SHA-256-pinned python.org embeddable
-package (both downloaded before anything is enforced). Then:
+(functional proof). Then `chain/provenance.py` checks that the two launchers (the
+renamed python.exe) are validly PSF-signed and that every other shipped PE file is
+byte-identical to a file in the exact PyPI wheels the lock files name or in the
+SHA-256-pinned python.org embeddable package (both downloaded before anything is
+enforced), or else validly signed. Then:
 
 - `windows-arm64-sac` (`windows-11-arm`, a Windows 11 client): switches **real Smart
   App Control** on in place (`chain/controls.py sac on`, which waits for the 3099
@@ -410,7 +411,11 @@ package (both downloaded before anything is enforced). Then:
   comes into force unevenly, so up to four fresh rounds run (all recorded) until one
   bites; then the positive controls, the chain and the CodeIntegrity events count, and
   a final round after the chat must still bite. If no round bites, the leg falls back
-  to the custom policy below.
+  to the custom policy below. In that chat the runner's own Git for Windows is only
+  reported (`--third-party-tools report`): real SAC judges it by its own reputation
+  and blocked its `clangarm64` DLLs in one run, a SPEC non-goal. Microsoft-signed
+  `where.exe`, the cmd shim, `.\tool.bat` and `ping` still gate, and every other chat
+  gates on Git too.
 - `windows-x64-custom` (`windows-2025`): a custom policy from the inbox
   `SmartAppControl.xml` (`chain/appcontrol.ps1 enable`; template provenance in
   `chain/policy/PROVENANCE.md`). The runner images ship Defender's cloud-delivered
@@ -419,13 +424,15 @@ package (both downloaded before anything is enforced). Then:
   when cloud protection is on: then it is the cloud-reputation claim (controls, the
   chain, no 3077); otherwise it only records. Stage *pinned wheels*
   (`appcontrol.ps1 pin`: a new base policy without ISG plus a supplemental policy with
-  hash rules) always gates. Only files that are unsigned, or signed with an expired
-  certificate, get a hash rule, and only when they are byte-identical to the locked
-  PyPI wheels or the SHA-256-pinned python.org embeddable package. The template's
-  "Revoked Expired As Unsigned" treats python.org's `libffi-8.dll` (PSF certificate
-  valid until 2025-01-15) as unsigned. The stage proves the PSF-signed launcher is
-  trusted by its signature, nothing else unsigned ships, and the whole chat works
-  under enforcement; it does not prove those files' cloud reputation.
+  hash rules) always gates. Every shipped file proven byte-identical to the locked
+  PyPI wheels or the SHA-256-pinned python.org embeddable package gets a hash rule,
+  except the two launchers, which must pass on their PSF signature (the same bytes
+  without it are a negative control). A signature alone is not always enough without
+  ISG: python.org's `libffi-8.dll` (timestamped PSF signature, certificate valid
+  until 2025-01-15) was refused. The stage proves the launchers are trusted by their
+  signature, nothing else ships but unmodified wheel and python.org files, and the
+  whole chat works under enforcement; it does not prove those files' cloud
+  reputation.
 
 Positive controls (`controls.py positive`) require the runtime self-check (code `ok`)
 and every native file the runtime (its self-check list) and the proxy import, or that
