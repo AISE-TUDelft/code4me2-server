@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import shutil
 import struct
 import sys
@@ -292,13 +293,326 @@ class ProbeTest(unittest.TestCase):
         self.assertEqual(document["mode"], "import")
 
 
+GITHUB_HOSTED = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+
+
+class EphemeralRunnerGuardTest(unittest.TestCase):
+    """`sac on|off` must never switch Smart App Control on somebody's own PC."""
+
+    def run_sac(self, action, environ, *extra):
+        from unittest import mock
+
+        clean = {key: value for key, value in os.environ.items() if key not in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT")}
+        document = {"action": action, "at": controls.utc_now(), "state_before": 0, "state_after": 1, "ok": True,
+                    "policies_before": [], "policies_after": [], "active_before": False, "active_after": True,
+                    "activation": {"seen": True, "time": "t"}}
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.dict(os.environ, {**clean, **environ}, clear=True), \
+                mock.patch.object(controls, "sac_switch", return_value=document) as switch, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code = controls.main(["sac", action, "--out", str(Path(temporary) / "switch.json"), *extra])
+        return code, switch, stderr.getvalue()
+
+    def test_only_an_ephemeral_github_hosted_runner_counts(self):
+        self.assertTrue(controls.ephemeral_runner(GITHUB_HOSTED))
+        for environ in ({}, {"GITHUB_ACTIONS": "true"}, {"RUNNER_ENVIRONMENT": "github-hosted"},
+                        {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+                        {"GITHUB_ACTIONS": "false", "RUNNER_ENVIRONMENT": "github-hosted"}):
+            with self.subTest(environ=environ):
+                self.assertFalse(controls.ephemeral_runner(environ))
+                self.assertIn("REFUSED", controls.refusal("sac on", False, environ))
+                self.assertIsNone(controls.refusal("sac on", True, environ))
+        self.assertIsNone(controls.refusal("sac off", False, GITHUB_HOSTED))
+
+    def test_the_switch_refuses_outside_a_runner_and_never_touches_the_machine(self):
+        for action in ("on", "off"):
+            for environ in ({}, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}):
+                with self.subTest(action=action, environ=environ):
+                    code, switch, stderr = self.run_sac(action, environ)
+                    self.assertEqual(code, 3)
+                    switch.assert_not_called()
+                    self.assertIn(controls.THROWAWAY_VM_FLAG, stderr)
+
+    def test_the_switch_runs_on_a_runner_or_with_the_loud_override(self):
+        code, switch, _ = self.run_sac("on", GITHUB_HOSTED)
+        self.assertEqual(code, 0)
+        switch.assert_called_once_with("on")
+        code, switch, stderr = self.run_sac("off", {}, controls.THROWAWAY_VM_FLAG)
+        self.assertEqual(code, 0)
+        switch.assert_called_once_with("off")
+        self.assertIn("WARNING", stderr)
+
+    def test_status_only_reads_and_is_never_refused(self):
+        code, switch, _ = self.run_sac("status", {})
+        self.assertEqual(code, 0)
+        switch.assert_called_once_with("status")
+
+    def test_the_switch_exports_what_it_saw(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "output"
+            code, _, _ = self.run_sac("on", {**GITHUB_HOSTED, "GITHUB_OUTPUT": str(output)}, "--github-output")
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8").splitlines(),
+                             ["active_after=true", "activation_seen=true"])
+
+
+VERSION = "0.0.8-rc.1"
+OK_SELF_CHECK = f"print('{{\"status\": \"ok\", \"code\": \"ok\", \"runtime_version\": \"{VERSION}\"}}')\n"
+
+
+class PrepareTest(unittest.TestCase):
+    """The study's Prepare path: argv, stdin closed, the plugin's bounds and verdict, wall-clock durations."""
+
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.temp, True)
+
+    def script(self, name, body):
+        path = self.temp / name
+        path.write_text("import json, sys, time\n" + body, encoding="utf-8")
+        return [sys.executable, "-I", str(path)]
+
+    def check(self, runtime, proxy=None, *, windows=False, ceiling=30, expected_version=VERSION):
+        proxy = proxy or self.script("proxy.py", "pass\n")
+        return controls.prepare_checks(runtime, proxy, windows=windows, expected_version=expected_version,
+                                       ceiling=ceiling)
+
+    def test_the_bounds_are_the_plugins(self):
+        # ManagedRuntimeInstaller.selfCheckTimeoutMs / ProcessProxyPreflight.defaultTimeoutMs.
+        self.assertEqual(controls.SELF_CHECK_BOUND_SECONDS, {True: 60.0, False: 20.0})
+        self.assertEqual(controls.PREFLIGHT_BOUND_SECONDS, {True: 60.0, False: 30.0})
+        plugin = E2E.parent.parent / "code4me2" / "src" / "main" / "kotlin" / "me" / "code4me"
+        installer = plugin / "services" / "agent" / "ManagedRuntimeInstaller.kt"
+        preflight = plugin / "research" / "proxy" / "ProxyPreflight.kt"
+        if not installer.is_file() or not preflight.is_file():
+            self.skipTest("the plugin repository is not checked out beside this one")
+        self.assertIn("fun selfCheckTimeoutMs(windows: Boolean): Long = if (windows) 60_000L else 20_000L",
+                      installer.read_text(encoding="utf-8"))
+        text = preflight.read_text(encoding="utf-8")
+        self.assertIn("fun defaultTimeoutMs(windows: Boolean): Long = if (windows) 60_000L else 30_000L", text)
+        self.assertIn('const val HELP_FLAG: String = "--help"', text)
+
+    def test_both_commands_run_with_stdin_closed_and_their_flags(self):
+        # A child that waits for stdin would hang here if stdin were inherited or left open.
+        runtime = self.script("runtime.py", "data = sys.stdin.read()\n"
+                                            "print('warning first')\n"
+                                            "print(json.dumps({'status': 'ok', 'code': 'ok', 'argv': sys.argv[1:], "
+                                            f"'stdin': len(data), 'runtime_version': '{VERSION}'}}))\n")
+        proxy = self.script("proxy.py", "data = sys.stdin.read()\n"
+                                        "sys.stderr.write('stderr is merged %d %s\\n' % (len(data), sys.argv[1:]))\n")
+        result = self.check([*runtime, "--from-descriptor"], proxy, windows=True, ceiling=60)
+        check, preflight = result["self_check"], result["proxy_preflight"]
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(check["document"]["argv"], ["--from-descriptor", "--self-check"])
+        self.assertEqual(check["document"]["stdin"], 0)
+        self.assertEqual(check["argv"][-1], "--self-check")
+        self.assertEqual((check["runtime_version"], check["expected_version"], check["failure"]), (VERSION, VERSION, None))
+        self.assertEqual(preflight["argv"][-1], "--help")
+        self.assertIn("stderr is merged 0 ['--help']", preflight["output_tail"])
+        self.assertEqual((check["bound_seconds"], preflight["bound_seconds"]), (60.0, 60.0))
+        self.assertIsInstance(check["seconds"], float)
+        self.assertLess(check["seconds"], 60)
+        posix = self.check(runtime, proxy, windows=False, ceiling=60)
+        self.assertEqual((posix["self_check"]["bound_seconds"], posix["proxy_preflight"]["bound_seconds"]),
+                         (20.0, 30.0))
+
+    def test_slower_than_the_plugins_bound_fails_with_its_real_duration(self):
+        from unittest import mock
+
+        runtime = self.script("runtime.py", OK_SELF_CHECK)
+        bounds = {True: 0.0, False: 0.0}
+        with mock.patch.dict(controls.SELF_CHECK_BOUND_SECONDS, bounds):
+            result = self.check(runtime, windows=True, ceiling=60)
+        check = result["self_check"]
+        self.assertFalse(result["ok"])
+        self.assertFalse(check["ok"])
+        self.assertEqual((check["outcome"], check["exit"]), ("exit", 0))  # it finished, only too late
+        self.assertTrue(check["over_bound"])
+        self.assertEqual(check["failure"], controls.SELF_CHECK_TIMED_OUT)  # the plugin would have killed it
+        self.assertTrue(result["proxy_preflight"]["ok"])
+        lines = controls.prepare_lines(result)
+        self.assertTrue(any(line.startswith("::error::runtime self-check") and "Prepare would have killed it" in line
+                            for line in lines), lines)
+        self.assertTrue(any(line.startswith("(informational) ") for line in controls.prepare_lines(result, True)))
+
+    def test_a_hang_is_cut_at_the_ceiling_and_fails(self):
+        from unittest import mock
+
+        runtime = self.script("runtime.py", "time.sleep(30)\n")
+        with mock.patch.dict(controls.SELF_CHECK_BOUND_SECONDS, {False: 1.5}):
+            result = self.check(runtime, ceiling=0.5)
+        check = result["self_check"]
+        self.assertEqual(check["ceiling_seconds"], 1.5)  # never below the plugin's own bound
+        self.assertEqual(check["outcome"], "timeout")
+        self.assertTrue(check["over_bound"] or check["seconds"] >= 1.5)
+        self.assertEqual(check["failure"], controls.SELF_CHECK_TIMED_OUT)
+        self.assertFalse(result["ok"])
+
+    def test_failures_the_plugin_refuses(self):
+        blocked = self.script("blocked.py", "print('{\"status\": \"failed\", \"code\": \"application_control_blocked\"}')\n")
+        failing = self.script("failing.py", "sys.exit(3)\n")
+        ok_runtime = self.script("runtime.py", OK_SELF_CHECK)
+        ok_proxy = self.script("proxy.py", "pass\n")
+        result = self.check(blocked, ok_proxy)
+        self.assertTrue(result["self_check"]["application_control"])
+        self.assertEqual(result["self_check"]["failure"], controls.SELF_CHECK_BLOCKED)
+        self.assertFalse(result["ok"])
+        result = self.check(ok_runtime, failing)
+        self.assertTrue(result["self_check"]["ok"], result)
+        self.assertEqual(result["proxy_preflight"]["exit"], 3)
+        self.assertFalse(result["proxy_preflight"]["ok"])
+        missing = self.check([str(self.temp / "missing.exe")], ok_proxy)
+        self.assertEqual(missing["self_check"]["outcome"], "error")
+        self.assertIn("could not start", missing["self_check"]["failure"])
+        self.assertFalse(missing["ok"])
+
+    def test_a_self_check_of_another_version_or_without_a_result_fails_as_in_the_plugin(self):
+        # PackagedAgentInstaller.validate passes the release's version: selfCheckVerdict then needs a
+        # result whose runtime_version equals it, or every participant's Prepare fails.
+        other = self.script("other.py", "print(json.dumps({'status': 'ok', 'code': 'ok', 'runtime_version': '0.0.7'}))\n")
+        result = self.check(other)
+        self.assertEqual((result["self_check"]["exit"], result["self_check"]["runtime_version"]), (0, "0.0.7"))
+        self.assertEqual(result["self_check"]["failure"], controls.SELF_CHECK_VERSION_MISMATCH)
+        self.assertFalse(result["self_check"]["ok"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("does not match the study release" in line and line.startswith("::error::")
+                            for line in controls.prepare_lines(result)))
+        for name, body in (("silent.py", "pass\n"), ("prose.py", "print('all good, no JSON here')\n"),
+                           ("unversioned.py", "print(json.dumps({'status': 'ok', 'code': 'ok'}))\n")):
+            with self.subTest(name=name):
+                result = self.check(self.script(name, body))
+                self.assertEqual(result["self_check"]["exit"], 0)
+                expected = controls.SELF_CHECK_VERSION_MISMATCH if name == "unversioned.py" else controls.SELF_CHECK_NO_RESULT
+                self.assertEqual(result["self_check"]["failure"], expected)
+                self.assertFalse(result["ok"])
+        with self.assertRaises(ValueError):
+            self.check(self.script("runtime.py", OK_SELF_CHECK), expected_version="")
+
+    def test_the_verdict_mirrors_self_check_verdict(self):
+        verdict = controls.self_check_verdict
+        ok = json.dumps({"code": "ok", "runtime_version": VERSION})
+        self.assertIsNone(verdict(0, ok, "", VERSION))
+        self.assertIsNone(verdict(0, "warning\n" + ok + "\n", "noise", VERSION))
+        self.assertIsNone(verdict(0, "no json", "", None))  # the non-study path checks no version
+        self.assertEqual(verdict(0, json.dumps({"code": "application_control_blocked"}), "", VERSION),
+                         controls.SELF_CHECK_BLOCKED)
+        for text in ("DLL load failed while importing _rust: An Application Control policy has blocked this file.",
+                     "OSError: [WinError 4551] x", "DLL load failed with error code 4556 while importing jiter"):
+            with self.subTest(text=text):
+                self.assertEqual(verdict(1, "", text, VERSION), controls.SELF_CHECK_BLOCKED)
+                self.assertEqual(verdict(0, ok, text, VERSION), None)  # text only counts on a failed exit
+        self.assertTrue(verdict(2, "", "Traceback: boom", VERSION).startswith(
+            "The bundled Code4Me runtime self-check failed: Traceback: boom"))
+        self.assertEqual(verdict(0, json.dumps({"runtime_version": 8}), "", "8"), controls.SELF_CHECK_VERSION_MISMATCH)
+
+    def test_the_self_check_result_is_found_as_the_plugin_finds_it(self):
+        self.assertEqual(controls.self_check_result('{"code": "ok"}'), {"code": "ok"})
+        self.assertEqual(controls.self_check_result('warn\n{"code": "a"}\n{"code": "b"}\ntrailing'), {"code": "b"})
+        self.assertIsNone(controls.self_check_result("no json at all"))
+
+    def test_the_plugin_verdict_texts_are_the_plugins(self):
+        installer = (E2E.parent.parent / "code4me2" / "src" / "main" / "kotlin" / "me" / "code4me" / "services" / "agent"
+                     / "ManagedRuntimeInstaller.kt")
+        if not installer.is_file():
+            self.skipTest("the plugin repository is not checked out beside this one")
+        text = installer.read_text(encoding="utf-8")
+        for message in (controls.SELF_CHECK_TIMED_OUT, controls.SELF_CHECK_NO_RESULT,
+                        controls.SELF_CHECK_VERSION_MISMATCH):
+            self.assertIn(f'"{message}"', text)
+        self.assertIn('if (version != expectedVersion) "The installed agent version does not match', text)
+
+    def test_prepare_resolves_the_commands_on_any_os(self):
+        from chain import launch
+
+        os_name, arch = launch.host_os(), launch.host_arch()
+        runtime = self.temp / "runtime"
+        runtime.mkdir()
+        executable = runtime / launch.agent_executable_name(os_name)
+        executable.write_bytes(b"agent")
+        (runtime / launch.LAUNCH_DESCRIPTOR).write_text(json.dumps({"schema_version": 1, "args": ["-I", "main.py"]}),
+                                                         encoding="utf-8")
+        proxy = self.temp / "proxy"
+        platform_id = launch.proxy_platform_candidates(os_name, arch)[0]
+        entry = f"platforms/{platform_id}/{launch.proxy_executable_name(os_name)}"
+        (proxy / entry).parent.mkdir(parents=True)
+        (proxy / entry).write_bytes(b"proxy")
+        p_os, p_arch = platform_id.split("-", 1)
+        (proxy / launch.PROXY_MANIFEST).write_text(json.dumps({
+            "schema_version": launch.SUPPORTED_MANIFEST_SCHEMA,
+            "platforms": [{"os": p_os, "arch": p_arch, "entrypoint": [entry, "--flag"], "self_contained": True,
+                           "files": [{"path": entry, "size": 5, "sha256": launch.sha256_file(proxy / entry)}]}]}),
+            encoding="utf-8")
+        runtime_argv, proxy_argv = controls.prepare_argvs(runtime, proxy)
+        self.assertEqual(runtime_argv, [str(executable), "-I", "main.py"])
+        self.assertEqual(proxy_argv, [str(proxy / entry), "--flag"])
+        with self.assertRaises(SystemExit):
+            controls.prepare_argvs(self.temp / "empty", proxy)
+
+    def test_the_cli_writes_the_report_and_gates(self):
+        from unittest import mock
+
+        verdict = {"at": "t", "windows": True, "ok": False,
+                   "self_check": {"ok": False, "seconds": 75.2, "bound_seconds": 60.0, "over_bound": True,
+                                  "outcome": "exit", "exit": 0, "expected_version": VERSION,
+                                  "runtime_version": VERSION},
+                   "proxy_preflight": {"ok": True, "seconds": 3.1, "bound_seconds": 60.0, "outcome": "exit", "exit": 0}}
+        out = self.temp / "prepare.json"
+        argv = ["prepare", "--runtime-root", "r", "--proxy-root", "p", "--expected-version", VERSION, "--out", str(out)]
+        with mock.patch.object(controls, "prepare_argvs", return_value=(["rt"], ["px"])), \
+                mock.patch.object(controls, "prepare_checks", return_value=verdict) as checks, \
+                contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(controls.main(argv), 1)
+            self.assertEqual(checks.call_args.kwargs["expected_version"], VERSION)
+            self.assertEqual(controls.main(argv + ["--informational"]), 0)
+            # An unset CHAIN_RUNTIME_VERSION reaches it as "": refused, never "check no version".
+            checks.reset_mock()
+            unset = ["prepare", "--runtime-root", "r", "--proxy-root", "p", "--expected-version", "", "--out", str(out)]
+            self.assertEqual(controls.main(unset), 2)
+            self.assertEqual(controls.main(unset + ["--informational"]), 2)
+            checks.assert_not_called()
+        self.assertIn("75.2 s wall-clock (plugin bound 60 s", stdout.getvalue())
+        self.assertIn(f"runtime_version '{VERSION}', the release's '{VERSION}'", stdout.getvalue())
+        self.assertTrue(json.loads(out.read_text(encoding="utf-8"))["informational"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            controls.main(["prepare", "--runtime-root", "r", "--proxy-root", "p", "--out", str(out)])
+
+
+class NegativeOutputTest(unittest.TestCase):
+    def test_blocked_any_and_its_github_output(self):
+        from unittest import mock
+
+        blocked = {"outcome": "blocked", "winerror": 4551}
+        self.assertTrue(controls.blocked_any([{"outcome": "exit", "exit": 0}, blocked]))
+        self.assertFalse(controls.blocked_any([{"outcome": "exit"}, {"outcome": "blocked", "winerror": 4556}]))
+        round_one = {"controls": [{"name": "a", **blocked}, {"name": "b", "outcome": "exit", "exit": 0}], "bites": False}
+        with tempfile.TemporaryDirectory() as temporary, \
+                mock.patch.object(controls, "negative_controls", return_value=round_one), \
+                mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(Path(temporary) / "output")}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = controls.main(["negative", "--runtime-root", "r", "--work", temporary, "--out",
+                                  str(Path(temporary) / "n.json"), "--expect", "report", "--github-output", "bites",
+                                  "--github-output-any", "blocked_any"])
+            lines = (Path(temporary) / "output").read_text(encoding="utf-8").splitlines()
+            document = json.loads((Path(temporary) / "n.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, ["bites=false", "blocked_any=true"])
+        self.assertTrue(document["blocked_any"])
+
+    def test_the_stripped_launcher_control_says_what_it_does_not_show(self):
+        self.assertIn("does NOT show the real launcher is trusted by its signature", controls.STRIPPED_LAUNCHER_SCOPE)
+        source = (E2E / "chain" / "controls.py").read_text(encoding="utf-8")
+        self.assertIn('"shows": STRIPPED_LAUNCHER_SCOPE', source)
+
+
 class CliTest(unittest.TestCase):
     def test_every_subcommand_parses(self):
         for argv in (["negative", "--runtime-root", "r", "--work", "w", "--out", "o", "--expect", "report",
-                      "--github-output", "bites"],
+                      "--github-output", "bites", "--github-output-any", "blocked_any"],
                      ["positive", "--runtime-root", "r", "--proxy-root", "p", "--work", "w", "--out", "o",
                       "--informational"],
-                     ["sac", "on", "--out", "o", "--github-env"],
+                     ["prepare", "--runtime-root", "r", "--proxy-root", "p", "--expected-version", "1.0.0",
+                      "--out", "o", "--informational"],
+                     ["sac", "on", "--out", "o", "--github-env", "--github-output", controls.THROWAWAY_VM_FLAG],
                      ["events", "--since", "2026-12-09T00:00:00Z", "--root", "r", "--out", "o", "--informational"]):
             with self.subTest(argv=argv[0]):
                 with self.assertRaises(SystemExit) as raised, contextlib.redirect_stdout(io.StringIO()):

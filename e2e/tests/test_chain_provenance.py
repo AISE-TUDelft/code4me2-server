@@ -183,6 +183,44 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(provenance.main(argv), 2)
             self.assertEqual(provenance.main(argv + ["--embeddable-sha256", provenance.sha256_file(embeddable)]), 1)
 
+    def test_a_pinned_copy_of_a_launcher_fails(self):
+        # A python.exe shipped under another name would be pinned by hash, and that rule would
+        # admit the launcher too: the pinned stage's "trusted by its signature" would be false.
+        copy = self.runtime / "python.exe"
+        copy.write_bytes(self.launcher.read_bytes())
+        embeddable = self.temp / "python-3.13.15-embed-amd64.zip"
+        with zipfile.ZipFile(embeddable, "w") as archive:
+            archive.writestr("python.exe", self.launcher.read_bytes())
+        result = provenance.check(self.roots, self.signatures(**{str(copy): "Valid"}), self.wheels, [embeddable])
+        self.assertEqual(provenance.lookup(result, str(copy))["verdict"], provenance.LAUNCHER_COPY)
+        self.assertEqual(provenance.lookup(result, str(self.launcher))["verdict"], provenance.LAUNCHER)
+        self.assertFalse(result["ok"])
+        self.assertTrue(any(line.startswith("::error::launcher-copy") for line in provenance.summary_lines(result)))
+        pins = provenance.write_pins(result, self.temp / "pins")
+        self.assertNotIn(provenance.sha256_file(self.launcher), {pin["sha256"] for pin in pins})
+
+    def test_each_embeddable_package_needs_its_own_pin(self):
+        # A published runtime and this commit's proxy may be assembled from different embeddable packages.
+        first, second = self.temp / "python-3.13.15-embed-amd64.zip", self.temp / "python-3.13.16-embed-amd64.zip"
+        for path, member in ((first, b"a"), (second, b"b")):
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("python313._pth", member)
+        signatures = self.temp / "s.json"
+        signatures.write_text(json.dumps([{"path": str(path), "status": "Valid" if path.name.endswith(".exe")
+                                           else "NotSigned"} for _, path in provenance.pe_files(self.roots)]),
+                              encoding="utf-8")
+        argv = ["check", "--root", f"runtime={self.runtime}", "--root", f"proxy={self.proxy}", "--signatures",
+                str(signatures), "--wheels", str(self.wheels), "--out", str(self.temp / "o.json"),
+                "--embeddable", str(first), "--embeddable-sha256", provenance.sha256_file(first),
+                "--embeddable", str(second)]
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(provenance.main(argv), 2)  # one pin for two packages
+            self.assertEqual(provenance.main(argv + ["--embeddable-sha256", "00" * 32]), 2)
+            self.assertEqual(provenance.main(argv + ["--embeddable-sha256", provenance.sha256_file(second)]), 0)
+        document = json.loads((self.temp / "o.json").read_text(encoding="utf-8"))
+        self.assertEqual({item["wheel"] for item in document["wheels"]} & {first.name, second.name},
+                         {first.name, second.name})
+
     def test_the_embeddable_pin_is_read_from_the_assembler(self):
         assembler = E2E.parent / "packaging" / "build_embedded_windows.py"
         version, digest = provenance.embed_pin(assembler.read_text(encoding="utf-8"))

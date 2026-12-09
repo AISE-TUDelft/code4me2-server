@@ -10,14 +10,24 @@ name: Windows chain
 #   2. provenance: every shipped PE file is signed or byte-identical to a file in
 #      the exact PyPI wheels the lock files name;
 #   3a. windows-arm64-sac: REAL Smart App Control switched on in place on a
-#      Windows 11 client (Defender cloud on); A/B negative controls prove it
-#      bites, then positive controls, the chain and the CodeIntegrity events
-#      under it. If it does not bite, the leg falls back to 3b;
+#      Windows 11 client (Defender cloud on). It counts only when the A/B
+#      baseline before the switch blocked nothing, the switch was seen active and
+#      a post-switch round blocked every negative control; then the study's
+#      Prepare checks (within the plugin's bounds), positive controls, the chain
+#      and the CodeIntegrity events under it. Otherwise the leg falls back to 3b;
 #   3b. windows-x64-custom: a custom policy from the inbox SmartAppControl.xml.
 #      Stage "reputation" (signers + ISG only) gates when Defender's
 #      cloud-delivered protection is on (it is switched on first; the images
 #      ship it off), else it only records; stage "pinned-wheels" (hash rules
 #      ONLY for the wheel-identical files) always gates.
+# Every enforced stage first runs the study's Prepare-time checks (self-check with
+# the release's runtime_version, proxy --help preflight) under its switch or policy.
+# When e2e/chain/released-runtime-tag names a published runtime-v* release, a
+# third leg (windows-arm64-sac-released) runs 3a against that release's
+# Windows archive (the proxy still comes from build-windows); a runtimeTag
+# dispatch instead tests its tag on every leg, through the same code path.
+# chain-claims states which reputation claim was proven and fails when none was,
+# or when a published runtime was tested and real Smart App Control did not prove it.
 # macOS and Linux run the same chain for parity, without a policy.
 
 on:
@@ -27,8 +37,11 @@ on:
       - main
     paths:
       - e2e/chain/**
+      - e2e/tests/test_chain_*.py
       - src/code4me2_agent/**
+      - src/research/**
       - packaging/**
+      - pyproject.toml
       - .github/workflows/windows-chain.yml
   pull_request:
     branches:
@@ -63,7 +76,14 @@ jobs:
     outputs:
       plugin_ref: ${{ steps.refs.outputs.plugin_ref }}
       version: ${{ steps.refs.outputs.version }}
+      matrix: ${{ steps.legs.outputs.matrix }}
+      released_tag: ${{ steps.legs.outputs.released_tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code4me2-server
+          sparse-checkout: e2e/chain
+          persist-credentials: false
       - name: Resolve the plugin ref and the chain runtime version
         id: refs
         env:
@@ -91,6 +111,14 @@ jobs:
           echo "plugin_ref=$ref" >> "$GITHUB_OUTPUT"
           echo "version=0.0.0-chain.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "Plugin ref: $ref; runtime tag: ${INPUT_RUNTIME_TAG:-<build from this commit>}"
+      - name: Plan the Windows legs (a runtimeTag dispatch, or the tracked released-runtime-tag file)
+        id: legs
+        env:
+          INPUT_RUNTIME_TAG: ${{ inputs.runtimeTag }}
+        # stage.py validates every tag (runtime-v1.2.3[-rc.1]) before it reaches a command.
+        run: |
+          python3 code4me2-server/e2e/chain/stage.py plan --tag-file code4me2-server/e2e/chain/released-runtime-tag \
+            --dispatch-tag "$INPUT_RUNTIME_TAG"
 
   build-windows:
     # Builds and uploads the Windows inputs only; nothing is enforced here.
@@ -102,7 +130,6 @@ jobs:
         shell: pwsh
     env:
       CHAIN_VERSION: ${{ needs.resolve.outputs.version }}
-      RUNTIME_TAG: ${{ inputs.runtimeTag }}
     steps:
       - name: Chain paths
         run: |
@@ -116,6 +143,8 @@ jobs:
           ref: ${{ needs.resolve.outputs.plugin_ref }}
           path: code4me2
           token: ${{ secrets.PLUGIN_CHECKOUT_TOKEN != '' && secrets.PLUGIN_CHECKOUT_TOKEN || github.token }}
+          # The plugin ref's own Gradle build runs below: never leave the token in .git/config.
+          persist-credentials: false
       - name: Short build paths (C:\w)
         run: |
           cmd /c mklink /J C:\w "$env:GITHUB_WORKSPACE"
@@ -146,6 +175,8 @@ jobs:
           # Windows-only pins the macOS-compiled lock omits (pywin32, colorama), as build-managed-runtime.yml.
           python -m pip install -r packaging/requirements-runtime-windows.txt
           if ($LASTEXITCODE) { throw 'pip install of the Windows pins failed' }
+      # A runtimeTag dispatch builds no runtime: each chain-windows leg downloads the release
+      # itself (stage.py fetch-release, the same path as the released-runtime-tag leg).
       - name: Build the embedded Windows runtime (as build-managed-runtime.yml)
         if: ${{ !inputs.runtimeTag }}
         working-directory: C:\w\code4me2-server
@@ -164,19 +195,6 @@ jobs:
           python -m research.study.agents.participant_release native --skip-build --version $env:CHAIN_VERSION `
             --platform windows-x64 --server-commit $env:GITHUB_SHA --output "$env:RUNNER_TEMP\native-release"
           if ($LASTEXITCODE) { throw 'participant_release native failed' }
-      - name: Download the published runtime and verify its pinned SHA-256
-        if: ${{ inputs.runtimeTag }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $out = "$env:RUNNER_TEMP\native-release"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          gh release download $env:RUNTIME_TAG --repo $env:GITHUB_REPOSITORY --dir $out `
-            --pattern code4me-agent-windows-x64.zip --pattern code4me-managed-runtime-release.json
-          if ($LASTEXITCODE) { throw "could not download $env:RUNTIME_TAG" }
-          python C:\w\code4me2-server\e2e\chain\stage.py verify-asset --manifest "$out\code4me-managed-runtime-release.json" `
-            --archive "$out\code4me-agent-windows-x64.zip"
-          if ($LASTEXITCODE) { throw 'the release asset does not match its manifest' }
       - name: Build and stage the Windows proxy bundle (plugin Gradle tasks)
         working-directory: C:\w\code4me2
         env:
@@ -193,7 +211,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           New-Item -ItemType Directory -Force "$env:CHAIN_INPUTS\proxy", "$env:CHAIN_INPUTS\negative", "$env:CHAIN_INPUTS\requirements" | Out-Null
-          Copy-Item "$env:RUNNER_TEMP\native-release\*" $env:CHAIN_INPUTS
+          # No built runtime on a runtimeTag dispatch (the legs download the release).
+          if (Test-Path -LiteralPath "$env:RUNNER_TEMP\native-release") {
+            Copy-Item "$env:RUNNER_TEMP\native-release\*" $env:CHAIN_INPUTS
+          }
           Copy-Item C:\w\code4me2\build\research-runtime-staging\* "$env:CHAIN_INPUTS\proxy" -Recurse
           # The pins both bundles were installed from: provenance.py downloads exactly these wheels.
           Copy-Item C:\w\code4me2-server\packaging\requirements-runtime.lock, C:\w\code4me2-server\packaging\requirements-runtime-windows.txt `
@@ -218,25 +239,33 @@ jobs:
           retention-days: 3
 
   chain-windows:
-    # One leg per enforcement variant (decision D1/D5: x64 runtime and proxy, emulated on Arm).
-    needs: build-windows
+    # One leg per enforcement variant (decision D1/D5: x64 runtime and proxy, emulated on Arm),
+    # planned by stage.py (resolve): windows-x64-custom, windows-arm64-sac and, when a published
+    # runtime is named, windows-arm64-sac-released.
+    needs: [resolve, build-windows]
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: windows-x64-custom
-            os: windows-2025
-            mode: custom
-          - variant: windows-arm64-sac
-            os: windows-11-arm
-            mode: sac
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
+    # Per-leg keys (each leg sets only its own; an empty output is not set), read by chain-claims.
+    outputs:
+      custom_claim: ${{ matrix.key == 'custom' && steps.verdict.outputs.claim || '' }}
+      custom_real_sac: ${{ matrix.key == 'custom' && steps.verdict.outputs.real_sac || '' }}
+      custom_cloud: ${{ matrix.key == 'custom' && steps.verdict.outputs.cloud || '' }}
+      sac_claim: ${{ matrix.key == 'sac' && steps.verdict.outputs.claim || '' }}
+      sac_real_sac: ${{ matrix.key == 'sac' && steps.verdict.outputs.real_sac || '' }}
+      sac_cloud: ${{ matrix.key == 'sac' && steps.verdict.outputs.cloud || '' }}
+      released_claim: ${{ matrix.key == 'released' && steps.verdict.outputs.claim || '' }}
+      released_real_sac: ${{ matrix.key == 'released' && steps.verdict.outputs.real_sac || '' }}
+      released_cloud: ${{ matrix.key == 'released' && steps.verdict.outputs.cloud || '' }}
     defaults:
       run:
         shell: pwsh
     env:
       CHAIN_MODE: ${{ matrix.mode }}
+      # Empty: the runtime build-windows built from this commit; else a published runtime-v* tag.
+      CHAIN_RUNTIME_TAG: ${{ matrix.runtime_tag }}
     steps:
       - name: Chain paths
         run: |
@@ -271,15 +300,37 @@ jobs:
         run: |
           python -m unittest discover -s tests -p "test_chain_*.py"
           if ($LASTEXITCODE) { throw 'the chain unit tests failed' }
+      # The one path that tests a published runtime (the released-runtime-tag leg and a runtimeTag
+      # dispatch): gh downloads the archive and the release manifest, the archive must match the
+      # manifest's size and SHA-256, and the lock files and assembler of the release's own
+      # server_commit join provenance. The proxy bundle still comes from build-windows.
+      - name: "Released runtime: download it with gh and check it against its release manifest"
+        if: ${{ matrix.runtime_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = "$env:RUNNER_TEMP\released-runtime"
+          python code4me2-server/e2e/chain/stage.py fetch-release --tag $env:CHAIN_RUNTIME_TAG `
+            --repo $env:GITHUB_REPOSITORY --platform windows-x64 --dest $out `
+            --requirements-dir "$env:CHAIN_INPUTS\requirements" --assembler-out "$out\build_embedded_windows.py" --github-env
+          if ($LASTEXITCODE) { throw "could not fetch and verify the published runtime $env:CHAIN_RUNTIME_TAG" }
       - name: Stage like the plugin; LongPathsEnabled=0 (a participant's default)
         run: |
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
           $before = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).LongPathsEnabled
           Write-Host "LongPathsEnabled before: $before"
           Set-ItemProperty -LiteralPath $key -Name LongPathsEnabled -Value 0 -Type DWord
-          $manifest = Get-ChildItem $env:CHAIN_INPUTS -Filter '*.json' | Where-Object Name -Match '^(native-windows-x64|code4me-managed-runtime-release)\.json$' | Select-Object -First 1
-          python code4me2-server/e2e/chain/stage.py stage --runtime-zip "$env:CHAIN_INPUTS\code4me-agent-windows-x64.zip" `
-            --runtime-manifest $manifest.FullName --proxy-root "$env:CHAIN_INPUTS\proxy" `
+          $zip = $env:CHAIN_RUNTIME_ZIP
+          $manifest = $env:CHAIN_RUNTIME_MANIFEST
+          if (-not $zip) {
+            # The runtime build-windows built from this commit.
+            $zip = "$env:CHAIN_INPUTS\code4me-agent-windows-x64.zip"
+            $manifest = (Get-ChildItem $env:CHAIN_INPUTS -Filter '*.json' | Where-Object Name -Match '^native-windows-x64\.json$' | Select-Object -First 1).FullName
+          }
+          if (-not (Test-Path -LiteralPath $zip) -or -not $manifest) { throw "no runtime archive and manifest to stage ($zip)" }
+          Write-Host "Runtime under test: $(if ($env:CHAIN_RUNTIME_TAG) { "published $env:CHAIN_RUNTIME_TAG" } else { 'built from this commit' }) ($zip)"
+          python code4me2-server/e2e/chain/stage.py stage --runtime-zip $zip `
+            --runtime-manifest $manifest --proxy-root "$env:CHAIN_INPUTS\proxy" `
             --system-dir "$env:LOCALAPPDATA\JetBrains\$env:IDE_SYSTEM_NAME" --github-env
           if ($LASTEXITCODE) { throw 'staging failed' }
 
@@ -322,15 +373,25 @@ jobs:
             python -m pip download --no-deps --only-binary=:all: @target --dest $env:CHAIN_WHEELS -r $requirements.FullName
             if ($LASTEXITCODE) { throw "pip download -r $($requirements.Name) failed" }
           }
-          # The python.org embeddable package the runtime and proxy were assembled from, checked
-          # against the SHA-256 build_embedded_windows.py pins.
-          $pin = python code4me2-server/e2e/chain/provenance.py embed-pin --assembler code4me2-server/packaging/build_embedded_windows.py
-          if ($LASTEXITCODE) { throw 'cannot read the embeddable pin' }
-          $embedVersion, $embedSha256 = "$pin".Trim().Split(' ')
-          $embed = "$env:RUNNER_TEMP\python-$embedVersion-embed-amd64.zip"
-          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$embedVersion/python-$embedVersion-embed-amd64.zip" -OutFile $embed
+          # The python.org embeddable package(s) the runtime and proxy were assembled from, checked
+          # against the SHA-256 build_embedded_windows.py pins: this commit's (the proxy, and a built
+          # runtime) and, for a published runtime, its own release commit's.
+          $assemblers = @('code4me2-server/packaging/build_embedded_windows.py')
+          if ($env:CHAIN_RELEASED_ASSEMBLER) { $assemblers += $env:CHAIN_RELEASED_ASSEMBLER }
+          $embedArgs = @()
+          $seen = @{}
+          foreach ($assembler in $assemblers) {
+            $pin = python code4me2-server/e2e/chain/provenance.py embed-pin --assembler $assembler
+            if ($LASTEXITCODE) { throw "cannot read the embeddable pin in $assembler" }
+            $embedVersion, $embedSha256 = "$pin".Trim().Split(' ')
+            if ($seen.ContainsKey($embedSha256)) { continue }
+            $seen[$embedSha256] = $true
+            $embed = "$env:RUNNER_TEMP\python-$embedVersion-embed-amd64.zip"
+            Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$embedVersion/python-$embedVersion-embed-amd64.zip" -OutFile $embed
+            $embedArgs += @('--embeddable', $embed, '--embeddable-sha256', $embedSha256)
+          }
           python code4me2-server/e2e/chain/provenance.py check @roots --signatures "$out\signatures.json" `
-            --wheels $env:CHAIN_WHEELS --embeddable $embed --embeddable-sha256 $embedSha256 `
+            --wheels $env:CHAIN_WHEELS @embedArgs `
             --out "$out\pe-provenance.json" --pin-dir $env:CHAIN_PINS
           if ($LASTEXITCODE) { throw 'a shipped PE file is neither signed with a current certificate nor a locked archive file' }
       - name: Defender cloud protection on (ISG can reach the cloud) and ISG diagnostics
@@ -340,37 +401,42 @@ jobs:
           & code4me2-server/e2e/chain/appcontrol.ps1 defender -OutDir "$env:CHAIN_REPORT\defender"
 
       # 3a. Real Smart App Control (windows-11-arm). Python only after the switch.
+      # Real SAC counts only when (1) this baseline blocked nothing, (2) the switch was seen
+      # active (3099 or active_after) and (3) a post-switch round blocked every control.
       - name: "SAC baseline: the negative controls before the switch (A/B)"
         id: sac-baseline
         if: ${{ matrix.mode == 'sac' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-baseline" --out "%CHAIN_REPORT%\sac\baseline-negative.json" --expect report
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-baseline" --out "%CHAIN_REPORT%\sac\baseline-negative.json" --expect report --github-output bites --github-output-any blocked_any
       - name: "SAC: switch real Smart App Control on (VerifiedAndReputablePolicyState=1)"
         id: sac-on
         if: ${{ matrix.mode == 'sac' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py sac on --out "%CHAIN_REPORT%\sac\switch.json" --github-env
+        run: python code4me2-server\e2e\chain\controls.py sac on --out "%CHAIN_REPORT%\sac\switch.json" --github-env --github-output
       - name: "SAC: negative controls (never-seen unsigned code must be blocked with 4551)"
         id: sac-negative
         if: ${{ matrix.mode == 'sac' && steps.sac-on.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py negative --rounds 4 --interval 15 --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac" --out "%CHAIN_REPORT%\sac\negative.json" --expect report --github-output bites
-      - name: Decide the enforced variant
+        run: python code4me2-server\e2e\chain\controls.py negative --rounds 4 --interval 15 --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac" --out "%CHAIN_REPORT%\sac\negative.json" --expect report --github-output bites --github-output-any blocked_any
+      - name: Decide the enforced variant (the verdict's own rule)
         if: ${{ always() }}
-        shell: python
+        shell: cmd
         env:
-          BITES: ${{ steps.sac-negative.outputs.bites }}
-        run: |
-          import os
-          sac = os.environ["CHAIN_MODE"] == "sac" and os.environ.get("BITES") == "true"
-          custom = not sac
-          print(f"mode={os.environ['CHAIN_MODE']} real SAC bites={os.environ.get('BITES')!r}: "
-                f"{'real Smart App Control stages' if sac else 'custom-policy stages'}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
-              stream.write(f"CHAIN_SAC={str(sac).lower()}\nCHAIN_CUSTOM={str(custom).lower()}\n")
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python code4me2-server\e2e\chain\verdict.py decide --mode ${{ matrix.mode }}
+      # The study's Prepare, the first run of the runtime and proxy after the switch: no process has
+      # loaded a shipped third-party native since it (the negative rounds load only fresh copies and,
+      # through the shipped launcher, python313.dll and the stdlib's ctypes).
+      - name: "SAC: Prepare-time self-check and proxy --help preflight, first run after the switch, within the plugin's bounds"
+        id: sac-prepare
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py prepare --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --expected-version "%CHAIN_RUNTIME_VERSION%" --out "%CHAIN_REPORT%\sac\prepare.json"
       - name: "SAC: PowerShell language mode under it (informational)"
         if: ${{ env.CHAIN_SAC == 'true' }}
         continue-on-error: true
@@ -425,14 +491,23 @@ jobs:
         run: |
           & code4me2-server/e2e/chain/appcontrol.ps1 enable -PreferInbox -RuntimeRoot $env:CHAIN_RUNTIME_ROOT `
             -ProxyRoot $env:CHAIN_PROXY_ROOT -WorkDir $env:CHAIN_WORK
+      # With cloud-delivered protection on (the defender step's `cloud` output), signers + ISG
+      # alone is the cloud-reputation claim: these stages gate. Otherwise they only record.
+      - name: "Reputation: Prepare-time self-check and proxy --help preflight, first run under the policy, within the plugin's bounds"
+        id: rep-prepare
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        env:
+          REP_STRICTNESS: ${{ steps.defender.outputs.cloud == 'true' && '--strict' || '--informational' }}
+        run: python code4me2-server\e2e\chain\controls.py prepare %REP_STRICTNESS% --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --expected-version "%CHAIN_RUNTIME_VERSION%" --out "%CHAIN_REPORT%\reputation\prepare.json"
       - name: "Reputation: negative controls (must be blocked with 4551)"
         id: rep-negative
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
         run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\reputation" --out "%CHAIN_REPORT%\reputation\negative.json" --expect blocked
-      # With cloud-delivered protection on (the defender step's `cloud` output), signers + ISG
-      # alone is the cloud-reputation claim: these stages gate. Otherwise they only record.
       - name: "Reputation: positive controls under signers + ISG only"
         id: rep-positive
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
@@ -469,6 +544,14 @@ jobs:
         continue-on-error: true
         run: |
           & code4me2-server/e2e/chain/appcontrol.ps1 pin -PinDir $env:CHAIN_PINS -WorkDir $env:CHAIN_WORK
+      # Not cold: the reputation stage already ran every shipped native on this runner.
+      - name: "Pinned wheels: Prepare-time self-check and proxy --help preflight, first run under the pinned policy, within the plugin's bounds"
+        id: pin-prepare
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py prepare --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --expected-version "%CHAIN_RUNTIME_VERSION%" --out "%CHAIN_REPORT%\pinned\prepare.json"
       - name: "Pinned wheels: negative controls (still blocked with 4551)"
         id: pin-negative
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
@@ -517,12 +600,15 @@ jobs:
         continue-on-error: true
         shell: cmd
         run: python code4me2-server\e2e\chain\controls.py sac off --out "%CHAIN_REPORT%\sac\switch-off.json"
-      - name: Verdict (gates and the step summary)
+      # Writes real_sac, cloud, claim and passed (step outputs, and per-leg job outputs above);
+      # ::warning:: when the leg fell back from real SAC or cloud protection stayed off.
+      - name: Verdict (gates, the proven claim and the step summary)
+        id: verdict
         if: ${{ always() }}
         shell: cmd
         env:
           STEPS_JSON: ${{ toJSON(steps) }}
-        run: python code4me2-server\e2e\chain\verdict.py --mode ${{ matrix.mode }} --variant ${{ matrix.variant }} --report-dir "%CHAIN_REPORT%"
+        run: python code4me2-server\e2e\chain\verdict.py gate --mode ${{ matrix.mode }} --variant ${{ matrix.variant }} --report-dir "%CHAIN_REPORT%"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -557,6 +643,8 @@ jobs:
           ref: ${{ needs.resolve.outputs.plugin_ref }}
           path: code4me2
           token: ${{ secrets.PLUGIN_CHECKOUT_TOKEN != '' && secrets.PLUGIN_CHECKOUT_TOKEN || github.token }}
+          # The plugin ref's own Gradle build runs below: never leave the token in .git/config.
+          persist-credentials: false
       # The proxy is a Python 3.12 PyInstaller bundle (build-participant-plugin.yml);
       # the runtime is built with 3.13 (build-managed-runtime.yml).
       - uses: actions/setup-python@v5
@@ -595,18 +683,15 @@ jobs:
           PYTHONPATH="$PWD/src" "$PY" -m research.study.agents.participant_release native --skip-build \
             --version "$CHAIN_VERSION" --platform "${{ matrix.platform }}" --server-commit "$GITHUB_SHA" \
             --output "$RUNNER_TEMP/native-release"
-      - name: Download the published runtime and verify its pinned SHA-256
+      - name: Download the published runtime with gh and check it against its release manifest
         if: ${{ inputs.runtimeTag }}
         env:
           GH_TOKEN: ${{ github.token }}
+        # The same code path as the Windows released-runtime legs (stage.py validates the tag first).
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/native-release"
-          mkdir -p "$out"
-          gh release download "$RUNTIME_TAG" --repo "$GITHUB_REPOSITORY" --dir "$out" \
-            --pattern "code4me-agent-${{ matrix.platform }}.zip" --pattern code4me-managed-runtime-release.json
-          python3 code4me2-server/e2e/chain/stage.py verify-asset --manifest "$out/code4me-managed-runtime-release.json" \
-            --archive "$out/code4me-agent-${{ matrix.platform }}.zip"
+          python3 code4me2-server/e2e/chain/stage.py fetch-release --tag "$RUNTIME_TAG" --repo "$GITHUB_REPOSITORY" \
+            --platform "${{ matrix.platform }}" --dest "$RUNNER_TEMP/native-release"
       - name: Build and stage the proxy bundle (plugin Gradle tasks)
         working-directory: code4me2
         env:
@@ -646,3 +731,22 @@ jobs:
           name: chain-report-${{ matrix.platform }}
           path: ${{ runner.temp }}/chain-report
           if-no-files-found: warn
+
+  chain-claims:
+    # Which reputation claim the Windows legs proved (each leg gates its own stages). Fails when
+    # no leg proved one (real Smart App Control on Windows 11, or signers + ISG with cloud
+    # protection on), or when a published runtime was tested and real SAC did not prove it.
+    # Runs when a leg failed too, but not on a run cancelled (e.g. superseded by cancel-in-progress).
+    needs: [resolve, chain-windows, chain-posix]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: code4me2-server
+          sparse-checkout: e2e/chain
+          persist-credentials: false
+      - name: State the proven reputation claim
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 code4me2-server/e2e/chain/verdict.py claims

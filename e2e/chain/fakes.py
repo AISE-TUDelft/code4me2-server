@@ -42,9 +42,14 @@ Shapes are copied from the real implementations. Source map for reviewers
 * IDE spool (:class:`FakeSpool`),
   ``code4me2/src/main/kotlin/me/code4me/research/spool/ResearchSpoolIpcServer.kt``:
   contract comment ``:85-87``; 401 ``invalid capability`` ``:171``;
-  ``unsupported schema_version`` ``:195-197``; ack
-  ``{accepted, duplicate, rejected}`` ``:233-235``; ``X-Research-Capability``,
-  ``/spool`` and 500 events per request ``:330-334``.
+  ``unsupported schema_version`` ``:195-197``; per-event ``parseEvent`` ``:279``
+  (``CanonicalEvent.fromCanonicalMap``, ``research/telemetry/CanonicalEvent.kt``
+  ``:106-142``, with ``EventSource``/``CanonicalFidelity``/``CoverageState``
+  ``fromWire`` and ``Provenance.fromCanonicalMap`` in ``CapabilityAndProvenance.kt``)
+  answered ``invalid_event``, and ``SpoolEventContext.bind`` ``:58-77`` answered
+  ``context_mismatch`` ``:215-226``; ack ``{accepted, duplicate, rejected}``
+  ``:233-235``; ``X-Research-Capability``, ``/spool`` and 500 events per request
+  ``:330-334``.
 
 The model is a deterministic script (:class:`InferenceScript`): it derives the
 next step from the tool results already present in the request, so it is
@@ -778,18 +783,93 @@ class FakeBridge:
 # ---------------------------------------------------------------------------
 
 
+#: ``EventSource``, ``CanonicalFidelity`` and ``CoverageState`` wire values (``fromWire``).
+EVENT_SOURCES = ("acp", "ide", "legacy")
+FIDELITIES = ("exact", "normalized", "inferred")
+COVERAGE_STATES = ("AVAILABLE", "UNAVAILABLE", "UNKNOWN", "PARTIAL", "NEEDS_REVIEW")
+
+
+def _non_blank(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _number(value: Any) -> bool:
+    """Kotlin's ``as? Number``: a JSON number, never a boolean or a string."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def canonical_event_problem(raw: Any) -> Optional[str]:
+    """Why ``CanonicalEvent.fromCanonicalMap`` (and its ``init``) would refuse ``raw``, or None.
+
+    The cheap part of the real parser: the required keys and their types, the
+    enumerations it parses with ``fromWire``, and the ``init`` checks. Optional
+    sub-objects other than provenance and coverage are not re-validated.
+    """
+    if not isinstance(raw, dict):
+        return "not an object"
+    for key in ("event_id", "event_type", "emitter_id"):
+        if not _non_blank(raw.get(key)):
+            return f"{key} missing or blank"
+    if not isinstance(raw.get("occurred_at"), str):
+        return "occurred_at missing"
+    if str(raw.get("source") or "").strip().lower() not in EVENT_SOURCES:
+        return f"unknown source {raw.get('source')!r}"
+    sequence = raw.get("emitter_sequence")
+    if not _number(sequence) or int(sequence) < 1:
+        return f"emitter_sequence {sequence!r} is not a number >= 1"
+    provenance = raw.get("provenance")
+    if not isinstance(provenance, dict):
+        return "provenance missing"
+    if str(provenance.get("source") or "").strip().lower() not in EVENT_SOURCES:
+        return f"unknown provenance source {provenance.get('source')!r}"
+    if str(provenance.get("fidelity") or "").strip().lower() not in FIDELITIES:
+        return f"unknown provenance fidelity {provenance.get('fidelity')!r}"
+    if not isinstance(provenance.get("normalizer_version"), str):
+        return "provenance.normalizer_version missing"
+    coverage = raw.get("coverage")
+    if isinstance(coverage, dict) and str(coverage.get("state") or "").strip().upper() not in COVERAGE_STATES:
+        return f"unknown coverage state {coverage.get('state')!r}"
+    return None
+
+
+@dataclass(frozen=True)
+class SpoolContext:
+    """``SpoolEventContext``: the activation the spool binds events to (``None``: not checked)."""
+
+    study_id: Optional[str] = None
+    enrollment_id: Optional[str] = None
+    research_session_id: Optional[str] = None
+    agent_run_id: Optional[str] = None
+
+    def mismatch(self, raw: Dict[str, Any]) -> Optional[str]:
+        """``bind``: a value the event carries must equal the activation's."""
+        for key in ("study_id", "enrollment_id", "research_session_id", "agent_run_id"):
+            expected, carried = getattr(self, key), raw.get(key)
+            if expected is not None and carried is not None and carried != expected:
+                return f"{key} {carried!r} is not this activation's"
+        return None
+
+
 class FakeSpool:
-    """``ResearchSpoolIpcServer``: capability-checked ``POST /spool`` with acks."""
+    """``ResearchSpoolIpcServer``: capability-checked ``POST /spool`` with acks.
+
+    Each event is parsed as the IDE spool parses it (:func:`canonical_event_problem`)
+    and bound to ``context`` (:class:`SpoolContext`); a refused event is answered
+    in ``rejected`` (``invalid_event`` or ``context_mismatch``), never stored, and
+    the proxy then counts it as dropped.
+    """
 
     SCHEMA_VERSION = "1"
     CAPABILITY_HEADER = "X-Research-Capability"
     MAX_EVENTS_PER_REQUEST = 500
 
-    def __init__(self, capability: Optional[str] = None) -> None:
+    def __init__(self, capability: Optional[str] = None, context: Optional[SpoolContext] = None) -> None:
         self.capability = capability or uuid.uuid4().hex
+        self.context = context or SpoolContext()
         self.log = _Recorder()
         self._lock = threading.Lock()
         self.events: List[Dict[str, Any]] = []
+        self.rejected: List[Dict[str, Any]] = []
         self._seen: set = set()
         self.unauthorized = 0
         self.requests = 0
@@ -809,6 +889,11 @@ class FakeSpool:
     def snapshot(self) -> List[Dict[str, Any]]:
         with self._lock:
             return [dict(event) for event in self.events]
+
+    def rejections(self) -> List[Dict[str, Any]]:
+        """Every event refused so far: ``{event_id, event_type, reason, detail}``."""
+        with self._lock:
+            return [dict(item) for item in self.rejected]
 
     def _handle(self, handler: _Handler) -> None:
         route, method = handler.route, handler.command
@@ -857,8 +942,14 @@ class FakeSpool:
         with self._lock:
             for raw in raw_events:
                 event_id = raw.get("event_id") if isinstance(raw, dict) else None
-                if not isinstance(event_id, str) or not isinstance(raw.get("event_type"), str):
-                    rejected.append({"event_id": event_id, "reason": "invalid_event"})
+                problem = canonical_event_problem(raw)
+                reason = "invalid_event"
+                if problem is None:
+                    problem, reason = self.context.mismatch(raw), "context_mismatch"
+                if problem is not None:
+                    rejected.append({"event_id": event_id if isinstance(event_id, str) else None, "reason": reason})
+                    self.rejected.append({"event_id": event_id, "reason": reason, "detail": problem,
+                                          "event_type": raw.get("event_type") if isinstance(raw, dict) else None})
                     continue
                 if event_id in self._seen:
                     duplicate.append(event_id)
@@ -870,7 +961,8 @@ class FakeSpool:
                     "event_id": event_id,
                     "event_type": raw["event_type"],
                     "source": raw.get("source"),
-                    "emitter_id": raw.get("emitter_id") or body.get("emitter_id"),
+                    "emitter_id": raw.get("emitter_id"),
+                    "agent_run_id": raw.get("agent_run_id"),
                     "end_reason": payload.get("end_reason"),
                     "received": received,
                 })

@@ -9,9 +9,11 @@ They also keep the vendored policy template byte-identical on Windows checkouts.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
@@ -268,6 +270,61 @@ class AppControlScriptTest(unittest.TestCase):
         text = (CHAIN / "appcontrol.ps1").read_text(encoding="utf-8")
         for command in ("enable", "pin", "disable", "signatures", "defender"):
             self.assertRegex(text, rf"(?m)^\s*'{re.escape(command)}'\s*\{{")
+
+
+class EphemeralRunnerGuardTest(unittest.TestCase):
+    """enable/pin/disable/defender must never change App Control or Defender on somebody's own PC."""
+
+    SCRIPT = CHAIN / "appcontrol.ps1"
+
+    def code(self) -> str:
+        return code_only(self.SCRIPT.read_text(encoding="utf-8"))
+
+    def test_the_guard_checks_both_runner_variables_and_otherwise_throws(self):
+        _, bodies = _split(self.code())
+        guard = bodies["Assert-EphemeralRunner"][1]
+        self.assertIn("$env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted'", guard)
+        self.assertIn("if ($YesThisIsAThrowawayVm)", guard)
+        self.assertRegex(guard, r"\bthrow\b")
+        self.assertLess(guard.index("github-hosted"), guard.index("throw"))
+
+    def test_every_state_changing_command_is_guarded_before_dispatch(self):
+        code = self.code()
+        params, _, _ = parse(self.SCRIPT.read_text(encoding="utf-8"))
+        self.assertIn("YesThisIsAThrowawayVm", params)
+        self.assertRegex(code, r"\[switch\]\s*\$YesThisIsAThrowawayVm")
+        guard_call = re.search(r"(?m)^if \(\$Command -in @\(([^)]*)\)\) \{ Assert-EphemeralRunner \}$", code)
+        self.assertIsNotNone(guard_call, "the guard must run at top level")
+        guarded = set(re.findall(r"'(\w+)'", guard_call.group(1)))
+        self.assertEqual(guarded, {"enable", "pin", "disable", "defender"})  # `signatures` only reads
+        self.assertLess(guard_call.start(), code.index("switch ($Command)"))
+        # Nothing at top level before the guard changes the machine.
+        top, _ = _split(code)
+        before = top[:top.index("Assert-EphemeralRunner")]
+        for changing in ("CiTool", "Set-MpPreference", "New-ItemProperty", "wevtutil", "Invoke-"):
+            self.assertNotIn(changing, before)
+
+    @unittest.skipUnless(shutil.which("pwsh") and os.name == "nt", "needs PowerShell 7 on Windows")
+    def test_the_script_refuses_outside_a_github_hosted_runner(self):
+        # `disable` with an absent state file changes nothing even if the guard let it through.
+        with tempfile.TemporaryDirectory() as temporary:
+            state = str(Path(temporary) / "absent-state.json")
+            argv = [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File", str(self.SCRIPT), "disable",
+                    "-StateFile", state]
+            base = {key: value for key, value in os.environ.items()
+                    if key not in ("GITHUB_ACTIONS", "RUNNER_ENVIRONMENT")}
+            refused = subprocess.run(argv, env={**base, "RUNNER_ENVIRONMENT": "self-hosted", "GITHUB_ACTIONS": "true"},
+                                     capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("REFUSED", refused.stdout + refused.stderr)
+            self.assertNotIn("nothing to remove", refused.stdout)
+            allowed = subprocess.run(argv, env={**base, "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"},
+                                     capture_output=True, text=True, timeout=120)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertIn("nothing to remove", allowed.stdout)
+            override = subprocess.run(argv + ["-YesThisIsAThrowawayVm"], env=base, capture_output=True, text=True,
+                                      timeout=120)
+            self.assertEqual(override.returncode, 0, override.stdout + override.stderr)
 
 
 class VendoredPolicyTest(unittest.TestCase):

@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 E2E = Path(__file__).resolve().parents[1]
 if str(E2E) not in sys.path:
@@ -193,6 +194,93 @@ class DriverFailurePathTest(unittest.TestCase):
     def test_hard_kill_bound_must_stay_below_the_command_timeout(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             driver.main(["--runtime-root", "x", "--proxy-root", "y", "--hard-kill-timeout", "40"])
+
+
+class PathGuardTest(unittest.TestCase):
+    """On Windows the longest shipped path gates on the plugin's own 248-character guard."""
+
+    def judge(self, length, windows):
+        result = report.Report()
+        driver.judge_path_length(result, "runtime", {"length": length, "path": "C:\\x", "files": 3}, windows=windows)
+        return result.assertions[0]
+
+    def test_the_guard_is_the_plugins(self):
+        self.assertEqual(driver.WINDOWS_PATH_GUARD, 248)
+        safety = (E2E.parent.parent / "code4me2" / "src" / "main" / "kotlin" / "me" / "code4me" / "services" / "agent"
+                  / "RuntimeHostSafety.kt")
+        if not safety.is_file():
+            self.skipTest("the plugin repository is not checked out beside this one")
+        text = safety.read_text(encoding="utf-8")
+        self.assertIn("const val MAX_PATH_LENGTH: Int = 248", text)
+        self.assertIn("if (longest.length < limit) return null", text)  # refused at 248 and above
+
+    def test_windows_gates_below_248_and_reports_the_headroom(self):
+        passed = self.judge(247, windows=True)
+        self.assertEqual((passed.name, passed.status), ("paths.runtime_longest", report.PASS))
+        self.assertIn("headroom 0", passed.detail)
+        self.assertEqual(self.judge(248, windows=True).status, report.FAIL)
+        self.assertIn("headroom 39", self.judge(208, windows=True).detail)
+
+    def test_other_platforms_only_record_it(self):
+        self.assertEqual(self.judge(400, windows=False).status, report.INFO)
+
+
+class StatusDocumentTest(unittest.TestCase):
+    """The proxy's delivery status file must report nothing dropped after each chat."""
+
+    def judge(self, document):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "telemetry-status.json"
+            if document is not None:
+                path.write_text(document if isinstance(document, str) else json.dumps(document), encoding="utf-8")
+            result = report.Report()
+            driver.judge_status_document(result, "telemetry.nothing_dropped_session1", path)
+            return result.assertions[0]
+
+    def test_nothing_dropped_and_healthy_passes(self):
+        verdict = self.judge({"enqueued": 9, "delivered": 9, "dropped": 0, "dropped_full": 0, "dropped_error": 0,
+                              "dropped_shutdown": 0, "pending": 0, "healthy": True})
+        self.assertEqual(verdict.status, report.PASS)
+        self.assertIn("delivered=9", verdict.detail)
+
+    def test_a_drop_a_missing_or_unreadable_document_fails(self):
+        self.assertEqual(self.judge({"dropped": 2, "dropped_error": 2, "healthy": False}).status, report.FAIL)
+        self.assertEqual(self.judge({"dropped": 0, "healthy": False}).status, report.FAIL)
+        self.assertEqual(self.judge({"dropped": "0", "healthy": True}).status, report.FAIL)
+        self.assertEqual(self.judge({"dropped": False, "healthy": True}).status, report.FAIL)
+        self.assertEqual(self.judge(None).status, report.FAIL)
+        self.assertEqual(self.judge("{not json").status, report.FAIL)
+        self.assertEqual(self.judge("[]").status, report.FAIL)
+
+
+class TelemetryJudgementTest(unittest.TestCase):
+    """Spool refusals and the activation's run id are judged after the first chat."""
+
+    def judged(self, events, rejections=()):
+        from types import SimpleNamespace
+
+        chain = driver.Chain.__new__(driver.Chain)
+        chain.report = report.Report()
+        chain.agent_run_id = "run-1"
+        chain.spool = SimpleNamespace(unauthorized=0, rejections=lambda: list(rejections))
+        with mock.patch.object(driver, "required_acp_event_counts", return_value={}):
+            chain.judge_telemetry(events, chat_started=False)
+        return {a.name: a for a in chain.report.assertions}
+
+    def test_run_ids_and_refusals(self):
+        events = [{"event_type": "x", "source": "acp", "agent_run_id": "run-1"},
+                  {"event_type": "y", "source": "acp", "agent_run_id": None},
+                  {"event_type": "z", "source": "ide", "agent_run_id": "other"}]
+        verdicts = self.judged(events)
+        self.assertEqual(verdicts["telemetry.agent_run_id"].status, report.PASS)
+        self.assertIn("1/2 ACP events", verdicts["telemetry.agent_run_id"].detail)
+        self.assertEqual(verdicts["telemetry.spool_accepts_every_event"].status, report.PASS)
+        foreign = self.judged(events + [{"event_type": "w", "source": "ACP", "agent_run_id": "run-2"}])
+        self.assertEqual(foreign["telemetry.agent_run_id"].status, report.FAIL)
+        self.assertEqual(self.judged([])["telemetry.agent_run_id"].status, report.FAIL)
+        refused = self.judged(events, [{"event_id": "e", "reason": "invalid_event", "detail": "provenance missing"}])
+        self.assertEqual(refused["telemetry.spool_accepts_every_event"].status, report.FAIL)
+        self.assertIn("provenance missing", refused["telemetry.spool_accepts_every_event"].detail)
 
 
 if __name__ == "__main__":

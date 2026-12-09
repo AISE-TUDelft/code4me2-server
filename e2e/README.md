@@ -389,13 +389,18 @@ It builds the agent and proxy command lines exactly as the plugin does, then
 checks by name: list/read/edit/write files, `git --version` (on Windows also a
 `.cmd` shim on PATH and `.\tool.bat`), the answer token, the required spool events,
 a graceful end (stdin closed) and a hard kill of the proxy, no writes into either
-root, and on Windows the two image names. Logs and `fakes.json` go beside the
-report. `chain/stage.py` places CI-built or released inputs at the plugin's install
-paths first.
+root, and on Windows the two image names and the longest shipped path below the
+plugin's 248-character guard (`WindowsPathLimit.MAX_PATH_LENGTH`) at the depth it
+was staged. The fake spool parses every event as the IDE spool does
+(`CanonicalEvent.fromCanonicalMap`: required fields, wire enumerations) and binds it
+to the enrollment, session and run (`SpoolEventContext.bind`); a refused event fails
+the run, and after each chat the proxy's own status file must report nothing dropped.
+Logs and `fakes.json` go beside the report. `chain/stage.py` places CI-built or
+released inputs at the plugin's install paths first.
 
 `.github/workflows/windows-chain.yml` runs it on `macos-15` and `ubuntu-24.04`
-without a policy, and on Windows in two legs after a `build-windows` job that only
-builds the inputs. Each Windows leg first runs the chain **without any policy**
+without a policy, and on Windows in two legs (three when a published runtime is
+named, see below) after a `build-windows` job that only builds the inputs. Each Windows leg first runs the chain **without any policy**
 (functional proof). Then `chain/provenance.py` checks that the two launchers (the
 renamed python.exe) are validly PSF-signed and that every other shipped PE file is
 byte-identical to a file in the exact PyPI wheels the lock files name or in the
@@ -406,12 +411,16 @@ enforced), or else validly signed. Then:
   App Control** on in place (`chain/controls.py sac on`, which waits for the 3099
   activation of `VerifiedAndReputableDesktop`). Negative controls run before and after
   the switch: a never-seen unsigned exe (the old PyInstaller agent and the runtime's
-  launcher with its signature stripped) and a never-seen unsigned `.pyd` loaded by the
-  signed launcher must be blocked with Win32 error 4551 after it. The in-place switch
-  comes into force unevenly, so up to four fresh rounds run (all recorded) until one
-  bites; then the positive controls, the chain and the CodeIntegrity events count, and
-  a final round after the chat must still bite. If no round bites, the leg falls back
-  to the custom policy below. In that chat the runner's own Git for Windows is only
+  launcher with its signature stripped and random bytes appended) and a never-seen
+  unsigned `.pyd` loaded by the signed launcher must be blocked with Win32 error 4551
+  after it. The in-place switch comes into force unevenly, so up to four fresh rounds
+  run (all recorded) until one bites. Real SAC counts only when all three hold: the
+  baseline before the switch blocked nothing, the switch was seen active (the 3099
+  event or the policy enforced afterwards), and a post-switch round blocked every
+  control (`verdict.py decide`, the same rule as the gate). Then the Prepare-time
+  checks, the positive controls, the chain and the CodeIntegrity events count, and a
+  final round after the chat must still bite. Otherwise the leg falls back to the
+  custom policy below. In that chat the runner's own Git for Windows is only
   reported (`--third-party-tools report`): real SAC judges it by its own reputation
   and blocked its `clangarm64` DLLs in one run, a SPEC non-goal. Microsoft-signed
   `where.exe`, the cmd shim, `.\tool.bat` and `ping` still gate, and every other chat
@@ -426,13 +435,44 @@ enforced), or else validly signed. Then:
   (`appcontrol.ps1 pin`: a new base policy without ISG plus a supplemental policy with
   hash rules) always gates. Every shipped file proven byte-identical to the locked
   PyPI wheels or the SHA-256-pinned python.org embeddable package gets a hash rule,
-  except the two launchers, which must pass on their PSF signature (the same bytes
-  without it are a negative control). A signature alone is not always enough without
+  except the two launchers, which must pass on their PSF signature: provenance keeps
+  them out of the pin set by name and fails on any other shipped file byte-identical
+  to one (`launcher-copy`). The stripped-launcher negative control does not show that
+  part: its appended bytes change the Authenticode hash too, so a hash rule for the
+  launcher would not admit it either. A signature alone is not always enough without
   ISG: python.org's `libffi-8.dll` (timestamped PSF signature, certificate valid
-  until 2025-01-15) was refused. The stage proves the launchers are trusted by their
-  signature, nothing else ships but unmodified wheel and python.org files, and the
+  until 2025-01-15) was refused. The stage proves the launchers run with no hash rule
+  of their own, nothing else ships but unmodified wheel and python.org files, and the
   whole chat works under enforcement; it does not prove those files' cloud
   reputation.
+- `windows-arm64-sac-released` (only when `chain/released-runtime-tag` names a
+  published `runtime-v*` release): the `windows-11-arm` real-SAC leg above, with the
+  same fallback, against that release's `code4me-agent-windows-x64.zip`.
+  `chain/stage.py fetch-release` downloads it and `code4me-managed-runtime-release.json`
+  with `gh`, checks the archive's size and SHA-256 against that manifest, and adds
+  the lock files and the embeddable pin of the release's own `server_commit` to
+  provenance; the proxy still comes from `build-windows`. An empty file or one with
+  only a comment adds no leg; a missing file fails the `resolve` job (it is tracked).
+  A `runtimeTag` dispatch instead tests its tag on every
+  leg (and on macOS/Linux) through the same `fetch-release`. Every tag is validated
+  (`runtime-v1.2.3` or `runtime-v1.2.3-rc.1`) before any command sees it.
+
+Every enforced stage starts with the study's Prepare path (`controls.py prepare`):
+the runtime self-check (`[exe] + descriptor args + --self-check`) judged as
+`PackagedAgentInstaller.validate` judges it (exit 0, no Application Control code, and
+a result whose `runtime_version` equals the release's; `--expected-version` gets the
+staged manifest's `runtime_version`, exported by `stage.py` as `CHAIN_RUNTIME_VERSION`)
+and the proxy preflight (`proxy entrypoint + --help`), each with stdin closed, timed
+against the plugin's own bounds (60 s on Windows: `selfCheckTimeoutMs`,
+`ProcessProxyPreflight.defaultTimeoutMs`; 20/30 s elsewhere, where `prepare` also
+runs). Both wall-clock durations go into the report; slower than the bound fails the
+stage, as Prepare would have killed the command. It is the first run of the runtime
+and proxy under each switch or policy, but not a cold start: the policy-free chain
+before it has already let Defender scan the files; under real SAC the round that
+proves it bites has run the shipped launcher with `python313.dll`, `_ctypes` and
+`libffi` (no shipped third-party wheel native); and the pinned-wheels stage follows
+the reputation stage, which ran every shipped native. A participant's first start
+can still be slower.
 
 Positive controls (`controls.py positive`) require the runtime self-check (code `ok`)
 and every native file the runtime (its self-check list) and the proxy import, or that
@@ -440,9 +480,22 @@ the live processes loaded in the policy-free chain, to load; never-imported file
 (pywin32's Pythonwin, isapi, win32comext) are only reported (`controls.py unused`).
 After the switch everything runs from Python with `shell: cmd`, because unsigned
 PowerShell may be constrained under real Smart App Control. `chain/verdict.py` gates
-each leg and writes the step summary (which stage proves which claim). Unit tests:
+each leg and writes the step summary (which stage proves which claim). It also
+exposes `real_sac`, `cloud` and `claim` (`real-sac`, `signers-isg-cloud` or `none`)
+as step and job outputs and emits a `::warning::` when a leg fell back from real SAC
+or cloud protection stayed off, so a green leg says what it did not prove. The final
+`chain-claims` job states which reputation claim each leg proved and fails when none
+did, or when a published runtime was tested and real SAC did not prove it.
+
+`controls.py sac on|off` and `appcontrol.ps1 enable|pin|disable|defender` change the
+machine's Smart App Control, App Control or Defender state, and refuse to run unless
+`GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted` (an ephemeral
+GitHub-hosted runner). On a throwaway VM you will discard, pass
+`--yes-this-is-a-throwaway-vm` / `-YesThisIsAThrowawayVm`; never on your own PC
+(switching Smart App Control may not be reversible). Unit tests:
 `tests/test_chain_*.py`; with no PowerShell at hand, `test_chain_appcontrol.py` checks
-the scripts statically and `test_chain_verdict.py` checks the workflow wiring.
+the scripts statically (and runs the guard under `pwsh` on Windows), and
+`test_chain_verdict.py` checks the workflow wiring.
 
 ## Harness regression tests
 

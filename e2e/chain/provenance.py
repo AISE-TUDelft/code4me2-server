@@ -10,7 +10,7 @@ Standard library only; runs before any App Control policy is enforced.
     Authenticode status, because only Windows can verify a signature.
 
 ``check --root <label>=<dir> ... --signatures <json> --wheels <dir> --out <json>
-[--embeddable <zip> --embeddable-sha256 <hex>] [--launcher <name> ...] [--pin-dir <dir>]``
+[--embeddable <zip> --embeddable-sha256 <hex> ...] [--launcher <name> ...] [--pin-dir <dir>]``
     Joins every PE file with its signature record and with the PE members of
     the wheels in ``--wheels`` (downloaded by pip from the exact pins of the lock
     files) and of the python.org embeddable package (checked against the
@@ -28,7 +28,10 @@ Standard library only; runs before any App Control policy is enforced.
     * ``signed``: ``Valid``, in no archive (trusted by its signature only).
 
     Anything else fails: a launcher without a valid signature, an unsigned PE
-    that matches no archive file, or a PE with no signature record.
+    that matches no archive file, a PE with no signature record, or a file that
+    would be pinned but is byte-identical to a launcher (``launcher-copy``: its
+    hash rule would admit the launcher too, so the launchers would no longer be
+    trusted by their signature alone).
     ``--pin-dir`` receives one copy of each distinct ``wheel``/``signed-archive``
     file (renamed to ``.dll``/``.exe`` so ConfigCI's scanner sees it) for the
     pinned hash rules, plus ``pins.json`` naming the archive each came from.
@@ -50,7 +53,9 @@ from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
 SIGNED, WHEEL, SIGNED_ARCHIVE, LAUNCHER = "signed", "wheel", "signed-archive", "launcher"
 UNMATCHED, NO_RECORD, LAUNCHER_UNSIGNED = "unmatched", "no-signature-record", "launcher-not-signed"
-FAILING = (UNMATCHED, NO_RECORD, LAUNCHER_UNSIGNED)
+#: A file that would be pinned but is byte-identical to a launcher: its hash rule would admit the launcher too.
+LAUNCHER_COPY = "launcher-copy"
+FAILING = (UNMATCHED, NO_RECORD, LAUNCHER_UNSIGNED, LAUNCHER_COPY)
 PINNED_VERDICTS = (WHEEL, SIGNED_ARCHIVE)
 #: The renamed, PSF-signed python.exe that starts the runtime and the proxy.
 DEFAULT_LAUNCHERS = ("code4me2-agent.exe", "telemetry-acp-proxy.exe")
@@ -202,6 +207,12 @@ def check(roots: Sequence[Tuple[str, Path]], signatures: Dict[str, Dict[str, Any
     index, inventory = archive_index(sorted(wheels.glob("*.whl")) + list(extra_archives))
     root_paths = dict(roots)
     files = [classify(label, root_paths[label], path, signatures, index, launchers) for label, path in pe_files(roots)]
+    # Launchers are kept out of the pin set by name; a same-bytes copy under another name
+    # would get a hash rule that admits the launcher as well, so it fails instead.
+    launcher_digests = {entry["sha256"] for entry in files if entry["verdict"] in (LAUNCHER, LAUNCHER_UNSIGNED)}
+    for entry in files:
+        if entry["verdict"] in PINNED_VERDICTS and entry["sha256"] in launcher_digests:
+            entry["verdict"] = LAUNCHER_COPY
     counts: Dict[str, int] = {}
     for entry in files:
         counts[entry["verdict"]] = counts.get(entry["verdict"], 0) + 1
@@ -309,8 +320,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     checking.add_argument("--wheels", type=Path, required=True)
     checking.add_argument("--out", type=Path, required=True)
     checking.add_argument("--pin-dir", type=Path)
-    checking.add_argument("--embeddable", type=Path, help="python.org embeddable package the runtime was built from")
-    checking.add_argument("--embeddable-sha256", help="its pinned SHA-256 (required with --embeddable)")
+    checking.add_argument("--embeddable", type=Path, action="append", default=[],
+                          help="python.org embeddable package a tree was built from (repeatable: a released "
+                               "runtime and this commit's proxy may pin different ones)")
+    checking.add_argument("--embeddable-sha256", action="append", default=[],
+                          help="its pinned SHA-256, one per --embeddable, in the same order")
     checking.add_argument("--launcher", action="append", help="file name trusted by its signature only (repeatable)")
     args = parser.parse_args(argv)
     if args.command == "embed-pin":
@@ -340,14 +354,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"provenance: no wheels in {args.wheels}", file=sys.stderr)
         return 2
     extra: List[Path] = []
-    if args.embeddable is not None:
-        expected = (args.embeddable_sha256 or "").strip().lower()
-        actual = sha256_file(args.embeddable) if args.embeddable.is_file() else None
+    if len(args.embeddable_sha256) != len(args.embeddable):
+        print(f"provenance: {len(args.embeddable)} --embeddable but {len(args.embeddable_sha256)} "
+              "--embeddable-sha256 (one pin per package)", file=sys.stderr)
+        return 2
+    for embeddable, pinned in zip(args.embeddable, args.embeddable_sha256):
+        expected = (pinned or "").strip().lower()
+        actual = sha256_file(embeddable) if embeddable.is_file() else None
         if not expected or actual != expected:
-            print(f"provenance: {args.embeddable} has SHA-256 {actual}, expected the pin {expected or '(none given)'}",
+            print(f"provenance: {embeddable} has SHA-256 {actual}, expected the pin {expected or '(none given)'}",
                   file=sys.stderr)
             return 2
-        extra.append(args.embeddable)
+        extra.append(embeddable)
     result = check(roots, signatures, args.wheels, extra, args.launcher or DEFAULT_LAUNCHERS)
     if args.pin_dir is not None:
         result["pins"] = write_pins(result, args.pin_dir)

@@ -10,13 +10,27 @@ failing stage never hides the others. This script reads the step outcomes
 Variants (``--mode``):
 
 * ``sac``: real Smart App Control on a Windows 11 client. Gates: the
-  policy-free chain, provenance, the switch, the negative controls. When the
-  switch bites: positive controls, the chain and the event report under it.
-  When it does not bite: the custom-policy gates (fallback).
+  policy-free chain, provenance, the switch, the negative controls. Real SAC
+  counts as biting only when all three hold (:func:`sac_conditions`): the A/B
+  baseline before the switch blocked nothing, the switch was seen active (3099
+  event or ``VerifiedAndReputableDesktop`` enforced afterwards), and the
+  post-switch round blocked every control. Then: the Prepare-time checks, the
+  positive controls, the chain and the event report under it. Otherwise: the
+  custom-policy gates (fallback), with a ``::warning::``.
 * ``custom``: the custom App Control policy. The ``reputation`` stage (signers
   + ISG) gates when Defender's cloud-delivered protection is on (the
-  ``defender`` step's ``cloud`` output), else it only records; the
-  ``pinned-wheels`` stage (no ISG, hash rules for the wheel files) always gates.
+  ``defender`` step's ``cloud`` output), else it only records (``::warning::``);
+  the ``pinned-wheels`` stage (no ISG, hash rules for the wheel files) always gates.
+
+The gate writes ``real_sac``, ``cloud``, ``claim`` and ``passed`` to
+``GITHUB_OUTPUT``. ``claim`` is the reputation claim the leg proved:
+``real-sac``, ``signers-isg-cloud`` or ``none``.
+
+Other sub-commands: ``decide --mode`` (which enforced variant runs, written to
+``GITHUB_ENV`` as ``CHAIN_SAC``/``CHAIN_CUSTOM``; the same rule as the gate) and
+``claims`` (the final job: reads ``toJSON(needs)``, states which reputation claim
+each leg proved, and fails when none did, or when a published runtime was tested
+and real Smart App Control did not prove it).
 
 Standard library only.
 """
@@ -31,12 +45,20 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 CLAIMS: Dict[str, str] = {
     "plain": "No policy: the whole chat works on Windows (tools, PATHEXT .cmd shim, .\\tool.bat, Job Object hard "
-             "kill, image names, path lengths with LongPathsEnabled=0).",
+             "kill, image names, nothing dropped on the way to the spool, LongPathsEnabled=0); the longest shipped "
+             "path, staged at the IDE's default system directory for this runner's user, stays below the plugin's "
+             "248-character guard.",
     "provenance": "The two launchers (renamed python.exe) are validly PSF-signed; every other shipped PE file is "
                   "byte-identical (SHA-256) to a file in the exact PyPI wheels the lock files name or in the "
                   "SHA-256-pinned python.org embeddable package (or validly signed); nothing else ships.",
     "sac-on": "Real Smart App Control (VerifiedAndReputableDesktop) was switched on in place.",
     "sac-negative": "Under real Smart App Control, never-seen unsigned code is refused (the controls ran).",
+    "sac-prepare": "Under real Smart App Control, the first run of the runtime and proxy after the switch (before it "
+                   "only the negative rounds ran there: the shipped PSF-signed launcher with the embeddable "
+                   "python313.dll, _ctypes and libffi; no shipped third-party wheel native had loaded under it): the "
+                   "study's "
+                   "Prepare self-check (exit 0, no Application Control code, the release's runtime_version) and the "
+                   "proxy --help preflight pass within the plugin's 60 s bounds.",
     "sac-positive": "Under real Smart App Control (cloud reputation, nothing pinned): the self-check through the "
                     "descriptor is ok and every native file the runtime and proxy load, loads.",
     "sac-chain": "Under real Smart App Control: the whole chat works (the external-command steps gate on "
@@ -47,6 +69,9 @@ CLAIMS: Dict[str, str] = {
                    "Smart App Control (it was enforcing from the biting round to the end).",
     "rep-enable": "Custom policy from the inbox SmartAppControl.xml (signers + ISG reputation) is enforced.",
     "rep-negative": "Under the custom policy, never-seen unsigned code is blocked with 4551 (the policy bites).",
+    "rep-prepare": "Cloud reputation (signers + ISG only), the first run of the runtime and proxy under the policy: "
+                   "the study's Prepare self-check (exit 0, no Application Control code, the release's "
+                   "runtime_version) and the proxy --help preflight pass within the plugin's 60 s bounds.",
     "rep-positive": "Cloud reputation (Defender cloud protection on; signers + ISG only, no hash or path rule for "
                     "any shipped file): the self-check is ok and every native file the runtime and proxy load, loads.",
     "rep-chain": "Cloud reputation (signers + ISG only): the whole chat works.",
@@ -54,17 +79,25 @@ CLAIMS: Dict[str, str] = {
     "pin": "A NEW base policy WITHOUT ISG (signers + runner paths only) plus hash allow rules ONLY for shipped files "
            "proven identical to the locked PyPI wheels or the SHA-256-pinned python.org embeddable package, never "
            "for the launchers; the reputation base is removed.",
+    "pin-prepare": "Pinned wheels, no reputation, the first run under the pinned policy (not cold: the reputation "
+                   "stage already ran every shipped native on this runner): the study's Prepare self-check (exit 0, "
+                   "no Application Control code, the release's runtime_version) and the proxy --help preflight pass "
+                   "within the plugin's 60 s bounds.",
     "pin-negative": "With the pinned rules, never-seen unsigned code is still blocked with 4551.",
-    "pin-positive": "Pinned wheels, no reputation: the PSF-signed launcher is trusted by its signature; the "
-                    "self-check is ok; every native file the runtime and proxy load, loads.",
+    "pin-positive": "Pinned wheels, no reputation: the PSF-signed launchers run with no hash rule of their own "
+                    "(provenance leaves them out of the pin set); the self-check is ok; every native file the "
+                    "runtime and proxy load, loads.",
     "pin-chain": "Pinned wheels, no reputation: the whole chat works under enforcement.",
     "pin-events": "Pinned wheels, no reputation: no 3077 block for any shipped file.",
 }
 INFORMATIONAL: Dict[str, str] = {
     "defender": "Defender state; cloud-delivered protection (MAPS) and real-time monitoring switched on; ISG "
                 "diagnostics. Its `cloud` output decides whether the reputation stage gates.",
-    "sac-baseline": "Before the switch the same negative controls run (A/B: the switch causes the blocks).",
+    "sac-baseline": "Before the switch the same negative controls run; real SAC counts only when they blocked "
+                    "nothing here (A/B).",
     "sac-unused": "Under real SAC: never-imported shipped natives (report only).",
+    "rep-prepare": "Pure ISG reputation with cloud protection OFF: the Prepare-time checks, the first run under the "
+                   "policy (report only).",
     "rep-positive": "Pure ISG reputation with cloud protection OFF: which shipped natives it vouches for (report only).",
     "rep-events": "Pure ISG reputation with cloud protection OFF: CodeIntegrity events (report only).",
     "rep-unused": "Cloud reputation: never-imported shipped natives (report only).",
@@ -73,16 +106,32 @@ INFORMATIONAL: Dict[str, str] = {
 }
 COMMON_GATES = ("plain", "provenance")
 SAC_GATES = ("sac-on", "sac-negative")
-SAC_BITE_GATES = ("sac-positive", "sac-chain", "sac-events", "sac-confirm")
+SAC_BITE_GATES = ("sac-prepare", "sac-positive", "sac-chain", "sac-events", "sac-confirm")
 REP_GATES = ("rep-enable", "rep-negative")
-REP_CLOUD_GATES = ("rep-positive", "rep-chain", "rep-events")
-PIN_GATES = ("pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
+REP_CLOUD_GATES = ("rep-prepare", "rep-positive", "rep-chain", "rep-events")
+PIN_GATES = ("pin", "pin-prepare", "pin-negative", "pin-positive", "pin-chain", "pin-events")
 CUSTOM_GATES = REP_GATES + REP_CLOUD_GATES + PIN_GATES
-PINNED_SCOPE = ("Pinned wheels proves: our launchers are trusted by their PSF signature (never pinned; the same bytes "
-                "without the signature are blocked), every other native file is an unmodified file of the locked PyPI "
-                "wheels or the pinned python.org embeddable package, and the whole chat works under enforcement. It does NOT prove the cloud "
-                "reputation of those wheel files: the reputation stage with cloud protection on (or real Smart App "
-                "Control on the owner's machine) does.")
+PINNED_SCOPE = ("Pinned wheels proves: the launchers run with no hash rule (provenance leaves them out of the pin set "
+                "by name and fails on any other shipped file byte-identical to one), so their PSF signature is what "
+                "admits them; every other native file is an unmodified file of the locked PyPI wheels or the pinned "
+                "python.org embeddable package; and the whole chat works under enforcement. The stripped-launcher "
+                "negative control does not show the signature part (its appended bytes change the Authenticode "
+                "hash too). It does NOT prove the cloud reputation of those wheel files: the reputation stage with "
+                "cloud protection on (or real Smart App Control) does.")
+#: The reputation claims a leg can prove (``claim`` output), and what each says.
+REAL_SAC, SIGNERS_ISG_CLOUD, NO_CLAIM = "real-sac", "signers-isg-cloud", "none"
+CLAIM_TEXT: Dict[str, str] = {
+    REAL_SAC: "real Smart App Control on Windows 11 (A/B checked: the baseline blocked nothing, the switch was seen "
+              "active, the post-switch round blocked every control) admitted the Prepare-time checks (their first run "
+              "after the switch) within the plugin's bounds, every shipped native the runtime and proxy load, and "
+              "the whole chat",
+    SIGNERS_ISG_CLOUD: "signers + ISG reputation with Defender cloud-delivered protection on (custom policy from the "
+                       "inbox SmartAppControl.xml, no rule for any shipped file) admitted the Prepare-time checks "
+                       "(their first run under the policy) within the plugin's bounds, every shipped native the "
+                       "runtime and proxy load, and the whole chat",
+    NO_CLAIM: "no reputation claim: neither real Smart App Control nor signers + ISG with cloud protection on was "
+              "proven on this leg",
+}
 
 
 def outcome(steps: Dict[str, Any], step: str) -> str:
@@ -90,14 +139,59 @@ def outcome(steps: Dict[str, Any], step: str) -> str:
     return str(entry.get("outcome")) if isinstance(entry, dict) else "not run"
 
 
+def step_outputs(steps: Dict[str, Any], step: str) -> Dict[str, Any]:
+    entry = steps.get(step)
+    outputs = entry.get("outputs") if isinstance(entry, dict) else None
+    return outputs if isinstance(outputs, dict) else {}
+
+
+def sac_conditions(steps: Dict[str, Any]) -> Dict[str, bool]:
+    """The three conditions under which the leg's blocks are real Smart App Control's.
+
+    * ``baseline_clean``: the A/B baseline before the switch ran and blocked nothing with 4551;
+    * ``switch_active``: ``sac on`` saw the 3099 activation or ``VerifiedAndReputableDesktop`` enforced after it;
+    * ``post_switch_bites``: a post-switch round blocked every control with 4551.
+    """
+    switch = step_outputs(steps, "sac-on")
+    return {
+        "baseline_clean": step_outputs(steps, "sac-baseline").get("blocked_any") == "false",
+        "switch_active": switch.get("activation_seen") == "true" or switch.get("active_after") == "true",
+        "post_switch_bites": step_outputs(steps, "sac-negative").get("bites") == "true",
+    }
+
+
 def sac_bites(steps: Dict[str, Any]) -> bool:
-    entry = steps.get("sac-negative") or {}
-    return (entry.get("outputs") or {}).get("bites") == "true"
+    return all(sac_conditions(steps).values())
 
 
 def cloud_on(steps: Dict[str, Any]) -> bool:
-    entry = steps.get("defender") or {}
-    return (entry.get("outputs") or {}).get("cloud") == "true"
+    return step_outputs(steps, "defender").get("cloud") == "true"
+
+
+def claim(mode: str, steps: Dict[str, Any]) -> str:
+    """The reputation claim this leg proved: every step of the claim succeeded."""
+    if mode == "sac" and sac_bites(steps) and all(outcome(steps, step) == "success"
+                                                   for step in SAC_GATES + SAC_BITE_GATES):
+        return REAL_SAC
+    if cloud_on(steps) and all(outcome(steps, step) == "success" for step in REP_GATES + REP_CLOUD_GATES):
+        return SIGNERS_ISG_CLOUD
+    return NO_CLAIM
+
+
+def notices(mode: str, steps: Dict[str, Any]) -> List[str]:
+    """``::warning::`` annotations: a green leg must say what it did NOT prove."""
+    lines = []
+    if mode == "sac" and not sac_bites(steps):
+        missing = [name for name, held in sac_conditions(steps).items() if not held]
+        lines.append("::warning title=Real Smart App Control not proven::Real Smart App Control did not bite on this "
+                     f"leg (not met: {', '.join(missing)}); it fell back to the custom App Control policy and makes "
+                     "no real-SAC claim.")
+    custom_ran = mode == "custom" or not sac_bites(steps)
+    if custom_ran and not cloud_on(steps):
+        lines.append("::warning title=Cloud reputation not proven::Defender cloud-delivered protection could not be "
+                     "turned on: the reputation stage (signers + ISG) only recorded, so this leg proves no "
+                     "cloud-reputation claim (pinned wheels does not prove one).")
+    return lines
 
 
 def custom_gates(steps: Dict[str, Any]) -> Tuple[str, ...]:
@@ -149,12 +243,41 @@ def chain_lines(label: str, path: Path) -> List[str]:
     return lines
 
 
+#: What had already run on the runner when each stage's Prepare-time checks ran (how cold they are).
+PREPARE_WARMTH: Dict[str, str] = {
+    "real SAC": "first run of the runtime and proxy after the switch; since the switch only the negative rounds ran "
+                "(the shipped launcher with python313.dll, _ctypes and libffi), no shipped third-party wheel native; "
+                "the policy-free chain ran everything before the switch",
+    "reputation": "first run of the runtime and proxy under the policy; the policy-free chain ran them before it",
+    "pinned wheels": "first run under the pinned policy, NOT cold: the reputation stage ran every shipped native "
+                     "on this runner before it",
+}
+
+
+def prepare_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    lines = [f"- **{label}** ({PREPARE_WARMTH.get(label, 'first run under this policy')}):"]
+    for name, key in (("self-check", "self_check"), ("proxy --help preflight", "proxy_preflight")):
+        step = document.get(key) or {}
+        line = (f"  - {name}: {'ok' if step.get('ok') else 'FAILED'} in {step.get('seconds')} s wall-clock "
+                f"(plugin bound {step.get('bound_seconds')} s; {step.get('outcome')}, exit {step.get('exit')})")
+        if key == "self_check" and step.get("expected_version"):
+            line += f"; runtime_version `{step.get('runtime_version')}`, the release's `{step['expected_version']}`"
+        if step.get("failure"):
+            line += f"; {step['failure']}"
+        lines.append(line)
+    return lines
+
+
 def negative_lines(label: str, path: Path) -> List[str]:
     document = _load(path)
     if not isinstance(document, dict):
         return []
     rounds = document.get("rounds") or [document]
-    lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}, {len(rounds)} round(s)):"]
+    lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}, "
+             f"blocked_any={str(document.get('blocked_any')).lower()}, {len(rounds)} round(s)):"]
     for number, earlier in enumerate(rounds[:-1], 1):
         outcomes = ", ".join(f"{item.get('outcome')}{'/' + str(item.get('winerror')) if item.get('winerror') else ''}"
                              for item in earlier.get("controls") or [])
@@ -269,17 +392,39 @@ def provenance_lines(path: Path) -> List[str]:
     return lines
 
 
-def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) -> Tuple[bool, List[str]]:
+def stripped_scope(report_dir: Path) -> Optional[str]:
+    """What the stripped-launcher control shows, as controls.py recorded it beside the control."""
+    for relative in ("sac/negative.json", "reputation/negative.json", "pinned/negative.json"):
+        document = _load(report_dir / relative)
+        if not isinstance(document, dict):
+            continue
+        for control in document.get("controls") or []:
+            if isinstance(control, dict) and control.get("shows"):
+                return str(control["shows"])
+    return None
+
+
+def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path,
+            runtime_tag: str = "") -> Tuple[bool, List[str]]:
     required, bites = gates(mode, steps)
     failed = failed_gates(mode, steps)
+    proven = claim(mode, steps)
     lines = [f"## Windows chain verdict: {variant} ({mode})", ""]
+    runtime = (f"published release `{runtime_tag}` (checked against its release manifest)" if runtime_tag
+               else "built from this commit")
+    lines.append(f"Runtime under test: {runtime}.")
+    lines.append(f"**Reputation claim proven: `{proven}`** - {CLAIM_TEXT[proven]}.")
+    lines.append("")
     if mode == "sac":
+        conditions = sac_conditions(steps)
+        held = ", ".join(f"{name}={str(value).lower()}" for name, value in conditions.items())
         if bites:
-            lines.append("**Real Smart App Control was active and bit**: every negative control was blocked with "
-                         "Win32 error 4551 after the switch (see the baseline before it).")
+            lines.append("**Real Smart App Control was active and bit**: the baseline before the switch blocked "
+                         "nothing, the switch was seen active, and every negative control was blocked with Win32 "
+                         f"error 4551 after it ({held}).")
         else:
-            lines.append("**Real Smart App Control did NOT bite** (or its controls could not run): nothing under it "
-                         "is claimed; the custom enforced policy ran on this runner instead.")
+            lines.append(f"**Real Smart App Control did NOT bite** ({held}): nothing under it is claimed; the custom "
+                         "enforced policy ran on this runner instead.")
         lines.append("")
     lines += ["| gate | claim | outcome |", "| --- | --- | --- |"]
     for step in required:
@@ -304,7 +449,14 @@ def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) ->
                             ("reputation", "reputation/negative.json"), ("pinned wheels", "pinned/negative.json")):
         section += negative_lines(label, report_dir / relative)
     if section:
-        lines += ["", "### Negative controls"] + section
+        scope = stripped_scope(report_dir)
+        lines += ["", "### Negative controls"] + section + ([f"  - _Stripped launcher: {scope}_"] if scope else [])
+    section = []
+    for label, relative in (("real SAC", "sac/prepare.json"), ("reputation", "reputation/prepare.json"),
+                            ("pinned wheels", "pinned/prepare.json")):
+        section += prepare_lines(label, report_dir / relative)
+    if section:
+        lines += ["", "### Prepare-time checks (the first run under each switch or policy)"] + section
     section = []
     for label, relative in (("real SAC", "sac/controls.json"), ("reputation (pure ISG)", "reputation/controls.json"),
                             ("pinned wheels", "pinned/controls.json")):
@@ -325,27 +477,139 @@ def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) ->
     return not failed, lines
 
 
+def decide(mode: str, steps: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """Whether the real-SAC stages run (else the custom-policy stages), with the reasons."""
+    conditions = sac_conditions(steps)
+    sac = mode == "sac" and all(conditions.values())
+    held = ", ".join(f"{name}={str(value).lower()}" for name, value in conditions.items())
+    return sac, [f"mode={mode} ({held}): {'real Smart App Control stages' if sac else 'custom-policy stages'}"]
+
+
+#: The reputation claims a summary accepts as proven.
+PROVEN = (REAL_SAC, SIGNERS_ISG_CLOUD)
+
+
+def claims_report(needs: Dict[str, Any]) -> Tuple[bool, List[str]]:
+    """The final job: which reputation claim each Windows leg proved, and whether that is enough.
+
+    Fails when no leg proved a claim, and when a published runtime was tested but
+    no real-SAC leg that ran it proved ``real-sac``. Each leg's own gate is not
+    repeated here (its job is already red or green).
+    """
+    resolve = needs.get("resolve") if isinstance(needs.get("resolve"), dict) else {}
+    chain = needs.get("chain-windows") if isinstance(needs.get("chain-windows"), dict) else {}
+    try:
+        legs = json.loads((resolve.get("outputs") or {}).get("matrix") or "{}").get("include") or []
+    except (ValueError, AttributeError):
+        legs = []
+    outputs = chain.get("outputs") or {}
+    rows = []
+    for leg in legs:
+        key = str(leg.get("key"))
+        rows.append({
+            "key": key, "variant": leg.get("variant"), "os": leg.get("os"), "mode": leg.get("mode"),
+            "runtime_tag": leg.get("runtime_tag") or "",
+            "claim": outputs.get(f"{key}_claim") or "unreported",
+            "real_sac": outputs.get(f"{key}_real_sac") or "unreported",
+            "cloud": outputs.get(f"{key}_cloud") or "unreported",
+        })
+    failures = []
+    if not rows:
+        failures.append("no Windows chain leg was planned (did the resolve job fail?)")
+    elif not any(row["claim"] in PROVEN for row in rows):
+        failures.append("no Windows leg proved a reputation claim: neither real Smart App Control nor signers + ISG "
+                        "with cloud protection on")
+    for tag in sorted({row["runtime_tag"] for row in rows if row["runtime_tag"]}):
+        if not any(row["runtime_tag"] == tag and row["mode"] == "sac" and row["claim"] == REAL_SAC for row in rows):
+            failures.append(f"the published runtime {tag} was tested, but real Smart App Control did not prove it "
+                            "(no real-SAC leg that ran it proved real-sac)")
+    results = ", ".join(f"{job}={entry.get('result', 'unknown')}" for job, entry in sorted(needs.items())
+                        if job != "resolve" and isinstance(entry, dict))
+    lines = ["## Windows chain: reputation claims", "",
+             f"Job results: {results or 'none'} (each leg gates its own stages).", "",
+             "| leg | runner | runtime | real SAC bit | cloud protection | claim proven |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    for row in rows:
+        runtime = f"published `{row['runtime_tag']}`" if row["runtime_tag"] else "built from this commit"
+        lines.append(f"| {row['variant']} | {row['os']} | {runtime} | {row['real_sac']} | {row['cloud']} | "
+                     f"`{row['claim']}` |")
+    lines.append("")
+    for row in rows:
+        if row["claim"] in CLAIM_TEXT:
+            lines.append(f"- {row['variant']}: {CLAIM_TEXT[row['claim']]}.")
+    lines += ["", f"**Result: {'PASS' if not failures else 'FAIL'}**"]
+    lines += [f"::error title=Windows chain claims::{failure}" for failure in failures]
+    return not failures, lines
+
+
+def _steps_from_env(variable: str) -> Optional[Dict[str, Any]]:
+    try:
+        value = json.loads(os.environ.get(variable) or "{}")
+    except ValueError as error:
+        print(f"verdict: {variable} is not JSON: {error}", file=sys.stderr)
+        return None
+    return value if isinstance(value, dict) else {}
+
+
+def _append(variable: str, lines: Sequence[str]) -> None:
+    target = os.environ.get(variable)
+    if target:
+        with open(target, "a", encoding="utf-8") as stream:
+            for line in lines:
+                stream.write(line + "\n")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "decide":
+        parser = argparse.ArgumentParser(prog="verdict.py decide")
+        parser.add_argument("--mode", choices=("sac", "custom"), required=True)
+        parser.add_argument("--steps-env", default="STEPS_JSON")
+        args = parser.parse_args(argv[1:])
+        steps = _steps_from_env(args.steps_env)
+        if steps is None:
+            return 2
+        sac, lines = decide(args.mode, steps)
+        print("\n".join(lines))
+        _append("GITHUB_ENV", [f"CHAIN_SAC={str(sac).lower()}", f"CHAIN_CUSTOM={str(not sac).lower()}"])
+        return 0
+    if argv and argv[0] == "claims":
+        parser = argparse.ArgumentParser(prog="verdict.py claims")
+        parser.add_argument("--needs-env", default="NEEDS_JSON", help="environment variable holding toJSON(needs)")
+        args = parser.parse_args(argv[1:])
+        needs = _steps_from_env(args.needs_env)
+        if needs is None:
+            return 2
+        ok, lines = claims_report(needs)
+        text = "\n".join(lines) + "\n"
+        print(text)
+        _append("GITHUB_STEP_SUMMARY", [line for line in lines if not line.startswith("::")])
+        return 0 if ok else 1
+    if argv and argv[0] == "gate":
+        argv = argv[1:]
     parser = argparse.ArgumentParser(prog="verdict.py", description=__doc__.splitlines()[0])
     parser.add_argument("--mode", choices=("sac", "custom"), required=True)
     parser.add_argument("--variant", required=True)
     parser.add_argument("--report-dir", type=Path, required=True)
     parser.add_argument("--steps-env", default="STEPS_JSON", help="environment variable holding toJSON(steps)")
+    parser.add_argument("--runtime-tag-env", default="CHAIN_RUNTIME_TAG",
+                        help="environment variable naming the published runtime under test (empty: built)")
     args = parser.parse_args(argv)
-    try:
-        steps = json.loads(os.environ.get(args.steps_env) or "{}")
-    except ValueError as error:
-        print(f"verdict: {args.steps_env} is not JSON: {error}", file=sys.stderr)
+    steps = _steps_from_env(args.steps_env)
+    if steps is None:
         return 2
-    ok, lines = summary(args.mode, args.variant, steps, args.report_dir)
+    runtime_tag = (os.environ.get(args.runtime_tag_env) or "").strip()
+    ok, lines = summary(args.mode, args.variant, steps, args.report_dir, runtime_tag)
     text = "\n".join(lines) + "\n"
     print(text)
+    for line in notices(args.mode, steps):
+        print(line)
     args.report_dir.mkdir(parents=True, exist_ok=True)
     (args.report_dir / "verdict.md").write_text(text, encoding="utf-8")
-    target = os.environ.get("GITHUB_STEP_SUMMARY")
-    if target:
-        with open(target, "a", encoding="utf-8") as stream:
-            stream.write(text)
+    _append("GITHUB_STEP_SUMMARY", [text.rstrip("\n")])
+    real_sac = args.mode == "sac" and sac_bites(steps)
+    _append("GITHUB_OUTPUT", [f"real_sac={str(real_sac).lower()}", f"cloud={str(cloud_on(steps)).lower()}",
+                              f"claim={claim(args.mode, steps)}", f"passed={str(ok).lower()}"])
     return 0 if ok else 1
 
 

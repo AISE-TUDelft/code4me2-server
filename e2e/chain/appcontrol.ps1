@@ -36,6 +36,11 @@
                 output cloud=true|false (the reputation stage gates only when true).
                 Never fails.
 
+  enable, pin, disable and defender change the machine's App Control policies or Defender
+  settings. They refuse to run unless on an ephemeral GitHub-hosted runner
+  (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted); on a throwaway VM you will
+  discard, pass -YesThisIsAThrowawayVm. Never run them on your own PC. `signatures` only reads.
+
   The negative/positive controls and the event report are Python (controls.py): they
   must also run under real Smart App Control, where unsigned PowerShell may be
   constrained.
@@ -67,7 +72,9 @@ param(
     [string] $ListFile,
     [string] $OutFile,
     [string] $WorkDir = (Join-Path $env:SystemDrive 'c4m-appcontrol'),
-    [string] $OutDir
+    [string] $OutDir,
+    # DANGER: lets enable/pin/disable/defender run outside an ephemeral GitHub-hosted runner.
+    [switch] $YesThisIsAThrowawayVm
 )
 
 $ErrorActionPreference = 'Stop'
@@ -93,6 +100,19 @@ if (-not $StateFile) {
 
 function Write-Section([string] $Title) { Write-Host "::group::$Title" }
 function Close-Section { Write-Host '::endgroup::' }
+
+# Every command that deploys or removes a policy or changes Defender settings calls this first.
+function Assert-EphemeralRunner {
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_ENVIRONMENT -eq 'github-hosted') { return }
+    if ($YesThisIsAThrowawayVm) {
+        Write-Warning "-YesThisIsAThrowawayVm: '$Command' changes App Control / Defender state on a machine that is not a GitHub-hosted runner."
+        return
+    }
+    throw ("REFUSED: '$Command' changes this machine's App Control policies or Defender settings and runs only on an " +
+        "ephemeral GitHub-hosted runner (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted; here " +
+        "GITHUB_ACTIONS='$($env:GITHUB_ACTIONS)', RUNNER_ENVIRONMENT='$($env:RUNNER_ENVIRONMENT)'). On a throwaway VM " +
+        'you will discard, pass -YesThisIsAThrowawayVm. Never on your own PC.')
+}
 
 function Invoke-CiTool([string[]] $Arguments) {
     $output = & CiTool.exe @Arguments 2>&1 | Out-String
@@ -404,6 +424,7 @@ function Invoke-Defender {
     $global:LASTEXITCODE = 0
 }
 
+if ($Command -in @('enable', 'pin', 'disable', 'defender')) { Assert-EphemeralRunner }
 switch ($Command) {
     'enable' { Invoke-Enable }
     'pin' { Invoke-Pin }

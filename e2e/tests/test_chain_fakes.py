@@ -247,6 +247,20 @@ class InferenceScriptTest(unittest.TestCase):
         self.assertIn(self.scenario.answer_token, self.ask([{"role": "user", "content": "x"}], tools=False)["content"])
 
 
+def canonical(**overrides):
+    """A canonical event as the proxy serialises it (``CanonicalEventV1.model_dump(mode="json")``)."""
+    event = {"event_id": "e1", "schema_version": "1", "event_type": "interaction.completed", "source": "acp",
+             "study_id": None, "enrollment_id": None, "research_session_id": None, "agent_run_id": None,
+             "occurred_at": "2026-12-09T22:05:28.332293Z", "monotonic_ns": 12, "emitter_id": "acp-proxy:1",
+             "emitter_sequence": 1, "correlations": {}, "lifecycle_state": None,
+             "payload": {"end_reason": "host_closed"}, "metrics": {}, "privacy": {},
+             "provenance": {"source": "acp", "source_event_id": None, "normalizer_version": "1",
+                            "adapter_version": None, "fidelity": "normalized", "evidence_digest": None},
+             "coverage": {"state": "AVAILABLE", "reason": None, "capability": None}}
+    event.update(overrides)
+    return event
+
+
 class SpoolTest(unittest.TestCase):
     def setUp(self):
         self.spool = fakes.FakeSpool().start()
@@ -257,8 +271,7 @@ class SpoolTest(unittest.TestCase):
                     {fakes.FakeSpool.CAPABILITY_HEADER: capability or self.spool.capability})
 
     def test_capability_schema_and_acknowledgements(self):
-        event = {"event_id": "e1", "event_type": "interaction.completed", "source": "acp",
-                 "emitter_id": "acp-proxy:1", "payload": {"end_reason": "host_closed"}}
+        event = canonical()
         self.assertEqual(self.post({"schema_version": "1", "events": [event]}, "wrong")[0], 401)
         self.assertEqual(self.spool.unauthorized, 1)
         self.assertEqual(self.post({"schema_version": "2", "events": []})[0], 400)
@@ -271,6 +284,67 @@ class SpoolTest(unittest.TestCase):
         stored = self.spool.snapshot()
         self.assertEqual([(e["event_type"], e["end_reason"]) for e in stored], [("interaction.completed", "host_closed")])
         self.assertEqual(call("GET", self.spool.endpoint)[0], 405)
+
+    def test_events_the_ide_spool_cannot_parse_are_refused_and_never_stored(self):
+        # CanonicalEvent.fromCanonicalMap: required keys, their types, the wire enumerations, init checks.
+        broken = {
+            "no-occurred": canonical(event_id="no-occurred", occurred_at=None),
+            "no-provenance": canonical(event_id="no-provenance", provenance=None),
+            "bad-source": canonical(event_id="bad-source", source="proxy"),
+            "bad-fidelity": canonical(event_id="bad-fidelity", provenance={**canonical()["provenance"],
+                                                                           "fidelity": "guessed"}),
+            "no-normalizer": canonical(event_id="no-normalizer", provenance={**canonical()["provenance"],
+                                                                             "normalizer_version": None}),
+            "zero-sequence": canonical(event_id="zero-sequence", emitter_sequence=0),
+            "text-sequence": canonical(event_id="text-sequence", emitter_sequence="1"),
+            "bool-sequence": canonical(event_id="bool-sequence", emitter_sequence=True),
+            "blank-emitter": canonical(event_id="blank-emitter", emitter_id=" "),
+            "blank-type": canonical(event_id="blank-type", event_type=""),
+            "bad-coverage": canonical(event_id="bad-coverage", coverage={"state": "MAYBE"}),
+        }
+        status, ack = self.post({"schema_version": "1", "events": list(broken.values())})
+        self.assertEqual(status, 200)
+        self.assertEqual(ack["accepted"], [])
+        self.assertEqual(sorted(item["event_id"] for item in ack["rejected"]), sorted(broken))
+        self.assertEqual({item["reason"] for item in ack["rejected"]}, {"invalid_event"})
+        self.assertEqual(self.spool.snapshot(), [])
+        self.assertEqual(len(self.spool.rejections()), len(broken))
+        # Case and spacing the Kotlin fromWire parsers forgive stay accepted.
+        status, ack = self.post({"schema_version": "1", "events": [canonical(event_id="ok", source=" ACP ",
+                                                                             coverage={"state": "partial"})]})
+        self.assertEqual(ack["accepted"], ["ok"])
+
+    def test_events_for_another_activation_are_a_context_mismatch(self):
+        spool = fakes.FakeSpool(context=fakes.SpoolContext(enrollment_id="enr", research_session_id="ses",
+                                                           agent_run_id="run")).start()
+        self.addCleanup(spool.close)
+        events = [canonical(event_id="mine", enrollment_id="enr", research_session_id="ses", agent_run_id="run"),
+                  canonical(event_id="unstamped"),
+                  canonical(event_id="other-run", agent_run_id="someone-else"),
+                  canonical(event_id="other-enrollment", enrollment_id="x")]
+        status, ack = call("POST", spool.endpoint, {"schema_version": "1", "events": events},
+                           {fakes.FakeSpool.CAPABILITY_HEADER: spool.capability})
+        self.assertEqual(status, 200)
+        self.assertEqual(ack["accepted"], ["mine", "unstamped"])
+        self.assertEqual(ack["rejected"], [{"event_id": "other-run", "reason": "context_mismatch"},
+                                           {"event_id": "other-enrollment", "reason": "context_mismatch"}])
+        self.assertEqual([event["agent_run_id"] for event in spool.snapshot()], ["run", None])
+
+    def test_the_servers_own_canonical_event_passes_the_spool_check(self):
+        # The proxy serialises research.telemetry.models.CanonicalEventV1: the fake must accept it.
+        source = str(E2E.parent / "src")
+        if source not in sys.path:
+            sys.path.append(source)
+        try:
+            from research.telemetry import models
+        except Exception as error:  # noqa: BLE001 - optional cross-check
+            self.skipTest(f"research.telemetry is not importable here: {error}")
+        event = models.CanonicalEventV1(
+            event_id=str(uuid.uuid4()), schema_version="1", event_type="interaction.completed", source="acp",
+            enrollment_id=str(uuid.uuid4()), agent_run_id="run", occurred_at="2026-12-09T22:05:28Z",
+            emitter_id="acp-proxy:1", emitter_sequence=1,
+            provenance=models.Provenance(source="acp", normalizer_version="1"))
+        self.assertIsNone(fakes.canonical_event_problem(event.model_dump(mode="json")))
 
 
 class RealAgentClientTest(FakeStack):

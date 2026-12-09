@@ -10,12 +10,23 @@ Sub-commands:
 
 ``negative``  Never-seen unsigned code must be BLOCKED with Win32 error 4551: a
               copy of an old unsigned exe with random bytes appended, the
-              runtime's own launcher with its Authenticode signature stripped,
+              runtime's own launcher with its Authenticode signature stripped
+              (random bytes appended too, see ``STRIPPED_LAUNCHER_SCOPE``),
               and a copy of an unsigned ``.pyd`` loaded through the runtime's
               signed launcher. ``bites`` is true only when every control is
-              blocked with 4551. ``--expect blocked`` fails otherwise;
-              ``--expect report`` only records (the A/B baseline before a switch).
+              blocked with 4551; ``blocked_any`` when at least one is.
+              ``--expect blocked`` fails unless it bites; ``--expect report``
+              only records (the A/B baseline before a switch).
               ``--rounds N`` repeats with fresh copies until a round bites.
+``prepare``   The study's Prepare path, the first run under a switch or policy
+              change: the runtime self-check as ``PackagedAgentInstaller.validate``
+              runs it (``ManagedRuntimeInstaller.selfCheck`` with the release's
+              version, ``--expected-version``) and the proxy preflight
+              (``ProcessProxyPreflight``: entrypoint argv + ``--help``), each
+              with stdin closed, timed and judged against the plugin's own
+              bound (60 s on Windows, 20/30 s elsewhere; it runs on any OS).
+              Over the bound fails, as the plugin would kill it
+              (``--informational`` records).
 ``positive``  The runtime self-check through its descriptor must return code
               ``ok``; through each tree's own launcher, the modules the runtime
               (self-check list) and the proxy import must import, and every
@@ -28,7 +39,11 @@ Sub-commands:
 ``sac``       ``on``/``off``/``status`` of real Smart App Control
               (``VerifiedAndReputablePolicyState`` + ``CiTool --refresh``), with the
               ``VerifiedAndReputable*`` policies as ``CiTool -lp`` lists them before
-              and after.
+              and after. ``on``/``off`` refuse to run outside an ephemeral
+              GitHub-hosted runner (``GITHUB_ACTIONS=true`` and
+              ``RUNNER_ENVIRONMENT=github-hosted``) unless
+              ``--yes-this-is-a-throwaway-vm`` is given: nobody may switch Smart
+              App Control on their own PC by running this script.
 ``events``    CodeIntegrity Operational events (3076/3077/3089/3090-3092/3099)
               since ``--since``, read with wevtutil and judged by ``ci_events``:
               a 3077 on a file under ``--root`` fails (unless ``--informational``).
@@ -44,6 +59,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import uuid
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
@@ -71,6 +87,39 @@ EVENT_IDS = (3076, 3077, 3089, 3090, 3091, 3092, 3099)
 SAC_KEY = r"SYSTEM\CurrentControlSet\Control\CI\Policy"
 SAC_VALUE = "VerifiedAndReputablePolicyState"
 SAC_POLICY = "VerifiedAndReputableDesktop"
+#: The only way to run a state-changing sub-command outside an ephemeral GitHub-hosted runner.
+THROWAWAY_VM_FLAG = "--yes-this-is-a-throwaway-vm"
+#: What the stripped-launcher negative control shows, and what it does not.
+STRIPPED_LAUNCHER_SCOPE = (
+    "The launcher's code without its Authenticode signature, with 64 random bytes appended: a never-seen "
+    "unsigned exe. Blocked with 4551, it shows the policy refuses unsigned code nobody vouches for. It does "
+    "NOT show the real launcher is trusted by its signature: the appended bytes change the file's Authenticode "
+    "hash, so a hash rule for the launcher would not allow the copy either. That launchers are never pinned "
+    "by hash rests on provenance.py leaving them out of the pin set by file name.")
+
+# The plugin's Prepare bounds (seconds), named after their Kotlin source.
+#: ``ManagedRuntimeInstaller.selfCheckTimeoutMs(windows)``.
+SELF_CHECK_BOUND_SECONDS = {True: 60.0, False: 20.0}
+#: ``ProcessProxyPreflight.defaultTimeoutMs(windows)``; ``HELP_FLAG``.
+PREFLIGHT_BOUND_SECONDS = {True: 60.0, False: 30.0}
+PREFLIGHT_FLAG = "--help"
+SELF_CHECK_FLAG = "--self-check"
+#: ``ManagedRuntimeInstaller.APPLICATION_CONTROL_CODE``.
+APPLICATION_CONTROL_CODE = "application_control_blocked"
+_AC_CODE = r"(?:4551|455[6-9]|458[0-2])"
+#: ``ApplicationControl.TEXT`` (RuntimeHostSafety.kt): output that reports an Application Control block.
+APPLICATION_CONTROL_TEXT = re.compile(
+    r"application control|smart app control|device guard"
+    rf"|winerror\s*[=:]?\s*{_AC_CODE}\b|\berror\s*[=:]\s*{_AC_CODE}\b"
+    rf"|DLL load failed with error code {_AC_CODE}\b",
+    re.IGNORECASE)
+# ``ManagedRuntimeInstaller.selfCheck``/``selfCheckVerdict``'s failures (the participant-facing texts).
+SELF_CHECK_BLOCKED = "APPLICATION_CONTROL_BLOCKED: Windows Application Control blocked the runtime."
+SELF_CHECK_TIMED_OUT = "The bundled Code4Me runtime self-check timed out."
+SELF_CHECK_NO_RESULT = "The bundled Code4Me runtime self-check returned no result."
+SELF_CHECK_VERSION_MISMATCH = "The installed agent version does not match the study release."
+#: How long a Prepare-time command may run past the plugin's bound so its real duration is known.
+PREPARE_CEILING_SECONDS = 300.0
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +150,9 @@ def parse_time(text: str) -> _dt.datetime:
 def strip_signature(data: bytes) -> bytes:
     """The PE without its Authenticode signature: security directory zeroed, certificate table cut.
 
-    Same code bytes as the signed file, no signature: if App Control still runs
-    it, the trust did not come from the signature.
+    Same code bytes as the signed file, no signature. The negative control also
+    appends random bytes (:func:`unique_copy`), which changes the Authenticode
+    hash too, so its block says nothing about hash rules (``STRIPPED_LAUNCHER_SCOPE``).
     """
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError("not a PE file (no MZ header)")
@@ -294,6 +344,28 @@ def append_github_file(variable: str, line: str) -> None:
             stream.write(line + "\n")
 
 
+def ephemeral_runner(environ: Optional[Dict[str, str]] = None) -> bool:
+    """A GitHub-hosted Actions runner: a fresh VM that is thrown away after the job."""
+    environ = os.environ if environ is None else environ
+    return environ.get("GITHUB_ACTIONS") == "true" and environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+
+
+def refusal(action: str, override: bool, environ: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Why a state-changing ``action`` must not run here, or None when it may.
+
+    Switching Smart App Control may not be reversible on a given Windows build
+    (SPEC constraint C2), so only an ephemeral GitHub-hosted runner, or a machine
+    whose owner passes the loudly named override, may do it.
+    """
+    if ephemeral_runner(environ) or override:
+        return None
+    environ = os.environ if environ is None else environ
+    return (f"REFUSED: '{action}' changes this machine's Smart App Control / App Control state and runs only on "
+            f"an ephemeral GitHub-hosted runner (GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT=github-hosted; here "
+            f"GITHUB_ACTIONS={environ.get('GITHUB_ACTIONS')!r}, RUNNER_ENVIRONMENT={environ.get('RUNNER_ENVIRONMENT')!r}). "
+            f"On a throwaway VM you will discard, pass {THROWAWAY_VM_FLAG}. Never on your own PC.")
+
+
 # ---------------------------------------------------------------------------
 # Process helpers
 # ---------------------------------------------------------------------------
@@ -307,18 +379,30 @@ def quiet_error_mode() -> None:
         ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
 
 
-def start(argv: Sequence[str], timeout: float = 120.0) -> Dict[str, Any]:
-    """Run ``argv``; a refused CreateProcess is ``blocked`` with its Win32 error."""
+def start(argv: Sequence[str], timeout: float = 120.0, *, close_stdin: bool = False,
+          merge_stderr: bool = False) -> Dict[str, Any]:
+    """Run ``argv``; a refused CreateProcess is ``blocked`` with its Win32 error.
+
+    ``seconds`` is the wall-clock time from the start request to the exit (or
+    the refusal, or the timeout). ``close_stdin`` gives the child a pipe that is
+    closed at once, as the plugin's ``process.outputStream.close()`` does;
+    ``merge_stderr`` is ``redirectErrorStream(true)``.
+    """
+    started = time.monotonic()
+    options: Dict[str, Any] = {"stdout": subprocess.PIPE,
+                               "stderr": subprocess.STDOUT if merge_stderr else subprocess.PIPE}
+    if close_stdin:
+        options["input"] = b""
     try:
-        result = subprocess.run([str(item) for item in argv], capture_output=True, timeout=timeout)
+        result = subprocess.run([str(item) for item in argv], timeout=timeout, **options)
     except subprocess.TimeoutExpired:
-        return {"outcome": "timeout"}
+        return {"outcome": "timeout", "seconds": round(time.monotonic() - started, 2)}
     except OSError as error:
         code = winerror_of(error)
         return {"outcome": "blocked" if code in BLOCKED else "error", "winerror": code,
-                "detail": f"{type(error).__name__}: {error}"}
-    return {"outcome": "exit", "exit": result.returncode,
-            "stdout": decode_tool_output(result.stdout), "stderr": decode_tool_output(result.stderr)}
+                "detail": f"{type(error).__name__}: {error}", "seconds": round(time.monotonic() - started, 2)}
+    return {"outcome": "exit", "exit": result.returncode, "seconds": round(time.monotonic() - started, 2),
+            "stdout": decode_tool_output(result.stdout or b""), "stderr": decode_tool_output(result.stderr or b"")}
 
 
 def runtime_launcher(runtime_root: Path) -> Tuple[Path, List[str]]:
@@ -386,7 +470,8 @@ def negative_rounds(runtime_root: Path, work: Path, negative_exes: Sequence[Path
         if result["bites"]:
             break
     last = history[-1]
-    return {"controls": last["controls"], "bites": last["bites"], "rounds": history}
+    return {"controls": last["controls"], "bites": last["bites"], "blocked_any": blocked_any(last["controls"]),
+            "rounds": history}
 
 
 def negative_controls(runtime_root: Path, work: Path, negative_exes: Sequence[Path]) -> Dict[str, Any]:
@@ -409,7 +494,8 @@ def negative_controls(runtime_root: Path, work: Path, negative_exes: Sequence[Pa
     copy = unique_copy(launcher_path, work / f"neg-{token}-launcher-unsigned.exe", strip=True)
     result = start([copy, "--version"], timeout=60)
     controls.append({"name": "the runtime launcher with its signature stripped (random bytes appended)",
-                     "kind": "exe", "file": str(copy), "sha256": provenance.sha256_file(copy), **_trim(result)})
+                     "kind": "exe", "file": str(copy), "sha256": provenance.sha256_file(copy),
+                     "shows": STRIPPED_LAUNCHER_SCOPE, **_trim(result)})
     source = pick_pyd(runtime_root)
     if source is None:
         controls.append({"name": "unsigned .pyd through the signed launcher", "kind": "pyd", "outcome": "error",
@@ -426,7 +512,7 @@ def negative_controls(runtime_root: Path, work: Path, negative_exes: Sequence[Pa
                        "detail": started.get("detail")}
         controls.append({"name": f"unsigned .pyd ({source.name}, random bytes appended) loaded by the signed launcher",
                          "kind": "pyd", "file": str(copy), "sha256": provenance.sha256_file(copy), **outcome})
-    return {"controls": controls, "bites": bites(controls)}
+    return {"controls": controls, "bites": bites(controls), "blocked_any": blocked_any(controls)}
 
 
 def bites(controls: Sequence[Dict[str, Any]]) -> bool:
@@ -435,8 +521,14 @@ def bites(controls: Sequence[Dict[str, Any]]) -> bool:
     return len(required) >= 2 and all(is_4551(item) for item in required)
 
 
+def blocked_any(controls: Sequence[Dict[str, Any]]) -> bool:
+    """At least one control was blocked with 4551 (a clean A/B baseline has none)."""
+    return any(is_4551(item) for item in controls)
+
+
 def _trim(result: Dict[str, Any]) -> Dict[str, Any]:
-    trimmed = {key: value for key, value in result.items() if key in ("outcome", "exit", "winerror", "detail")}
+    trimmed = {key: value for key, value in result.items()
+               if key in ("outcome", "exit", "winerror", "detail", "seconds")}
     if result.get("outcome") == "exit":
         trimmed["output"] = ((result.get("stdout") or "") + (result.get("stderr") or "")).strip()[-300:]
     return trimmed
@@ -455,15 +547,172 @@ def control_line(control: Dict[str, Any]) -> str:
 
 
 def self_check(runtime_root: Path) -> Dict[str, Any]:
+    """The self-check as one positive control (``prepare`` already ran it under this policy), 300 s bound."""
     launcher_path, arguments = runtime_launcher(runtime_root)
-    started = start([launcher_path, *arguments, "--self-check"], timeout=300)
-    result: Dict[str, Any] = {"argv_tail": [*arguments, "--self-check"], **_trim(started)}
+    started = start([launcher_path, *arguments, SELF_CHECK_FLAG], timeout=300, close_stdin=True)
+    result: Dict[str, Any] = {"argv_tail": [*arguments, SELF_CHECK_FLAG], **_trim(started)}
     result.pop("output", None)
     document = last_json_object(started.get("stdout") or "") if started.get("outcome") == "exit" else None
     result["document"] = document
     result["ok"] = (started.get("outcome") == "exit" and started.get("exit") == 0 and bool(document)
                     and document.get("status") == "ok" and document.get("code") == "ok")
     return result
+
+
+# ---------------------------------------------------------------------------
+# prepare (the study's Prepare path, the first run under a switch or policy)
+# ---------------------------------------------------------------------------
+
+
+def self_check_result(stdout: str) -> Optional[Dict[str, Any]]:
+    """``ManagedRuntimeInstaller.selfCheckResult``: all of stdout as one object, else the last JSON-object line."""
+    try:
+        whole = json.loads(stdout.strip())
+    except ValueError:
+        whole = None
+    if isinstance(whole, dict):
+        return whole
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def _string_field(document: Optional[Dict[str, Any]], key: str) -> Optional[str]:
+    value = (document or {}).get(key)
+    return value if isinstance(value, str) else None
+
+
+def self_check_verdict(exit_code: int, stdout: str, stderr: str, expected_version: Optional[str]) -> Optional[str]:
+    """``ManagedRuntimeInstaller.selfCheckVerdict``: the participant-facing failure, or None when it passed.
+
+    An Application Control code (or, on a non-zero exit, Application Control text)
+    is a block; any other non-zero exit fails; with an expected version the
+    output must hold a result whose ``runtime_version`` equals it.
+    """
+    result = self_check_result(stdout)
+    if _string_field(result, "code") == APPLICATION_CONTROL_CODE or (
+            exit_code != 0 and (APPLICATION_CONTROL_TEXT.search(stdout) or APPLICATION_CONTROL_TEXT.search(stderr))):
+        return SELF_CHECK_BLOCKED
+    if exit_code != 0:
+        detail = "\n".join(text.strip() for text in (stdout, stderr) if text.strip())[:500]
+        return "The bundled Code4Me runtime self-check failed" + (f": {detail}" if detail else ".")
+    if expected_version is None:
+        return None
+    if result is None:
+        return SELF_CHECK_NO_RESULT
+    return SELF_CHECK_VERSION_MISMATCH if _string_field(result, "runtime_version") != expected_version else None
+
+
+def prepare_step(argv: Sequence[str], bound: float, *, merge_stderr: bool,
+                 ceiling: float = PREPARE_CEILING_SECONDS) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """One Prepare-time command, stdin closed, timed against the plugin's ``bound``.
+
+    It may run on to ``ceiling`` so the report holds its real duration; the
+    plugin kills it at ``bound``, so anything slower is ``over_bound`` and fails.
+    Returns the report entry and the raw run (with ``stdout``/``stderr``).
+    """
+    started = start(argv, timeout=max(bound, ceiling), close_stdin=True, merge_stderr=merge_stderr)
+    result: Dict[str, Any] = {
+        "argv": [str(item) for item in argv],
+        "bound_seconds": bound,
+        "ceiling_seconds": max(bound, ceiling),
+        **_trim(started),
+    }
+    result.pop("output", None)
+    result["output_tail"] = ((started.get("stdout") or "") + (started.get("stderr") or "")).strip()[-600:]
+    seconds = started.get("seconds")
+    result["within_bound"] = (started.get("outcome") == "exit" and isinstance(seconds, (int, float))
+                              and seconds <= bound)
+    result["over_bound"] = isinstance(seconds, (int, float)) and seconds > bound
+    return result, started
+
+
+def self_check_failure(check: Dict[str, Any], started: Dict[str, Any], expected_version: str) -> Optional[str]:
+    """What ``ManagedRuntimeInstaller.selfCheck`` would have returned for this run (None: it passed)."""
+    if started.get("outcome") == "blocked":
+        return SELF_CHECK_BLOCKED
+    if started.get("outcome") == "timeout" or check.get("over_bound"):
+        return SELF_CHECK_TIMED_OUT
+    if started.get("outcome") != "exit":
+        return f"The bundled Code4Me runtime could not start ({started.get('detail') or 'unknown error'})."
+    return self_check_verdict(started.get("exit"), started.get("stdout") or "", started.get("stderr") or "",
+                              expected_version)
+
+
+def prepare_checks(runtime_argv: Sequence[str], proxy_argv: Sequence[str], *, windows: bool, expected_version: str,
+                   ceiling: float = PREPARE_CEILING_SECONDS) -> Dict[str, Any]:
+    """The study's Prepare, in its order: the runtime self-check, then the proxy preflight.
+
+    * self-check (``ResearchSessionManager`` -> ``PackagedAgentInstaller.validate`` ->
+      ``ManagedRuntimeInstaller.selfCheck(launch, artifact.version)``): ``[exe] + descriptor
+      args + --self-check``, stdin closed, stdout and stderr apart; passes only as
+      ``selfCheckVerdict`` does: exit 0, no Application Control code, and a result whose
+      ``runtime_version`` equals ``expected_version`` (the release's version);
+    * proxy preflight (``ProcessProxyPreflight.run``): ``proxy entrypoint argv + --help``,
+      stdin closed, stderr merged; passes on exit 0.
+
+    Each must also finish within the plugin's bound for this OS.
+    """
+    if not expected_version:
+        raise ValueError("the study's Prepare always checks the release's version: pass expected_version")
+    check, started = prepare_step([*runtime_argv, SELF_CHECK_FLAG], SELF_CHECK_BOUND_SECONDS[windows],
+                                  merge_stderr=False, ceiling=ceiling)
+    document = self_check_result(started.get("stdout") or "")
+    check["document"] = document
+    check["expected_version"] = expected_version
+    check["runtime_version"] = _string_field(document, "runtime_version")
+    check["failure"] = self_check_failure(check, started, expected_version)
+    check["application_control"] = check["failure"] == SELF_CHECK_BLOCKED
+    check["ok"] = bool(check["within_bound"] and check["failure"] is None)
+    preflight, _ = prepare_step([*proxy_argv, PREFLIGHT_FLAG], PREFLIGHT_BOUND_SECONDS[windows],
+                                merge_stderr=True, ceiling=ceiling)
+    preflight["ok"] = bool(preflight["within_bound"] and preflight.get("exit") == 0)
+    return {"at": utc_now(), "windows": windows, "self_check": check, "proxy_preflight": preflight,
+            "ok": check["ok"] and preflight["ok"]}
+
+
+def prepare_argvs(runtime_root: Path, proxy_root: Path) -> Tuple[List[str], List[str]]:
+    """The launch commands the plugin resolves on this OS: ``[exe] + descriptor args`` and the proxy entrypoint."""
+    try:
+        agent = launch.agent_launch(runtime_root)
+        proxy = launch.resolve_proxy_root(proxy_root)
+    except launch.ChainSetupError as error:
+        raise SystemExit(f"cannot resolve the Prepare commands: {error}") from error
+    return [str(agent.executable), *agent.launch_args], list(proxy.argv)
+
+
+def prepare_lines(result: Dict[str, Any], informational: bool = False) -> List[str]:
+    lines = []
+    for label, key in (("runtime self-check (Prepare)", "self_check"), ("proxy preflight --help (Prepare)",
+                                                                          "proxy_preflight")):
+        step = result[key]
+        verdict = "ok" if step["ok"] else "FAILED"
+        lines.append(f"{label}: {verdict} in {step.get('seconds')} s wall-clock (plugin bound "
+                     f"{step['bound_seconds']:.0f} s; {step.get('outcome')}, exit {step.get('exit')}"
+                     + (f", winerror {step.get('winerror')}" if step.get("winerror") is not None else "") + ")")
+        if key == "self_check" and "expected_version" in step:
+            lines.append(f"    runtime_version {step.get('runtime_version')!r}, the release's {step['expected_version']!r}")
+        if step.get("application_control"):
+            lines.append("    the self-check reported an Application Control block")
+        if not step["ok"]:
+            if step.get("over_bound"):
+                reason = (f"took {step.get('seconds')} s, over the plugin's {step['bound_seconds']:.0f} s bound: "
+                          "Prepare would have killed it")
+            elif step.get("failure"):
+                reason = f"{step['failure']} (output: {step.get('output_tail')!r})"
+            else:
+                reason = f"{step.get('output_tail')!r}"
+            prefix = "(informational) " if informational else "::error::"
+            lines.append(f"{prefix}{label} failed: {reason}")
+    lines.append(f"Prepare-time checks: {'PASS' if result['ok'] else 'FAIL'}")
+    return lines
 
 
 def positive_controls(runtime_root: Path, proxy_root: Path, work: Path, observed: Dict[str, List[str]],
@@ -761,8 +1010,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     negative.add_argument("--out", type=Path, required=True)
     negative.add_argument("--expect", choices=("blocked", "report"), default="blocked")
     negative.add_argument("--github-output", metavar="NAME", help="write NAME=true|false (bites) to GITHUB_OUTPUT")
+    negative.add_argument("--github-output-any", metavar="NAME",
+                          help="write NAME=true|false (at least one control blocked with 4551) to GITHUB_OUTPUT")
     negative.add_argument("--rounds", type=int, default=1, help="rounds until one bites (all are recorded)")
     negative.add_argument("--interval", type=float, default=15.0, help="seconds between rounds")
+
+    prepare = commands.add_parser("prepare", help="the study's Prepare-time checks (any OS; per-OS bounds)")
+    prepare.add_argument("--runtime-root", type=Path, required=True)
+    prepare.add_argument("--proxy-root", type=Path, required=True)
+    prepare.add_argument("--expected-version", required=True,
+                         help="the release's runtime_version (stage.py exports CHAIN_RUNTIME_VERSION); the self-check "
+                              "must report it, as PackagedAgentInstaller.validate requires")
+    prepare.add_argument("--out", type=Path, required=True)
+    prepare.add_argument("--ceiling", type=float, default=PREPARE_CEILING_SECONDS,
+                         help="seconds a command may run past the plugin's bound so its real duration is recorded")
+    prepare_strictness = prepare.add_mutually_exclusive_group()
+    prepare_strictness.add_argument("--informational", action="store_true", help="record, never fail")
+    prepare_strictness.add_argument("--strict", action="store_true", help="fail on any problem (the default)")
 
     positive = commands.add_parser("positive")
     positive.add_argument("--runtime-root", type=Path, required=True)
@@ -787,6 +1051,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     sac.add_argument("action", choices=("on", "off", "status"))
     sac.add_argument("--out", type=Path, required=True)
     sac.add_argument("--github-env", action="store_true", help="export C4M_SAC_SINCE (the switch time)")
+    sac.add_argument("--github-output", action="store_true",
+                     help="write active_after and activation_seen (true|false) to GITHUB_OUTPUT")
+    sac.add_argument(THROWAWAY_VM_FLAG, dest="throwaway_vm", action="store_true",
+                     help="DANGER: allow on/off outside an ephemeral GitHub-hosted runner (a VM you will discard)")
 
     events = commands.add_parser("events")
     events.add_argument("--since", required=True)
@@ -815,12 +1083,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(control_line(control))
         print(f"bites (every control blocked with 4551): {str(result['bites']).lower()} "
               f"after {len(result['rounds'])} round(s)")
+        print(f"blocked_any (at least one control blocked with 4551): {str(result['blocked_any']).lower()}")
         if args.github_output:
             append_github_file("GITHUB_OUTPUT", f"{args.github_output}={str(result['bites']).lower()}")
+        if args.github_output_any:
+            append_github_file("GITHUB_OUTPUT", f"{args.github_output_any}={str(result['blocked_any']).lower()}")
         if args.expect == "blocked" and not result["bites"]:
             print("::error::a negative control was NOT blocked with 4551: the policy is not biting")
             return 1
         return 0
+
+    if args.command == "prepare":
+        expected_version = args.expected_version.strip()
+        if not expected_version:
+            # An unset CHAIN_RUNTIME_VERSION expands to nothing: never fall back to not checking.
+            print("::error::prepare needs --expected-version (the release's runtime_version); none was given")
+            return 2
+        runtime_argv, proxy_argv = prepare_argvs(args.runtime_root, args.proxy_root)
+        result = prepare_checks(runtime_argv, proxy_argv, windows=IS_WINDOWS, expected_version=expected_version,
+                                ceiling=args.ceiling)
+        result["informational"] = args.informational
+        write_json(args.out, result)
+        for line in prepare_lines(result, args.informational):
+            print(line)
+        return 0 if result["ok"] or args.informational else 1
 
     if args.command == "positive":
         provenance_document = load_provenance(args.provenance)
@@ -847,12 +1133,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "sac":
+        refused = refusal(f"sac {args.action}", args.throwaway_vm) if args.action in ("on", "off") else None
+        if refused:
+            print(f"::error::{refused}", file=sys.stderr)
+            return 3
+        if args.throwaway_vm and not ephemeral_runner():
+            print(f"WARNING: {THROWAWAY_VM_FLAG}: switching Smart App Control on a machine that is not a "
+                  "GitHub-hosted runner; it may not be reversible.", file=sys.stderr)
         document = sac_switch(args.action)
         write_json(args.out, document)
         for line in sac_lines(document):
             print(line)
         if args.github_env and args.action == "on":
             append_github_file("GITHUB_ENV", f"C4M_SAC_SINCE={document['at']}")
+        if args.github_output:
+            activation = document.get("activation") or {}
+            append_github_file("GITHUB_OUTPUT", f"active_after={str(document.get('active_after') is True).lower()}")
+            append_github_file("GITHUB_OUTPUT", f"activation_seen={str(activation.get('seen') is True).lower()}")
         return 0 if document["ok"] else 1
 
     if args.command == "events":
@@ -874,7 +1171,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.command == "verbose-dump":
         try:
-            subprocess.run(["wevtutil", "sl", CI_VERBOSE, "/e:false", "/q:true"], capture_output=True, timeout=60)
+            # Disabling the channel is a (small) machine setting: only where `defender` enabled it.
+            if ephemeral_runner():
+                subprocess.run(["wevtutil", "sl", CI_VERBOSE, "/e:false", "/q:true"], capture_output=True, timeout=60)
             records = wevtutil_query(CI_VERBOSE, (3090, 3091, 3092, 3076, 3077))
         except (OSError, RuntimeError, ElementTree.ParseError, subprocess.SubprocessError) as error:
             print(f"cannot read {CI_VERBOSE}: {error}")

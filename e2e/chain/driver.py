@@ -51,6 +51,9 @@ THIRD_PARTY_STEPS = {"git_version"}
 END_EVENT = "interaction.completed"
 END_REASON_HOST_CLOSED = "host_closed"
 POSIX_ORPHAN_GRACE_SECONDS = 30
+#: ``WindowsPathLimit.MAX_PATH_LENGTH`` (plugin ``RuntimeHostSafety.kt``): the plugin refuses an
+#: install whose longest file path reaches it (``readyUnlessPathTooLong``, ``ProxyRuntimeResolver``).
+WINDOWS_PATH_GUARD = 248
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -125,6 +128,42 @@ def _ensure_executable(path: Path, report: Report, label: str) -> None:
     report.info(f"setup.{label}_made_executable", str(path))
 
 
+def judge_path_length(report: Report, label: str, longest: Dict[str, Any], *, windows: bool) -> None:
+    """``paths.<label>_longest``: on Windows it gates on the plugin's own 248-character guard.
+
+    The tree is staged where the plugin installs it, so the plugin would accept
+    it at this depth (this runner's user name and IDE system directory). A longer
+    user name shortens the headroom; the plugin then refuses with a clear message.
+    """
+    headroom = WINDOWS_PATH_GUARD - 1 - longest["length"]
+    detail = (f"{longest['length']} chars, {longest['files']} files; the plugin refuses at {WINDOWS_PATH_GUARD} "
+              f"(WindowsPathLimit.MAX_PATH_LENGTH), headroom {headroom}")
+    if windows:
+        report.check(f"paths.{label}_longest", longest["length"] < WINDOWS_PATH_GUARD, detail, **longest)
+    else:
+        report.info(f"paths.{label}_longest", f"{longest['length']} chars, {longest['files']} files", **longest)
+
+
+def judge_status_document(report: Report, name: str, path: Path) -> bool:
+    """``telemetry.<name>``: the proxy's delivery status file reports nothing dropped.
+
+    The proxy counts every event the spool did not acknowledge (refused, timed
+    out, queue full, lost at shutdown) as dropped and writes the counters there
+    (``write_status_document``); ``healthy`` is ``dropped == 0``.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return report.check(name, False, f"no readable status document at {path.name}: {type(error).__name__}: {error}")
+    if not isinstance(document, dict):
+        return report.check(name, False, "the status document is not a JSON object")
+    dropped = document.get("dropped")
+    ok = type(dropped) is int and dropped == 0 and document.get("healthy") is True
+    counters = {key: document.get(key) for key in ("enqueued", "delivered", "dropped", "dropped_full", "dropped_error",
+                                                   "dropped_shutdown", "pending", "healthy")}
+    return report.check(name, ok, ", ".join(f"{key}={value}" for key, value in counters.items()), counters=counters)
+
+
 class FrameLog:
     """Method-level ACP trace (no message content) for debugging."""
 
@@ -195,9 +234,7 @@ class Chain:
         self.runtime_root = Path(os.path.abspath(args.runtime_root))
         self.proxy_root = self.proxy.root
         for label, root in (("runtime", self.runtime_root), ("proxy", self.proxy_root)):
-            longest = longest_path(root)
-            # Windows' 260-character limit applies to the DLL/.pyd loader (SPEC).
-            report.info(f"paths.{label}_longest", f"{longest['length']} chars, {longest['files']} files", **longest)
+            judge_path_length(report, label, longest_path(root), windows=IS_WINDOWS)
         self.runtime_before = tree_digest(self.runtime_root)
         self.proxy_before = tree_digest(self.proxy_root)
         return True
@@ -228,7 +265,11 @@ class Chain:
         self.bridge_dir = ide / "bridges"
         self.bridge = fakes.FakeBridge(self.backend, self.workspace, self.bridge_dir).start()
         self.closers.append(self.bridge.close)
-        self.spool = fakes.FakeSpool().start()
+        # The run the plugin mints per activation (--agent-run-id); the spool binds events to it.
+        self.agent_run_id = uuid.uuid4().hex
+        context = fakes.SpoolContext(enrollment_id=self.enrollment_id, research_session_id=self.research_session_id,
+                                     agent_run_id=self.agent_run_id)
+        self.spool = fakes.FakeSpool(context=context).start()
         self.closers.append(self.spool.close)
         research = ide / "research" / uuid.uuid4().hex[:16]
         self.capability_file = research / "capability"
@@ -249,7 +290,7 @@ class Chain:
             policy_digest=self.policy_digest,
             status_file=self.status_file,
             adapter_id=self.args.adapter_id,
-            agent_run_id=uuid.uuid4().hex,
+            agent_run_id=self.agent_run_id,
             env={
                 launch.PROXY_DIGEST_ENV_VAR: self.proxy.digest,
                 launch.ENROLLMENT_ENV_VAR: self.enrollment_id,
@@ -465,6 +506,8 @@ class Chain:
         session_events = self.spool.snapshot()
         self.session1_events = session_events
         self.judge_telemetry(session_events, chat_started)
+        # The proxy wrote its final counters on the way out (or the last ones before a kill).
+        judge_status_document(self.report, "telemetry.nothing_dropped_session1", self.status_file)
 
     def judge_telemetry(self, events: List[Dict[str, Any]], chat_started: bool) -> None:
         report = self.report
@@ -472,6 +515,17 @@ class Chain:
         self.report.sections["telemetry"] = {"session1_event_counts": counts}
         report.check("telemetry.capability_header", self.spool.unauthorized == 0 and bool(events),
                      f"{len(events)} events accepted; {self.spool.unauthorized} unauthorized request(s)")
+        rejected = self.spool.rejections()
+        report.check("telemetry.spool_accepts_every_event", not rejected,
+                     "the spool refused none (canonical event fields and the study context, as the IDE spool checks)"
+                     if not rejected else f"{len(rejected)} refused: {rejected[:5]}", rejected=rejected[:20])
+        acp = [event for event in events if str(event.get("source") or "").strip().lower() == "acp"]
+        foreign = sorted({str(event.get("agent_run_id")) for event in acp
+                          if event.get("agent_run_id") not in (None, self.agent_run_id)})
+        stamped = sum(1 for event in acp if event.get("agent_run_id") == self.agent_run_id)
+        report.check("telemetry.agent_run_id", bool(acp) and not foreign,
+                     f"{stamped}/{len(acp)} ACP events carry this activation's run id, the rest none"
+                     + (f"; other run ids: {foreign}" if foreign else ""))
         try:
             required = required_acp_event_counts()
         except (OSError, ValueError, SyntaxError) as error:
@@ -635,6 +689,11 @@ class Chain:
             self.report.skip("end.hard_kill", "--skip-hard-kill")
         else:
             self.hang_chat()
+            # The last counters the killed proxy wrote (session 1's drops are carried forward).
+            judge_status_document(self.report, "telemetry.nothing_dropped_session2", self.status_file)
+            rejected = self.spool.rejections()
+            self.report.check("telemetry.spool_accepts_every_event_session2", not rejected,
+                              f"{len(rejected)} refused over both chats" + (f": {rejected[:5]}" if rejected else ""))
         self.judge_roots()
         litter = sorted(path.name for path in self.workspace.iterdir())
         self.report.info("workspace.final_entries", ", ".join(litter))
