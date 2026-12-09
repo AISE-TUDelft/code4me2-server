@@ -102,12 +102,12 @@ class CheckTest(unittest.TestCase):
         result = provenance.check(self.roots, self.signatures(), self.wheels)
         self.assertTrue(result["ok"])
         verdicts = {entry["relative"]: (entry["verdict"], entry["wheel"]) for entry in result["files"]}
-        self.assertEqual(verdicts["code4me2-agent.exe"], ("signed", None))
+        self.assertEqual(verdicts["code4me2-agent.exe"], ("launcher", None))
         self.assertEqual(verdicts["lib/_cffi_backend.cp313-win_amd64.pyd"],
                          ("wheel", "cffi-2.1.1-cp313-cp313-win_amd64.whl"))
         self.assertEqual(verdicts["pywintypes313.dll"], ("wheel", "pywin32-312-cp313-cp313-win_amd64.whl"))
         self.assertEqual(verdicts["platforms/windows-x64/_pydantic_core.cp313-win_amd64.pyd"][0], "wheel")
-        self.assertEqual(result["counts"], {"signed": 1, "wheel": 4})
+        self.assertEqual(result["counts"], {"launcher": 1, "wheel": 4})
         self.assertEqual({item["wheel"]: item["pe_members"] for item in result["wheels"]}["pywin32-312-cp313-cp313-win_amd64.whl"], 1)
 
     def test_a_modified_unsigned_file_fails(self):
@@ -141,37 +141,34 @@ class CheckTest(unittest.TestCase):
                          ["runtime:lib/pywin32_system32/pywintypes313.dll", "runtime:pywintypes313.dll"])
         self.assertNotIn("code4me2-agent", " ".join(names))  # signed files are never pinned
 
-    def test_an_expired_signer_certificate_needs_the_embeddable_package(self):
-        # libffi-8.dll of python.org 3.13.15: PSF-signed, certificate valid until 2025-01-15. App Control's
-        # "Revoked Expired As Unsigned" (the Smart App Control template) treats it as unsigned.
+    def test_signed_archive_files_are_pinned_but_launchers_never(self):
+        # libffi-8.dll of python.org 3.13.15: PSF-signed (timestamped, certificate expired 2025-01-15);
+        # the Smart App Control template without ISG refused it, so a byte-identical copy is pinned.
         libffi = self.runtime / "libffi-8.dll"
         libffi.write_bytes(pe_bytes(b"libffi", certificate=b"PSF!" * 4))
         records = self.signatures(**{str(libffi): "Valid"})
-        records[provenance.path_key(str(libffi))]["not_after"] = "2025-01-15T23:59:59.0000000Z"
         result = provenance.check(self.roots, records, self.wheels)
-        entry = provenance.lookup(result, str(libffi))
-        self.assertEqual(entry["verdict"], provenance.UNMATCHED)
-        self.assertFalse(result["ok"])
+        self.assertEqual(provenance.lookup(result, str(libffi))["verdict"], provenance.SIGNED)  # in no archive
         embeddable = self.temp / "python-3.13.15-embed-amd64.zip"
         with zipfile.ZipFile(embeddable, "w") as archive:
             archive.writestr("libffi-8.dll", libffi.read_bytes())
-            archive.writestr("python313._pth", b"python313.zip")
+            archive.writestr("python.exe", self.launcher.read_bytes())  # the launcher is a renamed python.exe
         result = provenance.check(self.roots, records, self.wheels, [embeddable])
-        entry = provenance.lookup(result, str(libffi))
-        self.assertEqual((entry["verdict"], entry["wheel"]), (provenance.EXPIRED, embeddable.name))
         self.assertTrue(result["ok"])
+        entry = provenance.lookup(result, str(libffi))
+        self.assertEqual((entry["verdict"], entry["wheel"]), (provenance.SIGNED_ARCHIVE, embeddable.name))
+        self.assertEqual(provenance.lookup(result, str(self.launcher))["verdict"], provenance.LAUNCHER)
         pins = provenance.write_pins(result, self.temp / "pins")
-        self.assertIn(provenance.EXPIRED, {pin["verdict"] for pin in pins})
-        self.assertTrue(any("expired 2025-01-15" in line for line in provenance.summary_lines(result)))
+        self.assertIn(provenance.SIGNED_ARCHIVE, {pin["verdict"] for pin in pins})
+        self.assertNotIn(provenance.sha256_file(self.launcher), {pin["sha256"] for pin in pins})
 
-    def test_a_current_certificate_stays_signed(self):
-        records = self.signatures()
-        records[provenance.path_key(str(self.launcher))]["not_after"] = "2099-01-01T00:00:00Z"
-        self.assertEqual(provenance.lookup(provenance.check(self.roots, records, self.wheels),
-                                           str(self.launcher))["verdict"], provenance.SIGNED)
-        self.assertFalse(provenance.certificate_expired({"not_after": "2099-01-01T00:00:00.1234567Z"}))
-        self.assertTrue(provenance.certificate_expired({"not_after": "2025-01-15T23:59:59.0000000Z"}))
-        self.assertFalse(provenance.certificate_expired({}))
+    def test_a_launcher_must_be_validly_signed(self):
+        result = provenance.check(self.roots, self.signatures(**{str(self.launcher): "NotSigned"}), self.wheels)
+        self.assertEqual(provenance.lookup(result, str(self.launcher))["verdict"], provenance.LAUNCHER_UNSIGNED)
+        self.assertFalse(result["ok"])
+        # No launcher at all proves nothing either.
+        renamed = provenance.check(self.roots, self.signatures(), self.wheels, launchers=("other.exe",))
+        self.assertFalse(renamed["ok"])
 
     def test_the_embeddable_package_must_match_its_pin(self):
         embeddable = self.temp / "python-3.13.15-embed-amd64.zip"

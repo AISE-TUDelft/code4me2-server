@@ -159,6 +159,37 @@ class DriverFailurePathTest(unittest.TestCase):
         document = json.loads((temp / "out" / "report.json").read_text(encoding="utf-8"))
         self.assertTrue(any("✓" in a["detail"] for a in document["assertions"]))
 
+    def judged(self, third_party: str, git_ok: bool):
+        from types import SimpleNamespace
+
+        args = driver.build_parser().parse_args(["--runtime-root", "r", "--proxy-root", "p",
+                                                 "--third-party-tools", third_party])
+        chain = driver.Chain.__new__(driver.Chain)
+        chain.args, chain.report = args, report.Report()
+        chain.scenario = SimpleNamespace(tool_steps=lambda: [SimpleNamespace(name="git_version"),
+                                                             SimpleNamespace(name="system_command")],
+                                         answer_token="T")
+        chain.script = SimpleNamespace(results={"git_version": {"ok": git_ok, "detail": "exit_code=3236495362"},
+                                                "system_command": {"ok": True, "detail": "where.exe"}}, issued=[])
+        chain.backend = SimpleNamespace(runs=[], violations=[])
+        chain.bridge = SimpleNamespace(grants_issued=1)
+        chain.enrollment_id = chain.research_session_id = "x"
+        conn = SimpleNamespace(answer_text=lambda _: "T", permissions=[], unexpected_requests=[])
+        from unittest import mock
+
+        with mock.patch.object(driver, "IS_WINDOWS", True):  # the Windows scenario's steps
+            chain.judge_tools(conn, "s")
+        return {a.name: (a.status, a.detail) for a in chain.report.assertions}
+
+    def test_third_party_tools_gate_by_default_and_are_only_reported_on_request(self):
+        self.assertEqual(self.judged("gate", False)["tool.git_version"][0], report.FAIL)
+        reported = self.judged("report", False)
+        self.assertEqual(reported["tool.git_version"][0], report.INFO)
+        self.assertIn("did NOT work", reported["tool.git_version"][1])
+        self.assertEqual(reported["tool.system_command"][0], report.PASS)  # still gates
+        self.assertEqual(driver.build_parser().parse_args(["--runtime-root", "r", "--proxy-root", "p"])
+                         .third_party_tools, "gate")
+
     def test_hard_kill_bound_must_stay_below_the_command_timeout(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             driver.main(["--runtime-root", "x", "--proxy-root", "y", "--hard-kill-timeout", "40"])

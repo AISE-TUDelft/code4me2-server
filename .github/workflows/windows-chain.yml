@@ -389,7 +389,10 @@ jobs:
         continue-on-error: true
         timeout-minutes: 25
         shell: cmd
-        run: python code4me2-server\e2e\chain\run_chain.py --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --report "%CHAIN_REPORT%\sac\report.json"
+        # The runner's Git is a third party's program: under real SAC its own cloud reputation decides
+        # (run 48412580776 blocked its clangarm64 DLLs, run 48385635762 did not; a SPEC non-goal), so
+        # it is reported there; Microsoft-signed where.exe, the cmd shims and ping still gate.
+        run: python code4me2-server\e2e\chain\run_chain.py --third-party-tools report --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --report "%CHAIN_REPORT%\sac\report.json"
       - name: "SAC: CodeIntegrity events (no 3077 for a shipped file)"
         id: sac-events
         if: ${{ env.CHAIN_SAC == 'true' }}

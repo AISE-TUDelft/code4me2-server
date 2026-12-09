@@ -46,6 +46,8 @@ WINDOWS_AGENT_IMAGE = "code4me2-agent.exe"
 #: Console hosts Windows may attach under a console process; never ours.
 IGNORED_CHILD_IMAGES = {"conhost.exe"}
 SLEEPER_IMAGES = {"ping.exe"} if IS_WINDOWS else {"sleep"}
+#: Steps that run a tool the runner provides from a third party (not shipped by us).
+THIRD_PARTY_STEPS = {"git_version"}
 END_EVENT = "interaction.completed"
 END_REASON_HOST_CLOSED = "host_closed"
 POSIX_ORPHAN_GRACE_SECONDS = 30
@@ -74,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hard-kill-timeout", type=float, default=20.0,
                         help="Bound for the agent and its tool child to be gone after the proxy is killed (s).")
     parser.add_argument("--skip-hard-kill", action="store_true", help="Run only the graceful chat.")
+    parser.add_argument("--third-party-tools", choices=("gate", "report"), default="gate",
+                        help="Whether the runner's own third-party tools (git) gate the run or are only reported. "
+                             "Under real Smart App Control their trust is their own cloud reputation (a SPEC "
+                             "non-goal); the Microsoft-signed system_command step still gates.")
     parser.add_argument("--keep-temp", action="store_true", help="Keep the temporary workspace and IDE state.")
     return parser
 
@@ -378,11 +384,17 @@ class Chain:
                          + (f"; errors: {errors}" if errors else ""))
 
     def judge_tools(self, conn: AcpConnection, session_id: str) -> None:
-        report, scenario = self.report, self.scenario
+        report, scenario, args = self.report, self.scenario, self.args
         results = self.script.results
         for step in scenario.tool_steps():
             outcome = results.get(step.name)
             name = f"tool.{step.name}"
+            if step.name in THIRD_PARTY_STEPS and args.third_party_tools == "report":
+                verdict = "worked" if outcome and outcome["ok"] else "did NOT work"
+                report.info(name, f"third-party tool on the runner, reported only (--third-party-tools report): "
+                                  f"{verdict}; {outcome['detail'] if outcome else 'no result reached the model'}",
+                            ok=bool(outcome and outcome["ok"]))
+                continue
             if outcome is None:
                 report.check(name, False, "the agent never returned this tool's result to the model",
                              issued=list(self.script.issued))
@@ -401,6 +413,7 @@ class Chain:
         if not IS_WINDOWS:
             report.skip("tool.cmd_shim", "Windows only")
             report.skip("tool.bat_relative", "Windows only")
+            report.skip("tool.system_command", "Windows only")
         answer = conn.answer_text(session_id)
         # The answer token is in no file and no tool argument: only the model's
         # final message can carry it to the client.

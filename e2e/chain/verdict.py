@@ -32,13 +32,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 CLAIMS: Dict[str, str] = {
     "plain": "No policy: the whole chat works on Windows (tools, PATHEXT .cmd shim, .\\tool.bat, Job Object hard "
              "kill, image names, path lengths with LongPathsEnabled=0).",
-    "provenance": "Every shipped PE file is Authenticode-signed or byte-identical (SHA-256) to a file in the exact "
-                  "PyPI wheels the lock files name; nothing else unsigned ships.",
+    "provenance": "The two launchers (renamed python.exe) are validly PSF-signed; every other shipped PE file is "
+                  "byte-identical (SHA-256) to a file in the exact PyPI wheels the lock files name or in the "
+                  "SHA-256-pinned python.org embeddable package (or validly signed); nothing else ships.",
     "sac-on": "Real Smart App Control (VerifiedAndReputableDesktop) was switched on in place.",
     "sac-negative": "Under real Smart App Control, never-seen unsigned code is refused (the controls ran).",
     "sac-positive": "Under real Smart App Control (cloud reputation, nothing pinned): the self-check through the "
                     "descriptor is ok and every native file the runtime and proxy load, loads.",
-    "sac-chain": "Under real Smart App Control: the whole chat works.",
+    "sac-chain": "Under real Smart App Control: the whole chat works (the external-command steps gate on "
+                 "Microsoft-signed where.exe, cmd shims and ping; the runner's own Git is third-party and only "
+                 "reported there).",
     "sac-events": "Under real Smart App Control: no 3077 block for any shipped file.",
     "sac-confirm": "After the chat, a fresh round of never-seen unsigned code is still blocked with 4551 by real "
                    "Smart App Control (it was enforcing from the biting round to the end).",
@@ -49,8 +52,8 @@ CLAIMS: Dict[str, str] = {
     "rep-chain": "Cloud reputation (signers + ISG only): the whole chat works.",
     "rep-events": "Cloud reputation (signers + ISG only): no 3077 block for any shipped file.",
     "pin": "A NEW base policy WITHOUT ISG (signers + runner paths only) plus hash allow rules ONLY for shipped files "
-           "that are unsigned (or signed with an expired certificate) AND proven identical to the locked PyPI wheels "
-           "or the SHA-256-pinned python.org embeddable package; the reputation base is removed.",
+           "proven identical to the locked PyPI wheels or the SHA-256-pinned python.org embeddable package, never "
+           "for the launchers; the reputation base is removed.",
     "pin-negative": "With the pinned rules, never-seen unsigned code is still blocked with 4551.",
     "pin-positive": "Pinned wheels, no reputation: the PSF-signed launcher is trusted by its signature; the "
                     "self-check is ok; every native file the runtime and proxy load, loads.",
@@ -75,9 +78,9 @@ REP_GATES = ("rep-enable", "rep-negative")
 REP_CLOUD_GATES = ("rep-positive", "rep-chain", "rep-events")
 PIN_GATES = ("pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
 CUSTOM_GATES = REP_GATES + REP_CLOUD_GATES + PIN_GATES
-PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted by its signature, nothing unsigned (or expired-signed) "
-                "ships except unmodified files of the locked PyPI wheels and the pinned python.org embeddable package, "
-                "the whole chat works under enforcement. It does NOT prove the cloud "
+PINNED_SCOPE = ("Pinned wheels proves: our launchers are trusted by their PSF signature (never pinned; the same bytes "
+                "without the signature are blocked), every other native file is an unmodified file of the locked PyPI "
+                "wheels or the pinned python.org embeddable package, and the whole chat works under enforcement. It does NOT prove the cloud "
                 "reputation of those wheel files: the reputation stage with cloud protection on (or real Smart App "
                 "Control on the owner's machine) does.")
 
@@ -140,6 +143,9 @@ def chain_lines(label: str, path: Path) -> List[str]:
         lines.append(f"  - failed: {', '.join(failed)}")
     if passed:
         lines.append(f"  - passed: {', '.join(passed)}")
+    for assertion in assertions:
+        if assertion.get("status") == "INFO" and str(assertion.get("name", "")).startswith("tool."):
+            lines.append(f"  - reported only: {assertion.get('name')}: {assertion.get('detail')}")
     return lines
 
 
@@ -248,17 +254,18 @@ def provenance_lines(path: Path) -> List[str]:
     lines = [f"- PE files: {document.get('counts')}"]
     per_wheel: Dict[str, int] = {}
     for entry in document.get("files") or []:
-        if entry.get("verdict") == "wheel":
-            per_wheel[entry.get("wheel")] = per_wheel.get(entry.get("wheel"), 0) + 1
-        elif entry.get("verdict") == "signed-expired":
-            lines.append(f"  - signed, signer certificate expired {entry.get('certificate_not_after')}: "
-                         f"`{entry.get('root')}:{entry.get('relative')}` sha256 `{entry.get('sha256')}`, identical to "
-                         f"`{entry.get('wheel')}`")
+        if entry.get("verdict") in ("wheel", "signed-archive"):
+            kind = "signed" if entry.get("verdict") == "signed-archive" else "unsigned"
+            per_wheel[f"{kind}, identical to `{entry.get('wheel')}`"] = per_wheel.get(
+                f"{kind}, identical to `{entry.get('wheel')}`", 0) + 1
+        elif entry.get("verdict") == "launcher":
+            lines.append(f"  - launcher `{entry.get('root')}:{entry.get('relative')}` sha256 `{entry.get('sha256')}`: "
+                         f"{entry.get('signature_status')} ({entry.get('signer')})")
         elif entry.get("verdict") != "signed":
             lines.append(f"  - {entry.get('verdict')}: `{entry.get('root')}:{entry.get('relative')}` "
                          f"sha256 `{entry.get('sha256')}`")
-    for wheel, count in sorted(per_wheel.items()):
-        lines.append(f"  - unsigned, identical to `{wheel}`: {count}")
+    for label, count in sorted(per_wheel.items()):
+        lines.append(f"  - {label}: {count}")
     return lines
 
 

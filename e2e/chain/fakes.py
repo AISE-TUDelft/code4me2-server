@@ -224,10 +224,11 @@ def _command_output(result: Any) -> Tuple[Optional[int], str]:
     return (code if isinstance(code, int) and not isinstance(code, bool) else None), text
 
 
-def expect_command(token: str) -> Callable[[Any, str], Tuple[bool, str]]:
+def expect_command(token: str, *, ignore_case: bool = False) -> Callable[[Any, str], Tuple[bool, str]]:
     def check(result: Any, raw: str) -> Tuple[bool, str]:
         code, text = _command_output(result)
-        ok = code == 0 and token in text
+        found = token.lower() in text.lower() if ignore_case else token in text
+        ok = code == 0 and found
         return ok, f"exit_code={code} output={text.strip()[:200]!r}"
 
     return check
@@ -309,6 +310,10 @@ class ChainScenario:
                            expect_command("C4M-SHIM-OK alpha")),
                 ScriptStep("bat_relative", "run_command", {"argv": [".\\" + self.bat_name, "beta"], "timeout_seconds": 60},
                            expect_command("C4M-BAT-OK beta")),
+                # An external program that ships with Windows (Microsoft-signed): unlike the
+                # runner's Git, its trust never depends on a third party's cloud reputation.
+                ScriptStep("system_command", "run_command", {"argv": ["where", "where"], "timeout_seconds": 60},
+                           expect_command("where.exe", ignore_case=True)),
             ]
         return steps
 

@@ -185,7 +185,8 @@ class InferenceScriptTest(unittest.TestCase):
         user = {"role": "user", "content": fakes.TOOLS_MARKER + " go"}
         steps = self.scenario.tool_steps()
         self.assertEqual([step.name for step in steps],
-                         ["list_files", "read_file", "edit_file", "write_file", "git_version", "cmd_shim", "bat_relative"])
+                         ["list_files", "read_file", "edit_file", "write_file", "git_version", "cmd_shim", "bat_relative",
+                          "system_command"])
         messages = [user]
         for index, step in enumerate(steps):
             message = self.ask(messages)
@@ -223,6 +224,7 @@ class InferenceScriptTest(unittest.TestCase):
             "git_version": {"exit_code": 0, "stdout": "git version 2.47.1.windows.1\n"},
             "cmd_shim": {"exit_code": 1, "stdout": "", "stderr": "not found"},
             "bat_relative": {"exit_code": 0, "stdout": "C4M-BAT-OK beta\r\n"},
+            "system_command": {"exit_code": 0, "stdout": "C:\\Windows\\System32\\WHERE.EXE\r\n"},
         }
         messages = [{"role": "user", "content": "go"}]
         for index, step in enumerate(steps):
@@ -231,7 +233,8 @@ class InferenceScriptTest(unittest.TestCase):
         self.ask(messages)
         verdicts = {name: outcome["ok"] for name, outcome in self.script.results.items()}
         self.assertEqual(verdicts, {"list_files": True, "read_file": True, "edit_file": True, "write_file": False,
-                                    "git_version": True, "cmd_shim": False, "bat_relative": True})
+                                    "git_version": True, "cmd_shim": False, "bat_relative": True,
+                                    "system_command": True})
 
     def test_hang_scenario_and_tool_less_requests(self):
         message = self.ask([{"role": "user", "content": [{"type": "text", "text": fakes.HANG_MARKER}]}])

@@ -10,32 +10,34 @@ Standard library only; runs before any App Control policy is enforced.
     Authenticode status, because only Windows can verify a signature.
 
 ``check --root <label>=<dir> ... --signatures <json> --wheels <dir> --out <json>
-[--embeddable <zip> --embeddable-sha256 <hex>] [--pin-dir <dir>]``
+[--embeddable <zip> --embeddable-sha256 <hex>] [--launcher <name> ...] [--pin-dir <dir>]``
     Joins every PE file with its signature record and with the PE members of
     the wheels in ``--wheels`` (downloaded by pip from the exact pins of the lock
     files) and of the python.org embeddable package (checked against the
     SHA-256 the runtime build pins). Verdicts:
 
-    * ``signed``: status ``Valid`` and the signer certificate has not expired;
-    * ``wheel``: unsigned, byte-identical (SHA-256) to a file in one of the wheels
-      (or in the embeddable package);
-    * ``signed-expired``: ``Valid``, but the signer certificate has expired, so an
-      App Control policy with "Revoked Expired As Unsigned" (the Smart App Control
-      template) treats it as unsigned; it must be byte-identical to a file in the
-      embeddable package or a wheel.
+    * ``launcher``: one of the ``--launcher`` names (default: the renamed
+      python.exe of the runtime and of the proxy) with status ``Valid``. Its
+      trust must come from its signature, so it is never pinned;
+    * ``wheel``: unsigned, byte-identical (SHA-256) to a file in one of the
+      wheels or the embeddable package;
+    * ``signed-archive``: ``Valid`` and byte-identical to an archive file;
+      pinned too, because a signature alone is not always enough (python.org's
+      ``libffi-8.dll``: a timestamped PSF signature whose certificate expired
+      2025-01-15 is refused by the Smart App Control template without ISG);
+    * ``signed``: ``Valid``, in no archive (trusted by its signature only).
 
-    Anything else fails: an unsigned (or expired-signed) PE that matches no
-    archive file, or a PE with no signature record. ``--pin-dir`` receives one
-    copy of each distinct ``wheel``/``signed-expired`` file (renamed to
-    ``.dll``/``.exe`` so ConfigCI's scanner sees it) for the pinned hash rules,
-    plus ``pins.json`` naming the archive each one came from.
+    Anything else fails: a launcher without a valid signature, an unsigned PE
+    that matches no archive file, or a PE with no signature record.
+    ``--pin-dir`` receives one copy of each distinct ``wheel``/``signed-archive``
+    file (renamed to ``.dll``/``.exe`` so ConfigCI's scanner sees it) for the
+    pinned hash rules, plus ``pins.json`` naming the archive each came from.
 
 Exit status: 0 when every PE file is accounted for, 1 when one is not, 2 on bad input.
 """
 from __future__ import annotations
 
 import argparse
-import datetime as _dt
 import hashlib
 import json
 import os
@@ -46,8 +48,12 @@ import zipfile
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 
-SIGNED, WHEEL, EXPIRED, UNMATCHED, NO_RECORD = "signed", "wheel", "signed-expired", "unmatched", "no-signature-record"
-PINNED_VERDICTS = (WHEEL, EXPIRED)
+SIGNED, WHEEL, SIGNED_ARCHIVE, LAUNCHER = "signed", "wheel", "signed-archive", "launcher"
+UNMATCHED, NO_RECORD, LAUNCHER_UNSIGNED = "unmatched", "no-signature-record", "launcher-not-signed"
+FAILING = (UNMATCHED, NO_RECORD, LAUNCHER_UNSIGNED)
+PINNED_VERDICTS = (WHEEL, SIGNED_ARCHIVE)
+#: The renamed, PSF-signed python.exe that starts the runtime and the proxy.
+DEFAULT_LAUNCHERS = ("code4me2-agent.exe", "telemetry-acp-proxy.exe")
 VALID = "Valid"
 PIN_MANIFEST = "pins.json"
 #: Extensions ConfigCI's file scanner recognises; other PE files are pinned as .dll.
@@ -160,28 +166,8 @@ def wheel_index(wheels: Path) -> Tuple[Dict[str, List[Dict[str, str]]], List[Dic
     return archive_index(sorted(wheels.glob("*.whl")))
 
 
-def certificate_expired(record: Optional[Dict[str, Any]], now: Optional[_dt.datetime] = None) -> bool:
-    """Whether the signer certificate's NotAfter (ISO-8601, from ``signatures``) lies in the past."""
-    raw = str((record or {}).get("not_after") or "")
-    if not raw:
-        return False
-    text = raw.strip().replace("Z", "+00:00")
-    if "." in text:
-        head, _, tail = text.partition(".")
-        digits = "".join(ch for ch in tail if ch.isdigit())
-        zone = tail[len(digits):]
-        text = f"{head}.{digits[:6].ljust(6, '0')}{zone}"
-    try:
-        moment = _dt.datetime.fromisoformat(text)
-    except ValueError:
-        return False
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_dt.timezone.utc)
-    return moment < (now or _dt.datetime.now(_dt.timezone.utc))
-
-
 def classify(label: str, root: Path, path: Path, signatures: Dict[str, Dict[str, Any]],
-             index: Dict[str, List[Dict[str, str]]]) -> Dict[str, Any]:
+             index: Dict[str, List[Dict[str, str]]], launchers: Sequence[str] = DEFAULT_LAUNCHERS) -> Dict[str, Any]:
     digest = sha256_file(path)
     record = signatures.get(path_key(str(path)))
     status = str(record.get("status")) if record else None
@@ -194,26 +180,28 @@ def classify(label: str, root: Path, path: Path, signatures: Dict[str, Dict[str,
         "size": path.stat().st_size,
         "signature_status": status,
         "signer": (record or {}).get("signer"),
+        "certificate_not_after": (record or {}).get("not_after"),
         "wheel": matches[0]["wheel"] if matches else None,
         "wheel_member": matches[0]["member"] if matches else None,
     }
-    entry["certificate_not_after"] = (record or {}).get("not_after")
     if record is None:
         entry["verdict"] = NO_RECORD
-    elif status == VALID and not certificate_expired(record):
-        entry["verdict"] = SIGNED
+    elif path.name.lower() in {name.lower() for name in launchers}:
+        entry["verdict"] = LAUNCHER if status == VALID else LAUNCHER_UNSIGNED
     elif matches:
-        entry["verdict"] = EXPIRED if status == VALID else WHEEL
+        entry["verdict"] = SIGNED_ARCHIVE if status == VALID else WHEEL
+    elif status == VALID:
+        entry["verdict"] = SIGNED
     else:
         entry["verdict"] = UNMATCHED
     return entry
 
 
 def check(roots: Sequence[Tuple[str, Path]], signatures: Dict[str, Dict[str, Any]], wheels: Path,
-          extra_archives: Sequence[Path] = ()) -> Dict[str, Any]:
+          extra_archives: Sequence[Path] = (), launchers: Sequence[str] = DEFAULT_LAUNCHERS) -> Dict[str, Any]:
     index, inventory = archive_index(sorted(wheels.glob("*.whl")) + list(extra_archives))
     root_paths = dict(roots)
-    files = [classify(label, root_paths[label], path, signatures, index) for label, path in pe_files(roots)]
+    files = [classify(label, root_paths[label], path, signatures, index, launchers) for label, path in pe_files(roots)]
     counts: Dict[str, int] = {}
     for entry in files:
         counts[entry["verdict"]] = counts.get(entry["verdict"], 0) + 1
@@ -222,7 +210,8 @@ def check(roots: Sequence[Tuple[str, Path]], signatures: Dict[str, Dict[str, Any
         "wheels": inventory,
         "counts": counts,
         "files": files,
-        "ok": bool(files) and not any(entry["verdict"] in (UNMATCHED, NO_RECORD) for entry in files),
+        "ok": bool(files) and not any(entry["verdict"] in FAILING for entry in files)
+        and any(entry["verdict"] == LAUNCHER for entry in files),
     }
 
 
@@ -266,19 +255,20 @@ def summary_lines(result: Dict[str, Any]) -> List[str]:
              f"wheels indexed: {len(result['wheels'])}"]
     per_wheel: Dict[str, int] = {}
     for entry in result["files"]:
-        if entry["verdict"] == WHEEL:
-            per_wheel[entry["wheel"]] = per_wheel.get(entry["wheel"], 0) + 1
-        elif entry["verdict"] == EXPIRED:
-            lines.append(f"  signed, but the signer certificate expired {entry['certificate_not_after']}; byte-identical "
-                         f"to {entry['wheel']}: {entry['root']}:{entry['relative']}")
-    for wheel, count in sorted(per_wheel.items()):
-        lines.append(f"  unsigned, byte-identical to {wheel}: {count} file(s)")
+        if entry["verdict"] in PINNED_VERDICTS:
+            key = ("signed" if entry["verdict"] == SIGNED_ARCHIVE else "unsigned", entry["wheel"])
+            per_wheel[key] = per_wheel.get(key, 0) + 1
+        elif entry["verdict"] == LAUNCHER:
+            lines.append(f"  launcher (trusted by its signature, never pinned): {entry['root']}:{entry['relative']} "
+                         f"signed by {entry['signer']}")
+    for (kind, wheel), count in sorted(per_wheel.items()):
+        lines.append(f"  {kind}, byte-identical to {wheel}: {count} file(s)")
     for entry in result["files"]:
-        if entry["verdict"] in (UNMATCHED, NO_RECORD):
+        if entry["verdict"] in FAILING:
             lines.append(f"::error::{entry['verdict']}: {entry['root']}:{entry['relative']} sha256 {entry['sha256']} "
                          f"(signature {entry['signature_status']})")
-    lines.append("provenance: OK - every shipped PE file is signed with a current certificate or an unmodified "
-                 "file of a locked wheel or the pinned embeddable package"
+    lines.append("provenance: OK - the launchers are validly signed; every other shipped PE file is an unmodified "
+                 "file of a locked wheel or the pinned embeddable package (or validly signed)"
                  if result["ok"] else "provenance: FAILED")
     return lines
 
@@ -321,6 +311,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     checking.add_argument("--pin-dir", type=Path)
     checking.add_argument("--embeddable", type=Path, help="python.org embeddable package the runtime was built from")
     checking.add_argument("--embeddable-sha256", help="its pinned SHA-256 (required with --embeddable)")
+    checking.add_argument("--launcher", action="append", help="file name trusted by its signature only (repeatable)")
     args = parser.parse_args(argv)
     if args.command == "embed-pin":
         try:
@@ -357,7 +348,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                   file=sys.stderr)
             return 2
         extra.append(args.embeddable)
-    result = check(roots, signatures, args.wheels, extra)
+    result = check(roots, signatures, args.wheels, extra, args.launcher or DEFAULT_LAUNCHERS)
     if args.pin_dir is not None:
         result["pins"] = write_pins(result, args.pin_dir)
         result["pin_dir"] = str(args.pin_dir)
