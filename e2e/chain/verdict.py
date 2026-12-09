@@ -13,8 +13,10 @@ Variants (``--mode``):
   policy-free chain, provenance, the switch, the negative controls. When the
   switch bites: positive controls, the chain and the event report under it.
   When it does not bite: the custom-policy gates (fallback).
-* ``custom``: the custom App Control policy. The ``reputation`` stage (pure
-  ISG) is informational; the ``pinned-wheels`` stage gates.
+* ``custom``: the custom App Control policy. The ``reputation`` stage (signers
+  + ISG) gates when Defender's cloud-delivered protection is on (the
+  ``defender`` step's ``cloud`` output), else it only records; the
+  ``pinned-wheels`` stage (no ISG, hash rules for the wheel files) always gates.
 
 Standard library only.
 """
@@ -38,31 +40,42 @@ CLAIMS: Dict[str, str] = {
                     "descriptor is ok and every native file the runtime and proxy load, loads.",
     "sac-chain": "Under real Smart App Control: the whole chat works.",
     "sac-events": "Under real Smart App Control: no 3077 block for any shipped file.",
-    "rep-enable": "Custom policy from the inbox SmartAppControl.xml (signers + ISG) is enforced.",
+    "rep-enable": "Custom policy from the inbox SmartAppControl.xml (signers + ISG reputation) is enforced.",
     "rep-negative": "Under the custom policy, never-seen unsigned code is blocked with 4551 (the policy bites).",
-    "pin": "Hash allow rules added ONLY for unsigned shipped files proven identical to the locked PyPI wheels.",
+    "rep-positive": "Cloud reputation (Defender cloud protection on; signers + ISG only, no hash or path rule for "
+                    "any shipped file): the self-check is ok and every native file the runtime and proxy load, loads.",
+    "rep-chain": "Cloud reputation (signers + ISG only): the whole chat works.",
+    "rep-events": "Cloud reputation (signers + ISG only): no 3077 block for any shipped file.",
+    "pin": "A NEW base policy WITHOUT ISG (signers + runner paths only) plus hash allow rules ONLY for unsigned "
+           "shipped files proven identical to the locked PyPI wheels; the reputation base is removed.",
     "pin-negative": "With the pinned rules, never-seen unsigned code is still blocked with 4551.",
-    "pin-positive": "Pinned wheels: the PSF-signed launcher is trusted; the self-check is ok; every native file "
-                    "the runtime and proxy load, loads.",
-    "pin-chain": "Pinned wheels: the whole chat works under enforcement.",
-    "pin-events": "Pinned wheels: no 3077 block for any shipped file.",
+    "pin-positive": "Pinned wheels, no reputation: the PSF-signed launcher is trusted by its signature; the "
+                    "self-check is ok; every native file the runtime and proxy load, loads.",
+    "pin-chain": "Pinned wheels, no reputation: the whole chat works under enforcement.",
+    "pin-events": "Pinned wheels, no reputation: no 3077 block for any shipped file.",
 }
 INFORMATIONAL: Dict[str, str] = {
-    "defender": "Defender/cloud protection state, the attempt to enable it, ISG diagnostics switched on.",
+    "defender": "Defender state; cloud-delivered protection (MAPS) and real-time monitoring switched on; ISG "
+                "diagnostics. Its `cloud` output decides whether the reputation stage gates.",
     "sac-baseline": "Before the switch the same negative controls run (A/B: the switch causes the blocks).",
     "sac-unused": "Under real SAC: never-imported shipped natives (report only).",
-    "rep-positive": "Pure ISG reputation on this image: which shipped natives it vouches for (report only).",
-    "rep-events": "Pure ISG reputation: CodeIntegrity events (report only).",
+    "rep-positive": "Pure ISG reputation with cloud protection OFF: which shipped natives it vouches for (report only).",
+    "rep-events": "Pure ISG reputation with cloud protection OFF: CodeIntegrity events (report only).",
+    "rep-unused": "Cloud reputation: never-imported shipped natives (report only).",
     "pin-unused": "Pinned wheels: never-imported shipped natives (report only).",
-    "verbose": "CodeIntegrity Verbose channel (3090/3091/3092).",
+    "verbose": "CodeIntegrity Verbose channel (3092: a file ISG did not vouch for).",
 }
 COMMON_GATES = ("plain", "provenance")
 SAC_GATES = ("sac-on", "sac-negative")
 SAC_BITE_GATES = ("sac-positive", "sac-chain", "sac-events")
-CUSTOM_GATES = ("rep-enable", "rep-negative", "pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
-PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted, nothing unsigned ships except unmodified PyPI wheel "
-                "files, the whole chat works under enforcement. It does NOT prove the cloud reputation of those "
-                "wheel files: real Smart App Control (or the owner's machine) does.")
+REP_GATES = ("rep-enable", "rep-negative")
+REP_CLOUD_GATES = ("rep-positive", "rep-chain", "rep-events")
+PIN_GATES = ("pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
+CUSTOM_GATES = REP_GATES + REP_CLOUD_GATES + PIN_GATES
+PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted by its signature, nothing unsigned ships except "
+                "unmodified PyPI wheel files, the whole chat works under enforcement. It does NOT prove the cloud "
+                "reputation of those wheel files: the reputation stage with cloud protection on (or real Smart App "
+                "Control on the owner's machine) does.")
 
 
 def outcome(steps: Dict[str, Any], step: str) -> str:
@@ -75,13 +88,23 @@ def sac_bites(steps: Dict[str, Any]) -> bool:
     return (entry.get("outputs") or {}).get("bites") == "true"
 
 
+def cloud_on(steps: Dict[str, Any]) -> bool:
+    entry = steps.get("defender") or {}
+    return (entry.get("outputs") or {}).get("cloud") == "true"
+
+
+def custom_gates(steps: Dict[str, Any]) -> Tuple[str, ...]:
+    """Reputation gates only with cloud-delivered protection on; pinned wheels always."""
+    return REP_GATES + (REP_CLOUD_GATES if cloud_on(steps) else ()) + PIN_GATES
+
+
 def gates(mode: str, steps: Dict[str, Any]) -> Tuple[List[str], Optional[bool]]:
     """The gating steps for this variant, and whether real SAC bit (None outside ``sac``)."""
     if mode == "sac":
         bites = sac_bites(steps)
-        return list(COMMON_GATES + SAC_GATES + (SAC_BITE_GATES if bites else CUSTOM_GATES)), bites
+        return list(COMMON_GATES + SAC_GATES + (SAC_BITE_GATES if bites else custom_gates(steps))), bites
     if mode == "custom":
-        return list(COMMON_GATES + CUSTOM_GATES), None
+        return list(COMMON_GATES + custom_gates(steps)), None
     raise ValueError(f"unknown mode {mode!r}")
 
 
@@ -92,7 +115,7 @@ def failed_gates(mode: str, steps: Dict[str, Any]) -> List[str]:
 
 def _load(path: Path) -> Optional[Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
 
@@ -188,6 +211,23 @@ def sac_switch_lines(path: Path) -> List[str]:
     return lines
 
 
+def defender_lines(path: Path, cloud: bool) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return [f"Defender cloud-delivered protection on: {cloud} (no defender.json)"]
+
+    def state(key: str) -> str:
+        snapshot = document.get(key) or {}
+        preferences = snapshot.get("preferences") or {}
+        status = snapshot.get("status") or {}
+        return (f"MAPSReporting={preferences.get('MAPSReporting')} "
+                f"RealTimeProtection={status.get('RealTimeProtectionEnabled')} "
+                f"TamperProtected={status.get('IsTamperProtected')}")
+
+    return [f"Defender before: {state('before')}; after: {state('after')}; cloud-delivered protection on: "
+            f"**{cloud}** (the reputation stage {'gates' if cloud else 'only records'})"]
+
+
 def provenance_lines(path: Path) -> List[str]:
     document = _load(path)
     if not isinstance(document, dict):
@@ -222,12 +262,14 @@ def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) ->
         lines.append(f"| `{step}` | {CLAIMS.get(step, '')} | {outcome(steps, step)} |")
     lines += ["", "| informational | what it shows | outcome |", "| --- | --- | --- |"]
     for step, text in INFORMATIONAL.items():
-        if step in steps:
+        if step in steps and step not in required:
             lines.append(f"| `{step}` | {text} | {outcome(steps, step)} |")
+    lines += [""] + defender_lines(report_dir / "defender" / "defender.json", cloud_on(steps))
     if any(step in required for step in CUSTOM_GATES):
         lines += ["", f"_{PINNED_SCOPE}_"]
     lines += ["", "### Chats"]
-    for label, name in (("no policy", "plain"), ("real Smart App Control", "sac"), ("pinned wheels", "pinned")):
+    for label, name in (("no policy", "plain"), ("real Smart App Control", "sac"),
+                        ("cloud reputation (signers + ISG)", "reputation"), ("pinned wheels, no ISG", "pinned")):
         if (report_dir / name / "report.json").exists() or name == "plain":
             lines += chain_lines(label, report_dir / name / "report.json")
     lines += ["", "### Provenance"] + provenance_lines(report_dir / "provenance" / "pe-provenance.json")
@@ -243,7 +285,8 @@ def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) ->
     for label, relative in (("real SAC", "sac/controls.json"), ("reputation (pure ISG)", "reputation/controls.json"),
                             ("pinned wheels", "pinned/controls.json")):
         section += blocked_lines(label, report_dir / relative)
-    for label, relative in (("real SAC", "sac/unused.json"), ("pinned wheels", "pinned/unused.json")):
+    for label, relative in (("real SAC", "sac/unused.json"), ("reputation", "reputation/unused.json"),
+                            ("pinned wheels", "pinned/unused.json")):
         section += unused_lines(label, report_dir / relative)
     if section:
         lines += ["", "### Positive controls and blocked shipped files"] + section

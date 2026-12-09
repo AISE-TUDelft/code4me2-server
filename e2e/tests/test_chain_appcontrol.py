@@ -254,6 +254,12 @@ class AppControlScriptTest(unittest.TestCase):
         self.assertNotRegex(supplemental, r"-Level\s+(?!Hash)\w+")
         # The base policy must accept the supplemental one (option 17).
         self.assertRegex(text, r"foreach \(\$option in @\([^)]*\b17\b")
+        # The pinned stage's base drops ISG, so its claim does not lean on cloud reputation.
+        self.assertRegex(text, r"if \(\$NoIsg\) \{ Set-RuleOption -FilePath \$policy -Option 14 -Delete \}")
+        pin = code_only((CHAIN / "appcontrol.ps1").read_text(encoding="utf-8"))
+        pin = pin[pin.index("function Invoke-Pin"):pin.index("function Invoke-Disable")]
+        self.assertIn("'-NoIsg'", pin)
+        self.assertIn("'--remove-policy', ([string] $state.policy_id)", pin)
 
     def test_every_subcommand_is_dispatched(self):
         text = (CHAIN / "appcontrol.ps1").read_text(encoding="utf-8")

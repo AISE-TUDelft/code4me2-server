@@ -410,13 +410,16 @@ files name (pip downloads them before anything is enforced), then:
   custom policy below.
 - `windows-x64-custom` (`windows-2025`): a custom policy from the inbox
   `SmartAppControl.xml` (`chain/appcontrol.ps1 enable`; template provenance in
-  `chain/policy/PROVENANCE.md`). Stage *reputation* (signers + ISG only) is
-  informational: this image has cloud protection off, and the leg records what ISG
-  vouches for. Stage *pinned wheels* (`appcontrol.ps1 pin`: a supplemental policy with
-  hash rules only for the wheel-identical files) gates. It proves the PSF-signed
-  launcher is trusted, nothing unsigned ships except unmodified PyPI wheel files, and
-  the whole chat works under enforcement; it does not prove those files' cloud
-  reputation.
+  `chain/policy/PROVENANCE.md`). The runner images ship Defender's cloud-delivered
+  protection off (`MAPSReporting` 0), so `appcontrol.ps1 defender` switches it on
+  first. Stage *reputation* (signers + ISG only, no rule for any shipped file) gates
+  when cloud protection is on: then it is the cloud-reputation claim (controls, the
+  chain, no 3077); otherwise it only records. Stage *pinned wheels*
+  (`appcontrol.ps1 pin`: a new base policy without ISG plus a supplemental policy with
+  hash rules only for the wheel-identical files) always gates. It proves the
+  PSF-signed launcher is trusted by its signature, nothing unsigned ships except
+  unmodified PyPI wheel files, and the whole chat works under enforcement; it does not
+  prove those files' cloud reputation.
 
 Positive controls (`controls.py positive`) require the runtime self-check (code `ok`)
 and every native file the runtime (its self-check list) and the proxy import, or that

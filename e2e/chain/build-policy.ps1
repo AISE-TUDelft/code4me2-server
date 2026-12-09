@@ -9,8 +9,9 @@
 
   -Mode base          <Work>\<Name>.xml and <Work>\<PolicyID>.cip from the template
                       -Source, with the FilePath allow rules in -RulesFile (runner
-                      directories only), enforced, ISG on, script enforcement off,
-                      supplemental policies allowed.
+                      directories only), enforced, ISG on (off with -NoIsg: then only
+                      signers, the runner paths and supplemental rules allow code),
+                      script enforcement off, supplemental policies allowed.
   -Mode supplemental  A supplemental policy for -BasePolicyId with one Hash rule set
                       per file in the directory -Source (the pinned wheel files),
                       user-mode. -Expected is the number of files that must each get
@@ -23,7 +24,8 @@ param(
     [string] $RulesFile,
     [ValidateSet('base', 'supplemental')] [string] $Mode = 'base',
     [string] $BasePolicyId,
-    [int] $Expected = 0
+    [int] $Expected = 0,
+    [switch] $NoIsg
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,7 +34,9 @@ New-Item -ItemType Directory -Force -Path $Work | Out-Null
 
 if ($Mode -eq 'supplemental') {
     if (-not $BasePolicyId) { throw '-BasePolicyId is required for a supplemental policy' }
-    $scanned = @(Get-SystemDriver -ScanPath $Source -UserPEs -NoScript -NoShadowCopy)
+    # Get-SystemDriver writes ONE collection object; the pipeline unrolls it into DriverFile items
+    # (@(...) alone would wrap the collection itself, which -DriverFiles cannot bind).
+    $scanned = @(Get-SystemDriver -ScanPath $Source -UserPEs -NoScript -NoShadowCopy | ForEach-Object { $_ })
     Write-Host "Scanned $($scanned.Count) file(s) in $Source"
     if ($scanned.Count -eq 0) { throw "Get-SystemDriver found no PE file in $Source" }
     $hashRules = @(New-CIPolicyRule -DriverFiles $scanned -Level Hash)
@@ -86,6 +90,7 @@ Merge-CIPolicy -PolicyPaths $templateCopy -Rules $rules -OutputFilePath $policy 
 # wheels), 18 FilePath rules on user-writable runner paths.
 foreach ($option in @(0, 6, 11, 14, 16, 17, 18)) { Set-RuleOption -FilePath $policy -Option $option }
 try { Set-RuleOption -FilePath $policy -Option 3 -Delete } catch { Write-Host 'Audit mode already absent' }
+if ($NoIsg) { Set-RuleOption -FilePath $policy -Option 14 -Delete }
 Set-CIPolicyIdInfo -FilePath $policy -PolicyName $Name -ResetPolicyID | Out-Null
 
 [xml] $final = Get-Content -LiteralPath $policy -Raw
@@ -94,5 +99,6 @@ if (-not $id) { throw 'The merged policy has no PolicyID' }
 $options = @($final.SiPolicy.Rules.Rule | ForEach-Object { $_.Option })
 Write-Host ("Policy options:`n  " + ($options -join "`n  "))
 if ($options -contains 'Enabled:Audit Mode') { throw 'The policy is still in audit mode' }
+if ($NoIsg -and ($options -contains 'Enabled:Intelligent Security Graph Authorization')) { throw 'ISG is still enabled' }
 ConvertFrom-CIPolicy -XmlFilePath $policy -BinaryFilePath (Join-Path $Work "$id.cip") | Out-Null
 Write-Output $id

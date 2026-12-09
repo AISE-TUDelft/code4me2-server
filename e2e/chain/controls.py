@@ -697,7 +697,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     positive.add_argument("--out", type=Path, required=True)
     positive.add_argument("--observed", type=Path, help="the policy-free chain's report.json (loaded_modules)")
     positive.add_argument("--provenance", type=Path)
-    positive.add_argument("--informational", action="store_true")
+    strictness = positive.add_mutually_exclusive_group()
+    strictness.add_argument("--informational", action="store_true", help="record, never fail")
+    strictness.add_argument("--strict", action="store_true", help="fail on any problem (the default)")
 
     unused = commands.add_parser("unused")
     unused.add_argument("--runtime-root", type=Path, required=True)
@@ -718,7 +720,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     events.add_argument("--controls", help="directory holding the negative controls (expected blocks)")
     events.add_argument("--provenance", type=Path)
     events.add_argument("--out", type=Path, required=True)
-    events.add_argument("--informational", action="store_true")
+    event_strictness = events.add_mutually_exclusive_group()
+    event_strictness.add_argument("--informational", action="store_true", help="record, never fail")
+    event_strictness.add_argument("--strict", action="store_true", help="fail on a shipped 3077 (the default)")
 
     verbose = commands.add_parser("verbose-dump")
     verbose.add_argument("--out", type=Path, required=True)

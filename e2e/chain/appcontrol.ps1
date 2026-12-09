@@ -16,17 +16,23 @@
                 verify with `CiTool -lp` that it is enforced, export C4M_APPCONTROL_STARTED.
                 This is the "reputation" stage: whatever runs is trusted by a signature
                 or by ISG reputation.
-    pin         The "pinned-wheels" stage: a supplemental policy with Hash rules for the
-                files in -PinDir (provenance.py copies there only unsigned shipped files
-                proven byte-identical to the locked PyPI wheels). Export
+    pin         The "pinned-wheels" stage, independent of cloud reputation: a NEW base
+                policy from the same template WITHOUT ISG (signers + the runner paths
+                only), a supplemental policy with Hash rules for the files in -PinDir
+                (provenance.py copies there only unsigned shipped files proven
+                byte-identical to the locked PyPI wheels), then the reputation base is
+                removed. Even if that removal waited for a reboot, two base policies
+                must both allow a file, so the ISG-free policy still decides. Export
                 C4M_APPCONTROL_PINNED.
-    disable     Remove the supplemental and the base policy (idempotent).
+    disable     Remove every chain policy (idempotent).
     signatures  Authenticode status of each file listed in -ListFile, as JSON in -OutFile
                 (run before any policy; provenance.py joins it with the wheels).
-    defender    Informational: Defender and cloud-protection state, an attempt to switch
-                cloud protection (MAPS) and real-time monitoring on so ISG can reach the
-                cloud, ISG diagnostic events (CI TestFlags 0x300 -> 3090/3091/3092) and the
-                CodeIntegrity Verbose channel. Never fails.
+    defender    Defender and cloud-protection state, an attempt to switch cloud-delivered
+                protection (MAPS) and real-time monitoring on so ISG can reach the cloud
+                (GitHub's images ship MAPSReporting 0), ISG diagnostic events (CI
+                TestFlags 0x300) and the CodeIntegrity Verbose channel. Writes the step
+                output cloud=true|false (the reputation stage gates only when true).
+                Never fails.
 
   The negative/positive controls and the event report are Python (controls.py): they
   must also run under real Smart App Control, where unsigned PowerShell may be
@@ -67,6 +73,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 $PolicyName = 'c4m-chain-signed-reputable'
 $SupplementalName = 'c4m-chain-pinned-wheels'
+$PinnedBaseName = 'c4m-chain-signers-no-isg'
 $ExamplePolicies = Join-Path $env:windir 'schemas\CodeIntegrity\ExamplePolicies'
 $InboxSac = Join-Path $ExamplePolicies 'SmartAppControl.xml'
 $InboxAllowMicrosoft = Join-Path $ExamplePolicies 'AllowMicrosoft.xml'
@@ -242,26 +249,49 @@ function Invoke-Pin {
     if ($pinned.Count -eq 0) { throw "No file to pin in $PinDir" }
     Write-Host "Pinning $($pinned.Count) distinct wheel-identical file(s) by hash:"
     $pinned | ForEach-Object { Write-Host "  $($_.Name)" }
-    $work = Join-Path $WorkDir 'policy'
+    $work = Join-Path $WorkDir 'policy-pinned'
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $rulesFile = Join-Path $work 'allow-rules.txt'
+    Set-Content -LiteralPath $rulesFile -Value @($state.allow_rules) -Encoding utf8BOM
 
+    Write-Section 'Build the ISG-free base policy (Windows PowerShell, ConfigCI)'
+    $pinnedBaseId = Invoke-PolicyBuild @('-Mode', 'base', '-Source', ([string] $state.template_path), '-Work', $work,
+        '-Name', $PinnedBaseName, '-RulesFile', $rulesFile, '-NoIsg')
+    Close-Section
     Write-Section 'Build the pinned-wheels supplemental policy (Windows PowerShell, ConfigCI)'
     $supplementalId = Invoke-PolicyBuild @('-Mode', 'supplemental', '-Source', $PinDir, '-Work', $work, '-Name', $SupplementalName,
-        '-BasePolicyId', ([string] $state.policy_id), '-Expected', [string] $pinned.Count)
+        '-BasePolicyId', $pinnedBaseId, '-Expected', [string] $pinned.Count)
     Close-Section
-    $binary = Join-Path $work "$supplementalId.cip"
-    if (-not (Test-Path -LiteralPath $binary)) { throw "The compiled supplemental policy $binary is missing" }
+    foreach ($id in @($pinnedBaseId, $supplementalId)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $work "$id.cip"))) { throw "The compiled policy $id.cip is missing" }
+    }
+
+    # Record before applying, so `disable` removes whatever got applied.
+    $state | Add-Member -NotePropertyName pinned_base_id -NotePropertyValue $pinnedBaseId -Force
+    $state | Add-Member -NotePropertyName supplemental_id -NotePropertyValue $supplementalId -Force
+    Save-State $state
+    foreach ($id in @($pinnedBaseId, $supplementalId)) {
+        $applied = Invoke-CiTool @('--update-policy', (Join-Path $work "$id.cip"), '-json')
+        if ($applied.ExitCode -ne 0) { throw "CiTool --update-policy $id failed with exit $($applied.ExitCode)" }
+    }
+    $removed = Invoke-CiTool @('--remove-policy', ([string] $state.policy_id), '-json')
+    Write-Host "Removed the reputation base $($state.policy_id) (CiTool exit $($removed.ExitCode))"
+    $listing = Get-CiPolicies
+    foreach ($id in @($pinnedBaseId, $supplementalId, [string] $state.policy_id)) {
+        $wanted = Get-NormalizedId $id
+        $found = @($listing | Where-Object { (Get-NormalizedId ([string] $_.PolicyID)) -eq $wanted })
+        if ($found.Count -eq 0) { Write-Host "Not listed: $id" }
+        $found | ForEach-Object { Write-Host "Listed: $($_.FriendlyName) $($_.PolicyID) base=$($_.BasePolicyID) IsEnforced=$($_.IsEnforced) IsAuthorized=$($_.IsAuthorized)" }
+    }
+    $enforcedBase = @($listing | Where-Object { (Get-NormalizedId ([string] $_.PolicyID)) -eq (Get-NormalizedId $pinnedBaseId) -and $_.IsEnforced -eq $true })
+    if ($enforcedBase.Count -eq 0) { throw "The ISG-free base policy $pinnedBaseId is not enforced" }
+    $supplemental = @($listing | Where-Object { (Get-NormalizedId ([string] $_.PolicyID)) -eq (Get-NormalizedId $supplementalId) })
+    if ($supplemental.Count -eq 0) { throw "The supplemental policy $supplementalId is not listed" }
 
     $pinnedAt = (Get-Date).ToUniversalTime()
-    $applied = Invoke-CiTool @('--update-policy', $binary, '-json')
-    if ($applied.ExitCode -ne 0) { throw "CiTool --update-policy (supplemental) failed with exit $($applied.ExitCode)" }
-    $wanted = Get-NormalizedId $supplementalId
-    $listed = @(Get-CiPolicies | Where-Object { (Get-NormalizedId ([string] $_.PolicyID)) -eq $wanted })
-    if ($listed.Count -eq 0) { throw "Supplemental policy $supplementalId is not listed by CiTool -lp" }
-    $listed | ForEach-Object { Write-Host "Listed: $($_.FriendlyName) base=$($_.BasePolicyID) IsEnforced=$($_.IsEnforced) IsAuthorized=$($_.IsAuthorized)" }
-    $state | Add-Member -NotePropertyName supplemental_id -NotePropertyValue $supplementalId -Force
     $state | Add-Member -NotePropertyName pinned_at -NotePropertyValue $pinnedAt.ToString('o') -Force
     Save-State $state
-    Write-Host "PINNED: $supplementalId supplements $($state.policy_id) since $($pinnedAt.ToString('o'))"
+    Write-Host "PINNED: base $pinnedBaseId (no ISG) + supplemental $supplementalId since $($pinnedAt.ToString('o'))"
     if ($env:GITHUB_ENV) { "C4M_APPCONTROL_PINNED=$($pinnedAt.ToString('o'))" | Add-Content -LiteralPath $env:GITHUB_ENV }
 }
 
@@ -269,7 +299,9 @@ function Invoke-Disable {
     $state = Read-State
     if (-not $state -or -not $state.policy_id) { Write-Host "No chain policy recorded in $StateFile; nothing to remove."; return }
     $ids = @()
-    if ($state.PSObject.Properties['supplemental_id'] -and $state.supplemental_id) { $ids += [string] $state.supplemental_id }
+    foreach ($key in 'supplemental_id', 'pinned_base_id') {
+        if ($state.PSObject.Properties[$key] -and $state.$key) { $ids += [string] $state.$key }
+    }
     $ids += [string] $state.policy_id
     foreach ($id in $ids) {
         $removed = Invoke-CiTool @('--remove-policy', $id, '-json')
@@ -354,6 +386,13 @@ function Invoke-Defender {
             Select-Object * -ExcludeProperty PS*
     } catch { $document.ci_policy_registry = "unreadable: $($_.Exception.Message)" }
     Write-Host "CI TestFlags: $($document.ci_testflags); $($document.verbose_channel)"
+    # Cloud-delivered protection on (MAPS reporting, antimalware service running): ISG can ask
+    # Microsoft's cloud, as on a consumer Windows 11 where it is on by default.
+    $maps = if ($document.after.preferences) { [int] $document.after.preferences.MAPSReporting } else { 0 }
+    $service = $document.after.status -and $document.after.status.AMServiceEnabled -eq $true
+    $document.cloud_protection = ($maps -ne 0) -and $service
+    Write-Host "Cloud-delivered protection on: $($document.cloud_protection) (MAPSReporting=$maps, AMServiceEnabled=$service)"
+    if ($env:GITHUB_OUTPUT) { "cloud=$(([string] $document.cloud_protection).ToLowerInvariant())" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
     $document | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $folder 'defender.json') -Encoding utf8
     $global:LASTEXITCODE = 0
 }

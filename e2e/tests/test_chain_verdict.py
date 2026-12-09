@@ -30,6 +30,8 @@ def steps(**outcomes: str) -> Dict[str, Dict[str, object]]:
         outputs = {}
         if value.startswith("bites:"):
             value, outputs = "success", {"bites": value.split(":", 1)[1]}
+        elif value.startswith("cloud:"):
+            value, outputs = "success", {"cloud": value.split(":", 1)[1]}
         document[name] = {"outcome": value, "conclusion": "success", "outputs": outputs}
     return document
 
@@ -47,6 +49,18 @@ class GateTest(unittest.TestCase):
         self.assertEqual(verdict.failed_gates("custom", steps(**ALL_CUSTOM)), [])
         self.assertEqual(verdict.failed_gates("custom", steps(**{**ALL_CUSTOM, "pin_chain": "failure"})), ["pin-chain"])
         self.assertEqual(verdict.failed_gates("custom", steps(**{**ALL_CUSTOM, "plain": "failure"})), ["plain"])
+
+    def test_reputation_gates_only_with_cloud_protection_on(self):
+        cloud = steps(**{**ALL_CUSTOM, "defender": "cloud:true", "rep_chain": "success", "rep_events": "success"})
+        required, _ = verdict.gates("custom", cloud)
+        self.assertEqual([step for step in required if step.startswith("rep-")],
+                         ["rep-enable", "rep-negative", "rep-positive", "rep-chain", "rep-events"])
+        self.assertEqual(verdict.failed_gates("custom", cloud), ["rep-positive"])
+        cloud["rep-positive"]["outcome"] = "success"
+        self.assertEqual(verdict.failed_gates("custom", cloud), [])
+        off = steps(**{**ALL_CUSTOM, "defender": "cloud:false"})
+        self.assertNotIn("rep-chain", verdict.gates("custom", off)[0])
+        self.assertEqual(verdict.failed_gates("custom", off), [])
 
     def test_a_skipped_gate_fails(self):
         self.assertIn("pin-events", verdict.failed_gates("custom", steps(**{**ALL_CUSTOM, "pin_events": "skipped"})))

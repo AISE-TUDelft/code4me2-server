@@ -14,8 +14,10 @@ name: Windows chain
 #      bites, then positive controls, the chain and the CodeIntegrity events
 #      under it. If it does not bite, the leg falls back to 3b;
 #   3b. windows-x64-custom: a custom policy from the inbox SmartAppControl.xml.
-#      Stage "reputation" (signers + ISG only) is informational; stage
-#      "pinned-wheels" (hash rules ONLY for the wheel-identical files) gates.
+#      Stage "reputation" (signers + ISG only) gates when Defender's
+#      cloud-delivered protection is on (it is switched on first; the images
+#      ship it off), else it only records; stage "pinned-wheels" (hash rules
+#      ONLY for the wheel-identical files) always gates.
 # macOS and Linux run the same chain for parity, without a policy.
 
 on:
@@ -323,7 +325,7 @@ jobs:
           python code4me2-server/e2e/chain/provenance.py check @roots --signatures "$out\signatures.json" `
             --wheels $env:CHAIN_WHEELS --out "$out\pe-provenance.json" --pin-dir $env:CHAIN_PINS
           if ($LASTEXITCODE) { throw 'a shipped PE file is neither signed nor a locked PyPI wheel file' }
-      - name: Defender, cloud protection and ISG diagnostics (informational)
+      - name: Defender cloud protection on (ISG can reach the cloud) and ISG diagnostics
         id: defender
         continue-on-error: true
         run: |
@@ -412,19 +414,38 @@ jobs:
         continue-on-error: true
         shell: cmd
         run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\reputation" --out "%CHAIN_REPORT%\reputation\negative.json" --expect blocked
-      - name: "Reputation: which shipped natives ISG vouches for (informational)"
+      # With cloud-delivered protection on (the defender step's `cloud` output), signers + ISG
+      # alone is the cloud-reputation claim: these stages gate. Otherwise they only record.
+      - name: "Reputation: positive controls under signers + ISG only"
         id: rep-positive
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
         continue-on-error: true
         timeout-minutes: 15
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py positive --informational --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\reputation-positive" --observed "%CHAIN_REPORT%\plain\report.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\controls.json"
-      - name: "Reputation: CodeIntegrity events (informational)"
+        env:
+          REP_STRICTNESS: ${{ steps.defender.outputs.cloud == 'true' && '--strict' || '--informational' }}
+        run: python code4me2-server\e2e\chain\controls.py positive %REP_STRICTNESS% --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\reputation-positive" --observed "%CHAIN_REPORT%\plain\report.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\controls.json"
+      - name: "Reputation: the chain under signers + ISG only (cloud protection on)"
+        id: rep-chain
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' && steps.defender.outputs.cloud == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 25
+        shell: cmd
+        run: python code4me2-server\e2e\chain\run_chain.py --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --report "%CHAIN_REPORT%\reputation\report.json"
+      - name: "Reputation: CodeIntegrity events (no 3077 for a shipped file when cloud protection is on)"
         id: rep-events
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py events --informational --since "%C4M_APPCONTROL_STARTED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\events.json"
+        env:
+          REP_STRICTNESS: ${{ steps.defender.outputs.cloud == 'true' && '--strict' || '--informational' }}
+        run: python code4me2-server\e2e\chain\controls.py events %REP_STRICTNESS% --since "%C4M_APPCONTROL_STARTED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\events.json"
+      - name: "Reputation: never-imported shipped natives (informational)"
+        id: rep-unused
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py unused --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\reputation-unused" --positive "%CHAIN_REPORT%\reputation\controls.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\unused.json"
       - name: "Pinned wheels: add hash rules for the wheel-identical shipped files only"
         id: pin
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' && steps.provenance.outcome == 'success' }}
