@@ -34,24 +34,26 @@ New-Item -ItemType Directory -Force -Path $Work | Out-Null
 
 if ($Mode -eq 'supplemental') {
     if (-not $BasePolicyId) { throw '-BasePolicyId is required for a supplemental policy' }
-    # Get-SystemDriver writes ONE collection object; the pipeline unrolls it into DriverFile items
-    # (@(...) alone would wrap the collection itself, which -DriverFiles cannot bind).
+    # Get-SystemDriver and New-CIPolicyRule each write ONE collection object; the pipeline
+    # unrolls it into items (@(...) alone would wrap the collection, which no parameter binds).
     $scanned = @(Get-SystemDriver -ScanPath $Source -UserPEs -NoScript -NoShadowCopy | ForEach-Object { $_ })
     Write-Host "Scanned $($scanned.Count) file(s) in $Source"
     if ($scanned.Count -eq 0) { throw "Get-SystemDriver found no PE file in $Source" }
-    $hashRules = @(New-CIPolicyRule -DriverFiles $scanned -Level Hash)
+    $hashRules = @(New-CIPolicyRule -DriverFiles $scanned -Level Hash | ForEach-Object { $_ })
+    Write-Host "Hash rules: $($hashRules.Count)"
     $supplemental = Join-Path $Work "$Name.xml"
     New-CIPolicy -FilePath $supplemental -Rules $hashRules -UserPEs -MultiplePolicyFormat | Out-Null
     try { Set-RuleOption -FilePath $supplemental -Option 3 -Delete } catch { Write-Host 'Audit mode already absent' }
     Set-CIPolicyIdInfo -FilePath $supplemental -PolicyName $Name -SupplementsBasePolicyID $BasePolicyId | Out-Null
     [xml] $document = Get-Content -LiteralPath $supplemental -Raw
     $allow = @($document.SiPolicy.FileRules.Allow | Where-Object { $_.Hash })
-    $fileHashes = @($allow | Where-Object { [string] $_.FriendlyName -like '*Hash Sha256' })
+    # SHA-256 Authenticode (and page) hashes are 64 hex characters; every pinned file needs one.
+    $sha256 = @($allow | Where-Object { ([string] $_.Hash).Length -eq 64 })
     Write-Host ("Supplemental $($document.SiPolicy.PolicyID) ($($document.SiPolicy.PolicyType)) for base " +
-        "$($document.SiPolicy.BasePolicyID): $($allow.Count) hash rules, $($fileHashes.Count) file SHA-256 hashes")
-    $fileHashes | ForEach-Object { Write-Host "  $($_.FriendlyName)" }
-    if ($Expected -gt 0 -and $fileHashes.Count -lt $Expected) {
-        throw "Only $($fileHashes.Count) of $Expected pinned files got a SHA-256 hash rule"
+        "$($document.SiPolicy.BasePolicyID): $($allow.Count) hash rules, $($sha256.Count) of them SHA-256")
+    $allow | Select-Object -First 8 | ForEach-Object { Write-Host "  $($_.FriendlyName)" }
+    if ($Expected -gt 0 -and $sha256.Count -lt $Expected) {
+        throw "Only $($sha256.Count) SHA-256 hash rules for $Expected pinned files"
     }
     $id = [string] $document.SiPolicy.PolicyID
     if (-not $id) { throw 'The supplemental policy has no PolicyID' }

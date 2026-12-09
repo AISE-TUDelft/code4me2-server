@@ -149,6 +149,31 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(controls.decode_tool_output(b"plain"), "plain")
 
 
+class ActivationTest(unittest.TestCase):
+    """3099 as run 48385635762 logged it when real Smart App Control came into force."""
+
+    @staticmethod
+    def activated(time: str, name: str) -> str:
+        fields = "".join(f'<Data Name="{k}">{v}</Data>' for k, v in (
+            ("PolicyNameLength", str(len(name))), ("PolicyNameBuffer", name),
+            ("PolicyGUID", "{0283ac0f-fff1-49ae-ada1-8a933130cad6}"), ("Status", "0x0")))
+        return ('<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><System>'
+                f'<EventID>3099</EventID><TimeCreated SystemTime="{time}"/></System><EventData>{fields}</EventData>'
+                f'<RenderingInfo Culture="en-US"><Message>Refreshed and activated Code Integrity policy {name}</Message>'
+                '</RenderingInfo></Event>')
+
+    def test_only_a_later_activation_of_the_desktop_policy_counts(self):
+        records = controls.parse_wevtutil("<Events>"
+                                          + self.activated("2026-12-09T19:00:00.0000000Z", "VerifiedAndReputableDesktop")
+                                          + self.activated("2026-12-09T19:29:59.3264145Z",
+                                                           "VerifiedAndReputableDesktopTestSupplemental")
+                                          + self.activated("2026-12-09T19:29:59.3264065Z", "VerifiedAndReputableDesktop")
+                                          + "</Events>")
+        found = controls.activation_event(records, "2026-12-09T19:29:58.648620Z")
+        self.assertEqual(found, {"time": "2026-12-09T19:29:59.3264065Z", "policy": "VerifiedAndReputableDesktop"})
+        self.assertIsNone(controls.activation_event(records, "2026-12-09T19:30:00Z"))
+
+
 class MustLoadTest(unittest.TestCase):
     def test_must_load_is_probe_plus_observed_under_the_root_without_exes(self):
         probe = [RUNTIME + r"\code4me2-agent.exe", RUNTIME + r"\python313.dll", RUNTIME + r"\lib\rpds\rpds.pyd",

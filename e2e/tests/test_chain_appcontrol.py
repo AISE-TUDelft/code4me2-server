@@ -251,6 +251,9 @@ class AppControlScriptTest(unittest.TestCase):
         self.assertIn("-Level Hash", supplemental)
         self.assertIn("-SupplementsBasePolicyID", supplemental)
         self.assertNotIn("-FilePathRule", supplemental)
+        # Both cmdlets return one collection object: unroll it, or the next cmdlet cannot bind it.
+        self.assertRegex(supplemental, r"@\(Get-SystemDriver [^\n]*\| ForEach-Object \{ \$_ \}\)")
+        self.assertRegex(supplemental, r"@\(New-CIPolicyRule [^\n]*\| ForEach-Object \{ \$_ \}\)")
         self.assertNotRegex(supplemental, r"-Level\s+(?!Hash)\w+")
         # The base policy must accept the supplemental one (option 17).
         self.assertRegex(text, r"foreach \(\$option in @\([^)]*\b17\b")

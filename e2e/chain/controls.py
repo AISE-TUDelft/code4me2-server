@@ -587,6 +587,39 @@ def citool(*arguments: str) -> Dict[str, Any]:  # pragma: no cover - Windows onl
             "output": started.get("stdout", "") + started.get("stderr", "")}
 
 
+def activation_event(records: Iterable[Dict[str, Any]], since: str) -> Optional[Dict[str, Any]]:
+    """The first 3099 (policy activated) for VerifiedAndReputableDesktop at or after ``since``."""
+    for event in ci_events.classify_all(since_filter(records, since), [], None):
+        if event["id"] == 3099 and event_policy(event) == SAC_POLICY:
+            return {"time": event["time"], "policy": SAC_POLICY}
+    return None
+
+
+def wait_for_activation(since: str, rounds: Sequence[float] = (60.0, 60.0)) -> Dict[str, Any]:  # pragma: no cover
+    """Run 48382536667 flipped the state and the controls 2-7 s later still ran; run 48385635762
+    saw the 3099 activation ~0.7 s after the flip and the controls were blocked. So wait for the
+    activation event (one more ``CiTool --refresh`` per extra round) before any control runs."""
+    import time
+
+    started = time.monotonic()
+    attempts: List[str] = []
+    for index, bound in enumerate(rounds):
+        if index:
+            attempts.append(f"refresh again: exit {citool('--refresh', '-json').get('exit')}")
+        deadline = time.monotonic() + bound
+        while time.monotonic() < deadline:
+            try:
+                found = activation_event(wevtutil_query(CI_OPERATIONAL, (3099,)), since)
+            except (OSError, RuntimeError, ElementTree.ParseError) as error:
+                attempts.append(f"wevtutil: {error}")
+                found = None
+            if found:
+                return {"seen": True, **found, "waited_seconds": round(time.monotonic() - started, 1),
+                        "attempts": attempts}
+            time.sleep(3)
+    return {"seen": False, "waited_seconds": round(time.monotonic() - started, 1), "attempts": attempts}
+
+
 def sac_switch(action: str) -> Dict[str, Any]:  # pragma: no cover - Windows only
     document: Dict[str, Any] = {"action": action, "at": utc_now(), "state_before": read_sac_state()}
     document["policies_before"] = sac_policies(citool_policies(citool("--list-policies", "-json")["output"]))
@@ -594,6 +627,8 @@ def sac_switch(action: str) -> Dict[str, Any]:  # pragma: no cover - Windows onl
         write_sac_state(1 if action == "on" else 0)
         refresh = citool("--refresh", "-json")
         document["refresh"] = {key: refresh[key] for key in ("exit", "output")}
+    if action == "on":
+        document["activation"] = wait_for_activation(document["at"])
     document["state_after"] = read_sac_state()
     document["policies_after"] = sac_policies(citool_policies(citool("--list-policies", "-json")["output"]))
     document["active_before"] = sac_active(document["policies_before"])
@@ -613,6 +648,10 @@ def sac_lines(document: Dict[str, Any]) -> List[str]:
                          f"IsAuthorized={policy.get('IsAuthorized')}")
     lines.append(f"{SAC_POLICY} enforced and authorized: before={document.get('active_before')} "
                  f"after={document.get('active_after')}")
+    activation = document.get("activation")
+    if activation is not None:
+        lines.append(f"3099 activation of {SAC_POLICY} seen: {activation.get('seen')} at {activation.get('time')} "
+                     f"(waited {activation.get('waited_seconds')} s; {activation.get('attempts')})")
     return lines
 
 

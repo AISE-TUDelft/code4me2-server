@@ -119,6 +119,7 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("2 passed, 1 failed, 0 skipped, 1 info", text)
         self.assertIn("failed: end.hard_kill", text)
         self.assertIn("unsigned exe: blocked (Win32 error 4551)", text)
+        self.assertNotIn("exit exit", text)
         self.assertIn("jiter-0.13.0-cp313-cp313-win_amd64.whl", text)
         self.assertIn("does NOT prove the cloud reputation", text)
         self.assertIn("**Result: PASS**", text)

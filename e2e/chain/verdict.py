@@ -146,9 +146,11 @@ def negative_lines(label: str, path: Path) -> List[str]:
     lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}):"]
     for control in document.get("controls") or []:
         verdict = control.get("outcome")
+        if verdict == "exit":
+            verdict = "ran"
         code = control.get("winerror")
         lines.append(f"  - {control.get('name')}: {verdict}" + (f" (Win32 error {code})" if code is not None else "")
-                     + (f" exit {control.get('exit')}" if control.get("exit") is not None else ""))
+                     + (f" (exit {control.get('exit')})" if control.get("exit") is not None else ""))
     return lines
 
 
@@ -202,9 +204,11 @@ def sac_switch_lines(path: Path) -> List[str]:
     document = _load(path)
     if not isinstance(document, dict):
         return []
+    activation = document.get("activation") or {}
     lines = [f"- VerifiedAndReputablePolicyState {document.get('state_before')} -> {document.get('state_after')}; "
              f"VerifiedAndReputableDesktop enforced+authorized before={document.get('active_before')} "
-             f"after={document.get('active_after')}"]
+             f"after={document.get('active_after')}; 3099 activation event seen={activation.get('seen')} "
+             f"at {activation.get('time')}"]
     for policy in document.get("policies_after") or []:
         lines.append(f"  - after: {policy.get('FriendlyName')} IsEnforced={policy.get('IsEnforced')} "
                      f"IsAuthorized={policy.get('IsAuthorized')}")
