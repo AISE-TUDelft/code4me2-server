@@ -1,0 +1,168 @@
+"""Chain test: report logic, evidence helpers and the driver's failure path."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import shutil
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+E2E = Path(__file__).resolve().parents[1]
+if str(E2E) not in sys.path:
+    sys.path.insert(0, str(E2E))
+
+from chain import driver, report  # noqa: E402
+
+
+class ReportTest(unittest.TestCase):
+    def test_result_needs_a_pass_and_no_failure(self):
+        empty = report.Report()
+        self.assertFalse(empty.ok)
+        self.assertEqual(empty.exit_code(), 1)
+        result = report.Report()
+        result.check("a", True, "fine")
+        result.skip("b", "not here")
+        result.info("c", "note", value=1)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.exit_code(), 0)
+        result.check("d", False, "broken")
+        self.assertFalse(result.ok)
+        self.assertEqual([a.name for a in result.failed], ["d"])
+        self.assertEqual(result.status("d"), report.FAIL)
+        with self.assertRaises(ValueError):
+            result.record("e", "MAYBE")
+
+    def test_written_report_names_every_assertion(self):
+        result = report.Report()
+        result.check("initialize.ok", True, "protocolVersion=1")
+        result.check("tool.read_file", False, "missing marker", issued=["x"])
+        result.sections["telemetry"] = {"counts": {"a": 1}}
+        temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp, True)
+        path = temp / "nested" / "report.json"
+        result.write(path)
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document["result"], report.FAIL)
+        self.assertEqual(document["schema_version"], report.REPORT_SCHEMA)
+        self.assertEqual([a["name"] for a in document["assertions"]], ["initialize.ok", "tool.read_file"])
+        self.assertEqual(document["assertions"][1]["data"], {"issued": ["x"]})
+        self.assertEqual(document["telemetry"], {"counts": {"a": 1}})
+        self.assertIn("python", document["host"])
+        lines = result.summary_lines()
+        self.assertTrue(lines[0].startswith("PASS"))
+        self.assertIn("1 passed, 1 failed", lines[-1])
+
+
+class EvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def test_tree_changes_detect_added_removed_changed_and_directories(self):
+        (self.root / "lib").mkdir()
+        (self.root / "lib" / "a.pyd").write_bytes(b"a")
+        (self.root / "b.txt").write_bytes(b"b")
+        before = report.tree_digest(self.root)
+        self.assertEqual(report.tree_changes(before, report.tree_digest(self.root)),
+                         {"added": [], "removed": [], "changed": []})
+        (self.root / "lib" / "a.pyd").write_bytes(b"A")
+        (self.root / "b.txt").unlink()
+        (self.root / "lib" / "__pycache__").mkdir()
+        (self.root / "lib" / "__pycache__" / "x.pyc").write_bytes(b"x")
+        changes = report.tree_changes(before, report.tree_digest(self.root))
+        self.assertEqual(changes, {"added": ["lib/__pycache__/", "lib/__pycache__/x.pyc"],
+                                   "removed": ["b.txt"], "changed": ["lib/a.pyd"]})
+
+    def test_longest_path(self):
+        (self.root / "deeper" / "still").mkdir(parents=True)
+        (self.root / "deeper" / "still" / "file.dll").write_bytes(b"")
+        (self.root / "x").write_bytes(b"")
+        longest = report.longest_path(self.root)
+        self.assertTrue(longest["path"].endswith("file.dll"))
+        self.assertEqual((longest["files"], longest["length"]), (2, len(longest["path"])))
+
+    def test_required_counts_are_read_from_the_harness_source(self):
+        counts = report.required_acp_event_counts()
+        self.assertEqual(counts, {"interaction.started": 2, "agent.message.started": 2,
+                                  "agent.message.completed": 1})
+        try:
+            from code4me_e2e.acp import REQUIRED_ACP_EVENT_COUNTS
+        except Exception:  # noqa: BLE001 - importing is optional; reading is the contract
+            return
+        self.assertEqual(counts, REQUIRED_ACP_EVENT_COUNTS)
+
+    def test_required_counts_parser(self):
+        source = self.root / "acp.py"
+        source.write_text(textwrap.dedent("""
+            from typing import Dict
+            OTHER = {"x": 1}
+            REQUIRED_ACP_EVENT_COUNTS: Dict[str, int] = {"a": 2, "b": 1}
+        """), encoding="utf-8")
+        self.assertEqual(report.required_acp_event_counts(source), {"a": 2, "b": 1})
+        source.write_text("REQUIRED_ACP_EVENT_COUNTS = {'a': 3}\n", encoding="utf-8")
+        self.assertEqual(report.required_acp_event_counts(source), {"a": 3})
+        source.write_text("OTHER = 1\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            report.required_acp_event_counts(source)
+
+    def test_event_counts_and_missing(self):
+        counts = report.event_counts([{"event_type": "a"}, {"event_type": "a"}, {"event_type": "b"}])
+        self.assertEqual(counts, {"a": 2, "b": 1})
+        self.assertEqual(report.missing_events(counts, {"a": 2, "b": 2, "c": 1}),
+                         {"b": {"required": 2, "observed": 1}, "c": {"required": 1, "observed": 0}})
+        self.assertEqual(report.excerpt("a  b\n c"), "a b c")
+        self.assertTrue(report.excerpt("x" * 500, 10).endswith("..."))
+
+
+class DriverFailurePathTest(unittest.TestCase):
+    def test_missing_runtime_still_writes_a_failing_report(self):
+        temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp, True)
+        (temp / "runtime").mkdir()
+        (temp / "proxy").mkdir()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = driver.main(["--runtime-root", str(temp / "runtime"), "--proxy-platform-dir", str(temp / "proxy"),
+                                "--report", str(temp / "out" / "report.json")])
+        self.assertEqual(code, 1)
+        document = json.loads((temp / "out" / "report.json").read_text(encoding="utf-8"))
+        statuses = {a["name"]: a["status"] for a in document["assertions"]}
+        self.assertEqual(statuses["setup.agent_launch"], report.FAIL)
+        self.assertIn("chain result: FAIL", output.getvalue())
+
+    def test_summary_survives_a_strict_ansi_code_page_stdout(self):
+        # Windows pipes (GitHub Actions) get the ANSI code page with errors="strict";
+        # assertion details can hold any text, here a path outside cp1252.
+        temp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, temp, True)
+        runtime = temp / "runtime ✓ 中文"
+        runtime.mkdir()
+        (temp / "proxy").mkdir()
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="cp1252", errors="strict", newline="\n")
+        original = sys.stdout
+        sys.stdout = stream
+        try:
+            code = driver.main(["--runtime-root", str(runtime), "--proxy-platform-dir", str(temp / "proxy"),
+                                "--report", str(temp / "out" / "report.json")])
+            stream.flush()
+        finally:
+            sys.stdout = original
+        self.assertEqual(code, 1)
+        printed = raw.getvalue().decode("cp1252")
+        self.assertIn("chain result: FAIL", printed)
+        self.assertIn("\\u2713", printed)
+        document = json.loads((temp / "out" / "report.json").read_text(encoding="utf-8"))
+        self.assertTrue(any("✓" in a["detail"] for a in document["assertions"]))
+
+    def test_hard_kill_bound_must_stay_below_the_command_timeout(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            driver.main(["--runtime-root", "x", "--proxy-root", "y", "--hard-kill-timeout", "40"])
+
+
+if __name__ == "__main__":
+    unittest.main()

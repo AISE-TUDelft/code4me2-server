@@ -373,6 +373,33 @@ The example lists supported settings. Without an explicit `base_url`, it follows
 `plugin_join` now exercises the **website** consent API; IntelliJ discovers an
 existing enrollment automatically.
 
+## Chain test: packaged proxy + managed runtime (Windows, macOS, Linux)
+
+`chain/run_chain.py` runs the real proxy bundle with the real runtime archive and
+one ACP chat against loopback fakes of the plugin bridge, the managed backend and
+the IDE spool. It needs no Docker, IDE or network and uses only the standard
+library, so it also runs on an arm64 Windows interpreter:
+
+```bash
+python e2e/chain/run_chain.py --runtime-root <extracted runtime zip> \
+  --proxy-root <staged dir with proxy-manifest.json> --report out/report.json
+```
+
+It builds the agent and proxy command lines exactly as the plugin does, then
+checks by name: list/read/edit/write files, `git --version` (on Windows also a
+`.cmd` shim on PATH and `.\tool.bat`), the answer token, the required spool events,
+a graceful end (stdin closed) and a hard kill of the proxy, no writes into either
+root, and on Windows the two image names. Logs and `fakes.json` go beside the
+report. `chain/stage.py` places CI-built or released inputs at the plugin's install
+paths first.
+
+`.github/workflows/windows-chain.yml` runs it on `windows-2025` and
+`windows-11-arm` under an enforced App Control policy (`chain/appcontrol.ps1`:
+`enable`, `controls`, `report`, `disable`; template provenance in
+`chain/policy/PROVENANCE.md`; `report`'s verdict is `chain/ci_events.py`), and on
+`macos-15` and `ubuntu-24.04` without one. Its unit tests are `tests/test_chain_*.py`;
+with no PowerShell at hand, `test_chain_appcontrol.py` checks the scripts statically.
+
 ## Harness regression tests
 
 These need no Docker, IDE, real agent or network provider:
