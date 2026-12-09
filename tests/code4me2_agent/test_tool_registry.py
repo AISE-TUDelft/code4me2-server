@@ -412,10 +412,13 @@ def _run_command_description(registry):
 
 
 def test_run_command_description_follows_the_command_policy(monkeypatch):
+    import code4me2_agent.adapters as adapters_module
     import code4me2_agent.command_tools as command_tools_module
 
-    # Host-independent: pretend every shell is installed (CI runs on Windows too).
+    # Host-independent: pretend every shell is installed and the host is POSIX
+    # (CI runs on Windows too; the Windows shells have their own test).
     monkeypatch.setattr(command_tools_module, "available_commands", lambda commands: list(commands))
+    monkeypatch.setattr(adapters_module, "_windows_host", lambda: False)
     # An installed, unblocked shell: it must not claim there is no shell.
     described = _run_command_description(_registry_with_blocked(["git"]))
     assert "There is no shell" not in described
@@ -428,6 +431,52 @@ def test_run_command_description_follows_the_command_policy(monkeypatch):
     # No shell installed at all.
     monkeypatch.setattr(command_tools_module, "available_commands", lambda commands: [])
     assert "There is no shell" in _run_command_description(_registry_with_blocked([]))
+
+
+def test_on_windows_the_description_offers_powershell_or_cmd_never_bash(monkeypatch):
+    import code4me2_agent.adapters as adapters_module
+    import code4me2_agent.command_tools as command_tools_module
+
+    # Every shell "installed", bash included (Git Bash, or System32\bash.exe = WSL).
+    monkeypatch.setattr(
+        command_tools_module, "available_commands", lambda commands: list(commands)
+    )
+    monkeypatch.setattr(adapters_module, "_windows_host", lambda: True)
+
+    described = _run_command_description(_registry_with_blocked(["git"]))
+    assert "There is no shell" not in described
+    assert (
+        '["pwsh", "-NoProfile", "-Command", "cd src; pytest -q | Select-Object -Last 20"]'
+        in described
+    )
+    assert "(PowerShell syntax)" in described
+    assert "bash" not in described
+    # PowerShell 7 blocked: Windows PowerShell; both blocked: cmd.exe with its syntax.
+    assert '["powershell", "-NoProfile", "-Command"' in _run_command_description(
+        _registry_with_blocked(["PWSH.EXE"])
+    )
+    cmd = _run_command_description(_registry_with_blocked(["pwsh", "powershell"]))
+    assert '["cmd", "/d", "/c", "cd src && pytest -q"] (cmd.exe syntax)' in cmd
+    assert "There is no shell" in _run_command_description(
+        _registry_with_blocked(["pwsh", "powershell", "cmd"])
+    )
+    # A plain argv string error names the Windows shell too.
+    file_tools, command_tools = _mocks()
+    registry = ToolRegistry(file_tools, command_tools, event_sink=RecordingSink())
+    with pytest.raises(ToolArgumentError) as error:
+        registry.execute(_call("run_command", {"argv": "dir | more"}), run_id="r", request_id="q")
+    assert '["powershell", "-NoProfile", "-Command", "..."] (PowerShell syntax)' in str(
+        error.value
+    )
+
+
+def test_the_shell_sentence_is_unchanged_for_posix_shells():
+    from code4me2_agent.adapters import _shell_sentence
+
+    assert _shell_sentence("bash") == (
+        "argv is not passed through a shell; for pipes, globs, '&&', 'cd' or redirection run a "
+        'shell explicitly, e.g. ["bash", "-c", "cd src && pytest -q | tail -20"].'
+    )
 
 
 def test_an_unknown_tool_is_named_as_unknown_not_blamed_on_policy():

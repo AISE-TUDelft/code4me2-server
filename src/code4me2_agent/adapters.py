@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date
 from email.utils import parsedate_to_datetime
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from threading import Event, Thread
 from time import perf_counter, sleep, time
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, TypeVar
@@ -39,6 +39,7 @@ from code4me2_agent.file_tools import TextEdit, apply_text_edits, describe_strat
 from code4me2_agent.hunks import Hunk, RevisionOffer, apply_hunks
 from code4me2_agent.patching import PatchError, parse_patch
 from code4me2_agent.session_state import SessionToolState, normalize_workspace_path
+from code4me2_agent.tls import USER_AGENT
 from code4me2_agent.tool_catalog import (
     approval_kind,
     requires_manual_approval,
@@ -49,7 +50,6 @@ from code4me2_agent.tool_errors import (
     ToolError,
     ToolFileNotFoundError,
 )
-from code4me2_agent.tls import USER_AGENT
 
 try:
     import fcntl
@@ -1819,7 +1819,7 @@ def _require_str_list(
             f"Invalid argument '{field_name}' for {tool}: expected a list of strings, got a single "
             "string. Split the command into separate argv items; argv is not passed through a "
             "shell, so pipes, redirection and globs need a shell program as argv[0] (for example "
-            '["bash", "-c", "..."]).',
+            f"{_shell_argv_example('powershell' if _windows_host() else 'bash', '...')}).",
             field=field_name,
         )
     if not isinstance(value, (list, tuple)) or not value or not all(isinstance(item, str) for item in value):
@@ -1904,6 +1904,10 @@ def _require_plan_entries(arguments: dict[str, Any], tool: str) -> list[PlanEntr
 
 
 _SHELL_PROGRAMS = ("bash", "sh", "zsh")
+# Windows: PowerShell 7, then Windows PowerShell, then cmd.exe. Never ``bash``:
+# System32\bash.exe starts WSL, a different machine with its own files and tools.
+_WINDOWS_SHELL_PROGRAMS = ("pwsh", "powershell", "cmd")
+_POWERSHELL_PROGRAMS = frozenset({"pwsh", "powershell"})
 _SHELL_LIKE_TOOL_NAMES = frozenset({"bash", "sh", "shell", "terminal", "exec", "execute", "execute_command",
                                      "run_shell", "run_terminal_cmd", "cmd", "powershell"})
 _NO_SHELL_SENTENCE = (
@@ -1912,21 +1916,50 @@ _NO_SHELL_SENTENCE = (
 )
 
 
-def _usable_shell(blocked: object) -> str | None:
+def _windows_host() -> bool:
+    """Whether commands run on Windows (a seam for tests on other hosts)."""
+    return os.name == "nt"
+
+
+def _usable_shell(blocked: object, *, windows: bool | None = None) -> str | None:
     """The first installed shell the study does not block, else None."""
     if not isinstance(blocked, (set, frozenset, list, tuple)):
         return None
     from code4me2_agent.command_tools import available_commands, command_key
 
+    if windows is None:
+        windows = _windows_host()
+    candidates = _WINDOWS_SHELL_PROGRAMS if windows else _SHELL_PROGRAMS
     keys = {command_key(str(name)) for name in blocked}
-    installed = available_commands([shell for shell in _SHELL_PROGRAMS if shell not in keys])
+    installed = available_commands([shell for shell in candidates if shell not in keys])
     return installed[0] if installed else None
 
 
+def _shell_argv_example(shell: str, script: str) -> str:
+    """``shell`` running ``script``, written as an argv list, plus the syntax it takes."""
+    from code4me2_agent.command_tools import command_key
+
+    key = command_key(shell)
+    if key in _POWERSHELL_PROGRAMS:
+        return f'["{shell}", "-NoProfile", "-Command", "{script}"] (PowerShell syntax)'
+    if key == "cmd":
+        return f'["{shell}", "/d", "/c", "{script}"] (cmd.exe syntax)'
+    return f'["{shell}", "-c", "{script}"]'
+
+
 def _shell_sentence(shell: str) -> str:
+    from code4me2_agent.command_tools import command_key
+
+    key = command_key(shell)
+    if key in _POWERSHELL_PROGRAMS:
+        script = "cd src; pytest -q | Select-Object -Last 20"
+    elif key == "cmd":
+        script = "cd src && pytest -q"
+    else:
+        script = "cd src && pytest -q | tail -20"
     return (
         "argv is not passed through a shell; for pipes, globs, '&&', 'cd' or redirection run a "
-        f'shell explicitly, e.g. ["{shell}", "-c", "cd src && pytest -q | tail -20"].'
+        f"shell explicitly, e.g. {_shell_argv_example(shell, script)}."
     )
 
 
@@ -4282,7 +4315,7 @@ class OpenAICompatibleReactAdapter:
             shell = _usable_shell(blocked)
             shell_text = (
                 f"no implicit shell (for pipes, redirects or cd run e.g. "
-                f'["{shell}", "-c", "..."])'
+                f"{_shell_argv_example(shell, '...')})"
                 if shell
                 else "no shell (no pipes, redirects or cd)"
             )
@@ -5528,6 +5561,30 @@ _NON_VERIFYING_PROGRAMS = frozenset({
     "chmod", "ln", "cd", "export", "set", "unset",
 })
 _SCRIPT_SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
+# Inspection on Windows: cmd.exe built-ins and PowerShell cmdlets and aliases.
+# Checked inside pwsh/powershell/cmd scripts everywhere, and for any argv on a
+# Windows host (POSIX argv keep the list above alone).
+_WINDOWS_NON_VERIFYING_PROGRAMS = frozenset(
+    """
+    dir type echo cd chdir cls copy move del erase ren rename md mkdir rd rmdir set setlocal
+    endlocal where findstr find more sort tree ver whoami hostname attrib rem pushd popd title
+    xcopy robocopy
+    get-childitem gci ls get-content gc cat get-item gi get-location gl pwd set-location sl
+    push-location pop-location select-string sls select-object select where-object ? sort-object
+    measure-object measure format-table ft format-list fl out-string out-host out-null
+    write-output write write-host test-path resolve-path split-path join-path copy-item cpi
+    move-item mi remove-item ri rm new-item ni rename-item rni get-command gcm compare-object
+    diff get-date clear-host get-unique group-object get-filehash get-acl get-itemproperty
+    """.split()
+)
+_POWERSHELL_COMMAND_FLAG = re.compile(
+    r"^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$", re.IGNORECASE
+)
+_CMD_SCRIPT_FLAG = re.compile(r"^/[ck]$", re.IGNORECASE)
+# PowerShell separates like a POSIX shell (``&&``/``||`` since PowerShell 7);
+# in cmd.exe a single ``&`` separates commands too.
+_POWERSHELL_SCRIPT_SEPARATORS = _SCRIPT_SEPARATORS
+_CMD_SCRIPT_SEPARATORS = re.compile(r"&&|\|\||[&|\n]")
 
 
 _INSTALL_SUBCOMMANDS = frozenset({"install", "i", "add", "ci", "uninstall", "remove", "sync", "update"})
@@ -5546,33 +5603,70 @@ def _is_install_command(program: str, args: list[str]) -> bool:
     return False
 
 
-def _is_verification_command(argv: list[object]) -> bool:
+def _is_verification_command(argv: list[object], *, windows_names: bool = False) -> bool:
     """Whether a command run counts as checking the code (verify-on-stop).
 
-    Shell scripts (``bash -c "cd src && pytest -q"``) count when any segment
+    Shell scripts (``bash -c "cd src && pytest -q"``, ``pwsh -Command "cd src;
+    pytest -q"``, ``cmd /d /c "cd src && pytest -q"``) count when any segment
     runs something other than inspection; an unparsable script counts, so the
-    gate never nudges because of our own parsing limits.
+    gate never nudges because of our own parsing limits. ``windows_names``
+    reads program names as Windows paths (words of a PowerShell/cmd script).
     """
     if not argv:
         return False
-    program = PurePath(str(argv[0])).name.lower()
+    windows_names = windows_names or _windows_host()
+    program = (PureWindowsPath if windows_names else PurePath)(str(argv[0])).name.lower()
     if program.endswith((".exe", ".bat", ".cmd")):
         program = program.rsplit(".", 1)[0]
     if program in _SHELL_PROGRAMS and len(argv) >= 3 and str(argv[1]).startswith("-") and "c" in str(argv[1]):
-        script = str(argv[2])
-        for segment in _SCRIPT_SEPARATORS.split(script):
-            try:
-                words = shlex.split(segment)
-            except ValueError:
-                return True
-            while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-                words = words[1:]  # VAR=value prefixes
-            if words and _is_verification_command(words):
-                return True
-        return False
+        return _script_verifies(str(argv[2]), _SCRIPT_SEPARATORS, windows=False)
+    if program in _WINDOWS_SHELL_PROGRAMS:
+        script = _windows_inline_script(program, [str(arg) for arg in argv[1:]])
+        if script is None:
+            return True  # -File, -EncodedCommand, an interactive shell: it runs something
+        separators = _CMD_SCRIPT_SEPARATORS if program == "cmd" else _POWERSHELL_SCRIPT_SEPARATORS
+        return _script_verifies(script, separators, windows=True)
     if _is_install_command(program, [str(arg) for arg in argv[1:]]):
         return False
+    if windows_names and program in _WINDOWS_NON_VERIFYING_PROGRAMS:
+        return False
     return program not in _NON_VERIFYING_PROGRAMS
+
+
+def _windows_inline_script(program: str, args: list[str]) -> str | None:
+    """The inline script of ``pwsh``/``powershell -Command ...`` or ``cmd /c ...``, else None.
+
+    Both shells run the rest of the command line as the script.
+    """
+    flag = _CMD_SCRIPT_FLAG if program == "cmd" else _POWERSHELL_COMMAND_FLAG
+    for index, arg in enumerate(args):
+        if flag.match(arg):
+            return " ".join(args[index + 1 :])
+    return None
+
+
+def _script_verifies(script: str, separators: re.Pattern[str], *, windows: bool) -> bool:
+    """Whether any command of a shell ``script`` runs more than inspection."""
+    for segment in separators.split(script):
+        try:
+            # PowerShell and cmd.exe keep backslashes (.\gradlew.bat) literal.
+            words = shlex.split(segment, posix=not windows)
+        except ValueError:
+            return True
+        if windows:
+            words = [word.strip("\"'") for word in words]
+            words = [word for word in words if word]
+            if words and words[0].startswith("$"):
+                continue  # PowerShell variable assignment ($env:X = 1)
+            while words and words[0].lower() in ("&", "call"):
+                words = words[1:]  # PowerShell's call operator, cmd's ``call``
+            if words and words[0].startswith("@"):
+                words[0] = words[0][1:]  # cmd's echo-off prefix (@echo)
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]  # VAR=value prefixes
+        if words and words[0] and _is_verification_command(words, windows_names=windows):
+            return True
+    return False
 
 
 _MORE_WORK_START = re.compile(

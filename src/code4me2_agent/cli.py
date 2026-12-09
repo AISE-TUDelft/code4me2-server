@@ -1,17 +1,17 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import logging
 import os
-import platform
 import shutil
 import sys
 from pathlib import Path
 
+# Standard library only at module level: ``--version`` and ``--self-check`` must
+# run even when Windows App Control blocks a third-party native module (the
+# self-check names that file). ``main`` imports the ACP runtime after them.
 from code4me2_agent._build_version import RUNTIME_VERSION
-from code4me2_agent.acp_runtime import run_acp_stdio
 from code4me2_agent.config import (
     AdapterConfig,
     AgentConfig,
@@ -186,6 +186,10 @@ def main(argv: list[str] | None = None) -> None:
         _do_setup()
         sys.exit(0)
 
+    import asyncio
+
+    from code4me2_agent.acp_runtime import run_acp_stdio
+
     config = _managed_config() if args.managed else AgentConfig.from_file(args.config)
     asyncio.run(run_acp_stdio(config))
 
@@ -219,28 +223,15 @@ def _managed_config() -> AgentConfig:
 
 
 def _self_check() -> int:
-    checks = {
-        "runtime_version": _runtime_version(),
-        "platform": sys.platform,
-        "platform_supported": sys.platform in SUPPORTED_MANAGED_PLATFORMS,
-        "python": platform.python_version(),
-        "frozen": bool(getattr(sys, "frozen", False)),
-        "os": platform.system(),
-        "architecture": platform.machine(),
-    }
-    try:
-        import acp  # noqa: F401
-        import openai  # noqa: F401
-        from acp.agent.router import build_agent_router  # noqa: F401
-        from mcp import Client, StdioServerParameters  # noqa: F401
+    """Print the self-check JSON (see ``code4me2_agent.self_check``) and return the exit code."""
+    from code4me2_agent.self_check import run_self_check
 
-        checks["dependencies"] = "ok"
-    except ImportError as exc:
-        checks["dependencies"] = f"missing: {exc.name}"
-    ok = checks["platform_supported"] and checks["dependencies"] == "ok"
-    checks["status"] = "ok" if ok else "failed"
-    print(json.dumps(checks, sort_keys=True))
-    return 0 if ok else 1
+    checks, exit_code = run_self_check(
+        runtime_version=_runtime_version(), supported_platforms=SUPPORTED_MANAGED_PLATFORMS
+    )
+    # ASCII-only JSON: a localized Windows error text survives any console code page.
+    print(json.dumps(checks, sort_keys=True), flush=True)
+    return exit_code
 
 
 if __name__ == "__main__":

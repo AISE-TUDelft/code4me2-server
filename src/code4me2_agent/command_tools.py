@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import inspect
 import os
 import re
@@ -7,6 +8,7 @@ import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic, perf_counter
@@ -37,8 +39,20 @@ _PASSING_TEST_OUTPUT_LINES = 20
 # Build wrappers that live in the project rather than on PATH: a bare
 # ``gradlew`` runs the workspace's own copy when none is on PATH.
 WORKSPACE_WRAPPERS = frozenset({"gradlew", "gradlew.bat", "mvnw", "mvnw.cmd"})
-# Characters cmd.exe interprets in a batch file's arguments ("BatBadBut").
-_BATCH_UNSAFE_RE = re.compile(r'[&|<>^%"!\r\n]')
+# Characters cmd.exe interprets in a batch file's arguments ("BatBadBut"):
+# command separators, redirection, its escape character, variable expansion
+# (``%``, and ``!`` under delayed expansion), quotes, block parentheses and line
+# breaks.
+_BATCH_UNSAFE_RE = re.compile(r'[&|<>^%"!()\r\n]')
+# The same for the batch file's own path, except parentheses: list2cmdline
+# quotes a path with spaces (``C:\Program Files (x86)\...``), and inside quotes
+# cmd.exe reads them literally.
+_BATCH_UNSAFE_PATH_RE = re.compile(r'[&|<>^%"!\r\n]')
+
+# Windows: the file types CreateProcess starts (batch files through cmd.exe), in
+# the default PATHEXT order. Anything else (.ps1, .py, .vbs) needs its interpreter.
+_WINDOWS_PROGRAM_SUFFIXES = (".com", ".exe", ".bat", ".cmd")
+_WINDOWS_BATCH_SUFFIXES = (".bat", ".cmd")
 
 # Blocked-command matching (the study's ``commands_denylist``). Mirrors
 # ``blocked_command_in`` in the backend's ``agents/tools.py``, which validates
@@ -65,6 +79,84 @@ _COMMAND_RUNNERS = frozenset(
 # including ``@`` before a version (``npx npm@10``, ``corepack pnpm@9``).
 _QUOTES = re.compile(r"[\'\"]")
 _WORD_SEPARATORS = re.compile(r"[\s;&|()<>`{}$=,@]+")
+
+
+def windows_program_names(name: str, pathext: str | None = None) -> list[str]:
+    """The file names Windows tries for ``name``.
+
+    A name that ends in a program extension (``npm.cmd``, ``git.exe``) is used as
+    written; any other name gets each program extension of ``PATHEXT`` in turn
+    (``npm`` -> ``npm.COM``, ``npm.EXE``, ``npm.BAT``, ``npm.CMD``), as cmd.exe and
+    PowerShell do. Trailing dots and spaces are dropped, as Windows drops them.
+    """
+    name = name.rstrip(" .")
+    if not name:
+        return []
+    if os.path.splitext(name)[1].lower() in _WINDOWS_PROGRAM_SUFFIXES:
+        return [name]
+    suffixes: list[str] = []
+    for suffix in (pathext or ";".join(_WINDOWS_PROGRAM_SUFFIXES)).split(";"):
+        suffix = suffix.strip()
+        if suffix.lower() in _WINDOWS_PROGRAM_SUFFIXES and suffix.lower() not in (
+            known.lower() for known in suffixes
+        ):
+            suffixes.append(suffix)
+    return [name + suffix for suffix in suffixes or _WINDOWS_PROGRAM_SUFFIXES]
+
+
+def find_windows_program(
+    name: str, *, search_path: str | None = None, pathext: str | None = None
+) -> str | None:
+    """The program a bare ``name`` starts on Windows: the first match on PATH, or None.
+
+    Never the current directory: ``shutil.which``, CreateProcess and cmd.exe all
+    look there first, so a ``git.exe`` planted in a repository would shadow the
+    real one. Relative PATH entries are skipped for the same reason. A program in
+    the project runs when it is written with a path (``.\\gradlew``).
+    """
+    names = windows_program_names(name, os.environ.get("PATHEXT") if pathext is None else pathext)
+    if search_path is None:
+        search_path = os.environ.get("PATH", "")
+    for directory in search_path.split(os.pathsep):
+        directory = directory.strip().strip('"')
+        if not directory or not os.path.isabs(directory):
+            continue
+        for candidate in names:
+            full = os.path.join(directory, candidate)
+            if os.path.isfile(full):
+                return full
+    return None
+
+
+def _windows_file_program(candidate: Path) -> Path | None:
+    """A program written with a path, as Windows starts it: ``.\\gradlew`` is ``gradlew.bat``.
+
+    The PATHEXT names come first, so a Gradle project's POSIX ``gradlew`` script
+    beside ``gradlew.bat`` is not picked; a file without a program extension is
+    returned as written (CreateProcess then decides).
+    """
+    for name in windows_program_names(candidate.name, os.environ.get("PATHEXT")):
+        program = candidate.with_name(name)
+        if program.is_file():
+            return program
+    return candidate if candidate.is_file() else None
+
+
+def _windows_program_identities(program: str) -> list[str]:
+    """``program`` and, when it differs, the file's final long path.
+
+    A path written with 8.3 short names (``C:\\PROGRA~1\\...\\POWERS~1.EXE``) or
+    through a link names the same file as its long path; the blocked list must
+    see the long name.
+    """
+    identities = [program]
+    try:
+        final = os.path.realpath(program)
+    except (OSError, ValueError):
+        return identities
+    if _program_name(final).lower() != _program_name(program).lower():
+        identities.append(final)
+    return identities
 
 
 def command_key(name: str) -> str:
@@ -423,6 +515,27 @@ class WorkspaceCommandTools:
         executable = self._executable_path(
             command_name=command_name, argv=normalized_argv, cwd=resolved_cwd
         )
+        acp_run_command = self._acp_run_command()
+        # Windows, local backend: CreateProcess cannot start ``npm`` (npm.cmd) or
+        # ``mvn`` (mvn.cmd) by name, and would search the agent's current
+        # directory before PATH, so bare names resolve on PATH here. The IDE's
+        # terminal (ACP backend) resolves names itself.
+        resolve_on_path = os.name == "nt" and acp_run_command is None and executable is None
+        if resolve_on_path:
+            executable = find_windows_program(command_name)
+        if os.name == "nt" and executable is not None:
+            # The file that will start obeys the same rule (git.exe, NPM.CMD), by
+            # the name written and by its long name (POWERS~1.EXE is powershell.exe).
+            for program in _windows_program_identities(executable):
+                self._check_blocked_or_record_denial(
+                    argv=normalized_argv,
+                    program=program,
+                    cwd=cwd,
+                    tool_call_id=tool_call_id,
+                    run_id=run_id,
+                    request_id=request_id,
+                    started_at=started_at,
+                )
         self._check_batch_arguments_or_record_denial(
             program=executable or shutil.which(command_name) or command_name,
             command_name=command_name,
@@ -433,10 +546,11 @@ class WorkspaceCommandTools:
             request_id=request_id,
             started_at=started_at,
         )
+        if resolve_on_path and executable is None:
+            raise CommandNotFoundError(_command_not_found_message(normalized_argv[0]))
         effective_timeout = self._effective_timeout(timeout_seconds)
 
         relative_cwd = "." if resolved_cwd == self._config.workspace_root else self._relative_path(resolved_cwd)
-        acp_run_command = self._acp_run_command()
         cancelled = False
         if acp_run_command is not None:
             backend_type = "acp"
@@ -561,17 +675,23 @@ class WorkspaceCommandTools:
         else:
             popen_kwargs["start_new_session"] = True
         try:
+            # On Windows argv[0] is an absolute .exe/.com/.bat/.cmd path by now.
+            # subprocess joins argv with list2cmdline (MSVCRT quoting) and
+            # CreateProcess runs a .bat/.cmd through ``cmd.exe /c``, which does not
+            # follow those rules; _check_batch_arguments_or_record_denial has
+            # refused every argument cmd.exe would interpret.
             process = subprocess.Popen(argv, **popen_kwargs)
         except FileNotFoundError:
-            raise CommandNotFoundError(
-                f"Command not found: {argv[0]}. Run a program that is installed on this "
-                "machine, or give the path of a script in the project."
-            ) from None
+            raise CommandNotFoundError(_command_not_found_message(argv[0])) from None
         except PermissionError as exc:
             raise ToolError(
                 f"Command is not executable: {argv[0]} ({exc.strerror or exc}).",
                 code="command_not_executable",
             ) from None
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            raise _windows_start_error(argv[0], exc) from None
 
         stdout_collector = _PipeCollector(process.stdout, self._max_output_bytes)
         stderr_collector = _PipeCollector(process.stderr, self._max_output_bytes)
@@ -637,24 +757,44 @@ class WorkspaceCommandTools:
         ``python`` must keep its own path). A bare project build wrapper
         (``gradlew``) that is not on PATH is looked up in the working directory
         and then the workspace root.
+
+        On Windows a path or wrapper without a program extension resolves through
+        PATHEXT (``.\\gradlew`` and ``gradlew`` start ``gradlew.bat``), and PATH is
+        searched without the current directory (see ``find_windows_program``).
         """
         program = argv[0]
+        windows = os.name == "nt"
         if "/" in program or "\\" in program:
             candidate = Path(program)
             if not candidate.is_absolute():
                 candidate = cwd / candidate
-            if candidate.is_file():
+            if windows:
+                found = _windows_file_program(candidate)
+                if found is not None:
+                    return os.path.abspath(found)
+            elif candidate.is_file():
                 return os.path.abspath(candidate)
             # Not a policy decision: the adapter records this as a failed call.
             raise CommandNotFoundError(
                 f"{program} was not found; a relative path is resolved against cwd "
                 f"({self._relative_path(cwd)})."
             )
-        if command_name not in WORKSPACE_WRAPPERS or shutil.which(command_name):
-            return None
-        for candidate in (cwd / command_name, self._config.workspace_root / command_name):
-            if candidate.is_file():
-                return os.path.abspath(candidate)
+        if windows:
+            # PATH first, as everywhere; never the agent's current directory.
+            if command_name.lower() not in WORKSPACE_WRAPPERS:
+                return None
+            if find_windows_program(command_name):
+                return None
+            for directory in (cwd, self._config.workspace_root):
+                found = _windows_file_program(directory / command_name)
+                if found is not None:
+                    return os.path.abspath(found)
+        else:
+            if command_name not in WORKSPACE_WRAPPERS or shutil.which(command_name):
+                return None
+            for candidate in (cwd / command_name, self._config.workspace_root / command_name):
+                if candidate.is_file():
+                    return os.path.abspath(candidate)
         raise CommandNotFoundError(
             f"{program} was not found in the workspace. Build wrappers run from the project, "
             f'e.g. ["./{command_name}", ...] with cwd set to the directory that contains it.'
@@ -675,16 +815,26 @@ class WorkspaceCommandTools:
         """Refuse cmd.exe metacharacters in the arguments of a batch file.
 
         Windows runs ``.bat``/``.cmd`` files through cmd.exe, which re-parses
-        the command line ("BatBadBut"): ``&``, ``|``, ``%`` and quotes in an
-        argument would run other commands, unseen by the blocked-command check.
-        This applies to a project wrapper and to a batch file found on PATH alike.
+        the command line ("BatBadBut"): ``&``, ``|``, ``%``, quotes and block
+        parentheses in an argument would run other commands, unseen by the
+        blocked-command check. Nothing is escaped: such an argument is refused.
+        Arguments without them reach cmd.exe as list2cmdline wrote them (quoted
+        when they contain whitespace), which cmd.exe reads literally. This applies
+        to a project wrapper and to a batch file found on PATH alike; on Windows the
+        batch file's own path is checked too, since cmd.exe parses it the same way.
         """
         # Windows drops trailing dots and spaces: ``npm.cmd.`` is ``npm.cmd``.
         is_batch = any(
-            Path(name.rstrip(" .")).suffix.lower() in (".bat", ".cmd")
+            Path(name.rstrip(" .")).suffix.lower() in _WINDOWS_BATCH_SUFFIXES
             for name in (program, command_name)
         )
-        if not is_batch or not any(_BATCH_UNSAFE_RE.search(argument) for argument in argv[1:]):
+        if not is_batch:
+            return
+        unsafe = any(_BATCH_UNSAFE_RE.search(argument) for argument in argv[1:]) or (
+            os.name == "nt"
+            and any(_BATCH_UNSAFE_PATH_RE.search(name) for name in (program, argv[0]))
+        )
+        if not unsafe:
             return
         self._record_denial(
             tool_call_id=tool_call_id,
@@ -697,7 +847,7 @@ class WorkspaceCommandTools:
         )
         raise PermissionError(
             f"{command_name} runs as a batch file: its arguments must not contain "
-            '& | < > ^ % " ! or line breaks.'
+            '& | < > ^ % " ! ( ) or line breaks (nor its path & | < > ^ % " !).'
         )
 
     def _normalize_argv_or_record_denial(
@@ -771,8 +921,11 @@ class WorkspaceCommandTools:
         run_id: str,
         request_id: str,
         started_at: float,
+        program: str | None = None,
     ) -> None:
-        blocked = blocked_program(argv, self._blocked_commands)
+        """Refuse a blocked program; ``program`` checks the resolved file in place of argv[0]."""
+        checked = argv if program is None else [program, *argv[1:]]
+        blocked = blocked_program(checked, self._blocked_commands)
         if blocked is None:
             return
         self._record_denial(
@@ -784,7 +937,9 @@ class WorkspaceCommandTools:
             cwd=cwd,
             denial_reason="command_blocked",
         )
-        via = "" if command_key(argv[0]) == blocked else f" (through {_program_name(argv[0])})"
+        via = (
+            "" if command_key(checked[0]) == blocked else f" (through {_program_name(checked[0])})"
+        )
         raise PermissionError(
             f"{blocked} is blocked in this study and cannot run{via}. Blocked programs: "
             f"{', '.join(self._blocked_commands)}. Do not try to run it another way; "
@@ -975,21 +1130,79 @@ class _PipeCollector(Thread):
     def _render_locked(self) -> tuple[str, bool]:
         tail = bytes(self._tail[-self._tail_limit :]) if self._tail else b""
         if self._total <= self._max_bytes:
-            return (bytes(self._head) + tail).decode("utf-8", errors="replace"), False
+            return decode_command_output(bytes(self._head) + tail), False
         dropped = self._total - len(self._head) - len(tail)
         text = (
-            bytes(self._head).decode("utf-8", errors="replace")
+            decode_command_output(bytes(self._head))
             + f"\n[... {dropped} bytes truncated ...]\n"
-            + tail.decode("utf-8", errors="replace")
+            + decode_command_output(tail)
         )
         return text, True
+
+
+def _is_utf8(data: bytes) -> bool:
+    """Whether ``data`` is UTF-8, allowing a character cut off at either end."""
+    start = 0
+    while start < min(len(data), 3) and 0x80 <= data[start] <= 0xBF:
+        start += 1
+    try:
+        codecs.getincrementaldecoder("utf-8")("strict").decode(data[start:], final=False)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _windows_console_codec() -> str:
+    """The code page console programs write redirected output in on this Windows host.
+
+    cmd.exe and Windows PowerShell write their own output in the console's output
+    code page (commands inherit the agent's console), the OEM code page when
+    there is no console.
+    """
+    try:
+        import ctypes
+
+        code_page = int(ctypes.windll.kernel32.GetConsoleOutputCP())  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - fall back to the OEM code page
+        code_page = 0
+    if code_page:
+        try:
+            return codecs.lookup(f"cp{code_page}").name
+        except LookupError:
+            pass
+    return "oem"
+
+
+def decode_command_output(data: bytes, *, windows: bool | None = None) -> str:
+    """Text of a command's output: UTF-8, else (Windows) the console code page.
+
+    Python children write UTF-8 (``PYTHONIOENCODING``), as do most tools; cmd.exe
+    and Windows PowerShell write the console code page (``dir`` of a ``Résumé``
+    folder writes byte 0x82 for each ``é`` in code page 850). Off Windows, and for
+    output that is UTF-8, this is ``data.decode("utf-8", errors="replace")``.
+    """
+    if (os.name == "nt" if windows is None else windows) and data and not _is_utf8(data):
+        try:
+            return data.decode(_windows_console_codec(), errors="replace")
+        except LookupError:
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
+def _taskkill_path() -> str:
+    """System32's taskkill by full path: CreateProcess would search the agent's
+    current directory (the workspace) before System32 for a bare name."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    return os.path.join(root, "System32", "taskkill.exe")
 
 
 def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
     if os.name == "nt":
         try:
+            # /T ends the whole tree: cmd.exe of a .cmd shim and what it started.
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                [_taskkill_path(), "/F", "/T", "/PID", str(process.pid)],
                 capture_output=True,
                 timeout=10,
                 check=False,
@@ -1017,17 +1230,51 @@ def _program_name(program: str) -> str:
     return re.split(r"[\\/]", program.rstrip("\\/"))[-1] or program
 
 
+def _command_not_found_message(program: str) -> str:
+    message = (
+        f"Command not found: {program}. Run a program that is installed on this "
+        "machine, or give the path of a script in the project."
+    )
+    if os.name == "nt":
+        message += (
+            " On Windows a program is an .exe, .com, .bat or .cmd file; run other scripts "
+            'through their interpreter (e.g. ["python", "script.py"]).'
+        )
+    return message
+
+
+def _windows_start_error(program: str, error: OSError) -> ToolError:
+    """A program Windows refused to start: Application Control, or not a program at all."""
+    from code4me2_agent.self_check import (
+        APPLICATION_CONTROL_BLOCKED,
+        is_application_control_block,
+    )
+
+    winerror = getattr(error, "winerror", None)
+    if is_application_control_block(error, winerror if isinstance(winerror, int) else None):
+        return ToolError(
+            f"Windows blocked {program}: Smart App Control or an application control policy "
+            f"does not allow this program to run ({error}). Use a different approach or tell "
+            "the user; do not try to start it another way.",
+            code=APPLICATION_CONTROL_BLOCKED,
+        )
+    return ToolError(
+        f"Command could not start: {program} ({error}). On Windows only .exe, .com, .bat "
+        "and .cmd files start directly; run other scripts through their interpreter "
+        '(e.g. ["python", "script.py"] or ["powershell", "-File", "script.ps1"]).',
+        code="command_not_executable",
+    )
+
+
 def available_commands(commands: list[str]) -> list[str]:
     """Return the commands that can actually launch on this machine.
 
     Project build wrappers (``gradlew``, ``mvnw``) are kept: they live in the
-    workspace, not on PATH, and are resolved per call.
+    workspace, not on PATH, and are resolved per call. On Windows the lookup is
+    the one run_command uses (PATH only, never the current directory).
     """
-    return [
-        command
-        for command in commands
-        if command in WORKSPACE_WRAPPERS or shutil.which(command)
-    ]
+    lookup = find_windows_program if os.name == "nt" else shutil.which
+    return [command for command in commands if command in WORKSPACE_WRAPPERS or lookup(command)]
 
 
 def _deliver_stream(
@@ -1039,7 +1286,7 @@ def _deliver_stream(
     for collector in (stdout_collector, stderr_collector):
         recent = collector.recent(_STREAM_TAIL_BYTES)
         if recent:
-            parts.append(clean_terminal_output(recent.decode("utf-8", errors="replace")))
+            parts.append(clean_terminal_output(decode_command_output(recent)))
     text = _last_lines("\n".join(part.rstrip("\n") for part in parts), _STREAM_TAIL_LINES)
     if not text.strip():
         return
@@ -1160,6 +1407,22 @@ _ENV_PREFIXES = (
     "CARGO_",
     "RUSTUP_",
 )
+# Windows only: system variables that launchers (.cmd shims, JVM and Node
+# tooling, installers) read. None carries a secret.
+_ENV_WINDOWS_EXACT = frozenset(
+    {
+        "OS",
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_ARCHITEW6432",
+        "NUMBER_OF_PROCESSORS",
+        "PROGRAMW6432",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "COMMONPROGRAMW6432",
+        "ALLUSERSPROFILE",
+        "PUBLIC",
+    }
+)
 _ENV_BLOCKED_EXACT = frozenset({"PYTHONHOME", "PYTHONEXECUTABLE", "LD_LIBRARY_PATH"})
 _ENV_BLOCKED_PREFIXES = ("CODE4ME_", "_MEIPASS", "DYLD_", "PYINSTALLER")
 
@@ -1178,14 +1441,26 @@ OUTPUT_HYGIENE_ENVIRONMENT: dict[str, str] = {
 }
 
 
-def command_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+# Windows only: Python writes piped output in the ANSI code page (cp1252) and
+# fails on any other character; UTF-8 is what the agent decodes, as on macOS/Linux.
+WINDOWS_OUTPUT_ENVIRONMENT: dict[str, str] = {"PYTHONIOENCODING": "utf-8"}
+
+
+def command_environment(
+    source: dict[str, str] | None = None, *, windows: bool | None = None
+) -> dict[str, str]:
     """The child environment: the allowlisted variables plus output hygiene."""
-    environment = _external_command_environment(source)
+    windows = os.name == "nt" if windows is None else windows
+    environment = _external_command_environment(source, windows=windows)
     environment.update(OUTPUT_HYGIENE_ENVIRONMENT)
+    if windows:
+        environment.update(WINDOWS_OUTPUT_ENVIRONMENT)
     return environment
 
 
-def _external_command_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+def _external_command_environment(
+    source: dict[str, str] | None = None, *, windows: bool | None = None
+) -> dict[str, str]:
     """Build the child environment: an allowlist of shell/toolchain variables.
 
     Credentials the runtime itself needs (``CODE4ME_ACP_TOKEN`` and friends) and
@@ -1193,13 +1468,18 @@ def _external_command_environment(source: dict[str, str] | None = None) -> dict[
     ``LD_LIBRARY_PATH_ORIG`` is restored as the child's ``LD_LIBRARY_PATH``.
     """
     environment = dict(os.environ if source is None else source)
+    exact = (
+        _ENV_EXACT | _ENV_WINDOWS_EXACT
+        if (os.name == "nt" if windows is None else windows)
+        else _ENV_EXACT
+    )
     original_library_path = environment.get("LD_LIBRARY_PATH_ORIG")
     child_environment: dict[str, str] = {}
     for key, value in environment.items():
         upper = key.upper()
         if upper in _ENV_BLOCKED_EXACT or upper.startswith(_ENV_BLOCKED_PREFIXES):
             continue
-        if upper in _ENV_EXACT or upper.startswith(_ENV_PREFIXES):
+        if upper in exact or upper.startswith(_ENV_PREFIXES):
             child_environment[key] = value
     if original_library_path:
         child_environment["LD_LIBRARY_PATH"] = original_library_path
