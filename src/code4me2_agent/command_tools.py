@@ -113,7 +113,13 @@ def find_windows_program(
     look there first, so a ``git.exe`` planted in a repository would shadow the
     real one. Relative PATH entries are skipped for the same reason. A program in
     the project runs when it is written with a path (``.\\gradlew``).
+
+    Only a bare name is looked up: a name with a drive or a directory
+    (``C:git``, ``bin\\git``) gives None, because joining it to a PATH entry
+    would keep it relative to the current directory (``C:git.exe``).
     """
+    if ":" in name or "/" in name or "\\" in name:
+        return None
     names = windows_program_names(name, os.environ.get("PATHEXT") if pathext is None else pathext)
     if search_path is None:
         search_path = os.environ.get("PATH", "")
@@ -516,17 +522,24 @@ class WorkspaceCommandTools:
             command_name=command_name, argv=normalized_argv, cwd=resolved_cwd
         )
         acp_run_command = self._acp_run_command()
+        windows = _windows_host()
         # Windows, local backend: CreateProcess cannot start ``npm`` (npm.cmd) or
         # ``mvn`` (mvn.cmd) by name, and would search the agent's current
         # directory before PATH, so bare names resolve on PATH here. The IDE's
         # terminal (ACP backend) resolves names itself.
-        resolve_on_path = os.name == "nt" and acp_run_command is None and executable is None
+        resolve_on_path = windows and acp_run_command is None and executable is None
         if resolve_on_path:
             executable = find_windows_program(command_name)
-        if os.name == "nt" and executable is not None:
+        program_file = executable
+        if windows and program_file is None and acp_run_command is not None:
+            # The IDE's terminal gets the bare name as written and resolves it
+            # itself; the file PATH gives for that name is checked too. Best
+            # effort: the IDE's shell may also search its current directory.
+            program_file = find_windows_program(command_name)
+        if windows and program_file is not None:
             # The file that will start obeys the same rule (git.exe, NPM.CMD), by
             # the name written and by its long name (POWERS~1.EXE is powershell.exe).
-            for program in _windows_program_identities(executable):
+            for program in _windows_program_identities(program_file):
                 self._check_blocked_or_record_denial(
                     argv=normalized_argv,
                     program=program,
@@ -1090,12 +1103,17 @@ class _PipeCollector(Thread):
     def total(self) -> int:
         return self._total
 
-    def recent(self, max_bytes: int) -> bytes:
-        """The most recent output so far (for streaming into the tool card)."""
+    def recent(self, max_bytes: int) -> tuple[bytes, bool]:
+        """The most recent output so far (for streaming into the tool card).
+
+        The flag says whether the bytes may begin inside a character: they do
+        not start at the beginning of the output.
+        """
         with self._lock:
             if self._tail:
-                return bytes(self._tail[-max_bytes:])
-            return bytes(self._head[-max_bytes:])
+                return bytes(self._tail[-max_bytes:]), True
+            window = bytes(self._head[-max_bytes:])
+            return window, len(window) < len(self._head)
 
     def run(self) -> None:
         if self._pipe is None:
@@ -1135,15 +1153,21 @@ class _PipeCollector(Thread):
         text = (
             decode_command_output(bytes(self._head))
             + f"\n[... {dropped} bytes truncated ...]\n"
-            + decode_command_output(tail)
+            + decode_command_output(tail, cut_start=True)
         )
         return text, True
 
 
-def _is_utf8(data: bytes) -> bool:
-    """Whether ``data`` is UTF-8, allowing a character cut off at either end."""
+def _is_utf8(data: bytes, *, cut_start: bool = False) -> bool:
+    """Whether ``data`` is UTF-8, allowing a character cut off at its end.
+
+    ``cut_start``: ``data`` may also begin inside a character (the tail of
+    truncated output, a streaming window), so up to three leading continuation
+    bytes are skipped. Whole output begins at a character, and there bytes
+    0x80-0xBF are console code-page letters (0x82 is ``é`` in code page 850).
+    """
     start = 0
-    while start < min(len(data), 3) and 0x80 <= data[start] <= 0xBF:
+    while cut_start and start < min(len(data), 3) and 0x80 <= data[start] <= 0xBF:
         start += 1
     try:
         codecs.getincrementaldecoder("utf-8")("strict").decode(data[start:], final=False)
@@ -1174,15 +1198,22 @@ def _windows_console_codec() -> str:
     return "oem"
 
 
-def decode_command_output(data: bytes, *, windows: bool | None = None) -> str:
+def decode_command_output(
+    data: bytes, *, windows: bool | None = None, cut_start: bool = False
+) -> str:
     """Text of a command's output: UTF-8, else (Windows) the console code page.
 
     Python children write UTF-8 (``PYTHONIOENCODING``), as do most tools; cmd.exe
     and Windows PowerShell write the console code page (``dir`` of a ``Résumé``
     folder writes byte 0x82 for each ``é`` in code page 850). Off Windows, and for
     output that is UTF-8, this is ``data.decode("utf-8", errors="replace")``.
+    ``cut_start`` marks a slice that may begin inside a UTF-8 character.
     """
-    if (os.name == "nt" if windows is None else windows) and data and not _is_utf8(data):
+    if (
+        (os.name == "nt" if windows is None else windows)
+        and data
+        and not _is_utf8(data, cut_start=cut_start)
+    ):
         try:
             return data.decode(_windows_console_codec(), errors="replace")
         except LookupError:
@@ -1223,6 +1254,11 @@ def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
             process.kill()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _windows_host() -> bool:
+    """Whether commands run on Windows (a seam for the tests)."""
+    return os.name == "nt"
 
 
 def _program_name(program: str) -> str:
@@ -1284,9 +1320,9 @@ def _deliver_stream(
 ) -> None:
     parts = []
     for collector in (stdout_collector, stderr_collector):
-        recent = collector.recent(_STREAM_TAIL_BYTES)
+        recent, cut_start = collector.recent(_STREAM_TAIL_BYTES)
         if recent:
-            parts.append(clean_terminal_output(decode_command_output(recent)))
+            parts.append(clean_terminal_output(decode_command_output(recent, cut_start=cut_start)))
     text = _last_lines("\n".join(part.rstrip("\n") for part in parts), _STREAM_TAIL_LINES)
     if not text.strip():
         return

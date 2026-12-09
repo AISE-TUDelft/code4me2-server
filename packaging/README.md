@@ -66,7 +66,14 @@ step) imports every native module the runtime ships: the list in
 modules of the locked distributions, plus pywin32 on Windows. A Windows
 Application Control block reports `"code": "application_control_blocked"` with the
 module, file and full error text. A version with a pre-release suffix
-(`0.0.8-rc.1`) is published as a GitHub pre-release, never as "Latest".
+(`0.0.8-rc.1`) is published as a GitHub pre-release, never as "Latest"; a final
+version publishes only from `main`.
+
+Plugins before 0.0.2 do not read `code4me-launch.json`, so publishing a runtime
+that has one (`--release-base-url`, the workflow's `publishRelease`) needs
+`--min-plugin-version` 0.0.2-rc.1 or later: `0.0.2-rc.1` on release candidates,
+`0.0.2` on the real release. The minimum must be a semantic version the study
+server can compare; blank means no minimum, not the previous release's.
 
 ## Deferred managed runtimes
 

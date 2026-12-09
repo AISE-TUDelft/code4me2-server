@@ -18,7 +18,7 @@ on:
         required: true
         default: false
       minPluginVersion:
-        description: Minimum compatible Code4Me plugin version (leave blank if unchanged)
+        description: Minimum Code4Me plugin version; blank means no minimum (not inherited). Publishing the Windows runtime needs at least 0.0.2-rc.1
         required: false
         default: ""
   push:
@@ -156,9 +156,26 @@ jobs:
             $signature = Get-AuthenticodeSignature $_.FullName
             [pscustomobject]@{ Status = $signature.Status; File = $_.FullName.Substring($root.Length + 1); Signer = $signature.SignerCertificate.Subject }
           } | Sort-Object Status, File | Format-Table -AutoSize | Out-String -Width 400 | Write-Output
+          # The signer must be exactly the PSF, as code4me2's
+          # check-windows-bundle-signatures.py requires: one common name equal to
+          # it and every organization named equal to it too, not a subject that
+          # merely contains the words. A multi-valued name part fails the check.
+          $signer = 'Python Software Foundation'
           $launcher = Get-AuthenticodeSignature (Join-Path $root 'code4me2-agent.exe')
-          if ($launcher.Status -ne 'Valid' -or $launcher.SignerCertificate.Subject -notmatch 'Python Software Foundation') {
-            throw "code4me2-agent.exe is not the PSF-signed python.exe ($($launcher.Status))"
+          $commonNames = [Collections.Generic.List[string]]::new()
+          $organizations = [Collections.Generic.List[string]]::new()
+          $multiValued = $false
+          if ($launcher.SignerCertificate) {
+            foreach ($part in $launcher.SignerCertificate.SubjectName.EnumerateRelativeDistinguishedNames($false)) {
+              if ($part.HasMultipleElements) { $multiValued = $true }
+              elseif ($part.GetSingleElementType().Value -eq '2.5.4.3') { $commonNames.Add([string]$part.GetSingleElementValue()) }
+              elseif ($part.GetSingleElementType().Value -eq '2.5.4.10') { $organizations.Add([string]$part.GetSingleElementValue()) }
+            }
+          }
+          $otherOrganizations = @($organizations | Where-Object { $_ -cne $signer })
+          $exact = -not $multiValued -and $commonNames.Count -eq 1 -and $commonNames[0] -ceq $signer -and $otherOrganizations.Count -eq 0
+          if ($launcher.Status -ne 'Valid' -or -not $exact) {
+            throw "code4me2-agent.exe is not the PSF-signed python.exe ($($launcher.Status), signer: $($launcher.SignerCertificate.Subject))"
           }
       # Signing is opt-in. The plugin downloads, verifies (SHA-256 pinned by the
       # study server) and launches these archives itself, so neither Gatekeeper
@@ -219,6 +236,18 @@ jobs:
           CERTIFICATE_PFX: ${{ secrets.CODE4ME_WINDOWS_CERTIFICATE_PFX_BASE64 }}
           CERTIFICATE_PASSWORD: ${{ secrets.CODE4ME_WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
+          # Only our own executable is ever signed. Third-party .pyd/.dll/.exe files
+          # (pywin32's pythonservice.exe and Pythonwin.exe included) stay
+          # byte-identical to their PyPI wheels: their Smart App Control trust is
+          # the reputation of those exact bytes. The embedded launcher is the
+          # PSF-signed python.exe, so on this layout there is nothing to sign and
+          # no signing secret is needed (sign=true still signs macOS).
+          $launcher = Join-Path (Resolve-Path dist\code4me2-agent).Path 'code4me2-agent.exe'
+          $own = @(@($launcher) | Where-Object { (Test-Path $_) -and (Get-AuthenticodeSignature $_).Status -eq 'NotSigned' })
+          if ($own.Count -eq 0) {
+            Write-Output "::notice::No unsigned file of ours in the Windows runtime; nothing signed."
+            exit 0
+          }
           if (-not $env:CERTIFICATE_PFX -or -not $env:CERTIFICATE_PASSWORD) { throw "Windows signing secrets are required" }
           $certificatePath = Join-Path $env:RUNNER_TEMP "code4me-signing.pfx"
           [IO.File]::WriteAllBytes($certificatePath, [Convert]::FromBase64String($env:CERTIFICATE_PFX))
@@ -227,14 +256,6 @@ jobs:
           $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
             Where-Object FullName -Match '\\x64\\signtool.exe$' | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signTool) { throw "signtool.exe was not found" }
-          # Only our own executable is ever signed. Third-party .pyd/.dll/.exe files
-          # (pywin32's pythonservice.exe and Pythonwin.exe included) stay
-          # byte-identical to their PyPI wheels: their Smart App Control trust is
-          # the reputation of those exact bytes. The embedded launcher is the
-          # PSF-signed python.exe, so on this layout there is nothing to sign.
-          $launcher = Join-Path (Resolve-Path dist\code4me2-agent).Path 'code4me2-agent.exe'
-          $own = @(@($launcher) | Where-Object { (Test-Path $_) -and (Get-AuthenticodeSignature $_).Status -eq 'NotSigned' })
-          if ($own.Count -eq 0) { Write-Output "::notice::No unsigned file of ours in the Windows runtime; nothing signed." }
           foreach ($file in $own) {
             & $signTool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /sha1 $certificate.Thumbprint $file
             if ($LASTEXITCODE -ne 0) { throw "Signing failed for $file" }
@@ -327,6 +348,12 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           tag="runtime-v$RELEASE_VERSION"
+          # A final version (no pre-release suffix) publishes only from main; a
+          # pre-release (0.0.8-rc.1) may come from a branch.
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "final runtime version $RELEASE_VERSION publishes only from main, not $GITHUB_REF" >&2
+            exit 1
+          fi
           # Assets of a published runtime release are immutable: a re-run must
           # fail loudly rather than silently replace a ZIP a plugin already pinned.
           if gh release view "$tag" >/dev/null 2>&1; then

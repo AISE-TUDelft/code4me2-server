@@ -435,7 +435,10 @@ def test_runtime_launch_command_uses_the_embedded_runtime_descriptor(tmp_path):
 @pytest.mark.parametrize(
     "document",
     [[], {"schema_version": 2, "args": ["-I"]}, {"schema_version": 1, "args": []},
-     {"schema_version": 1, "args": [""]}, {"schema_version": 1, "args": "-I"}],
+     {"schema_version": 1, "args": [""]}, {"schema_version": 1, "args": "-I"},
+     # The JSON integer 1 only, as the plugin reads it.
+     {"schema_version": True, "args": ["-I"]}, {"schema_version": 1.0, "args": ["-I"]},
+     {"schema_version": "1", "args": ["-I"]}, {"args": ["-I"]}],
 )
 def test_runtime_launch_command_rejects_a_malformed_descriptor(tmp_path, document):
     executable = tmp_path / "code4me2-agent.exe"
@@ -633,14 +636,21 @@ def test_the_windows_build_is_the_assembler_never_pyinstaller():
 
 
 def _run_native(
-    monkeypatch, tmp_path, *, system: str, machine: str, target: str
+    monkeypatch,
+    tmp_path,
+    *,
+    system: str,
+    machine: str,
+    target: str,
+    extra: tuple[str, ...] = (),
+    calls: list[list[str]] | None = None,
 ) -> list[list[str]]:
     """``participant_release native`` up to the archive step, with every command recorded."""
     import platform as platform_module
 
     from research.study.agents import participant_release
 
-    calls: list[list[str]] = []
+    calls = [] if calls is None else calls
 
     class Stop(Exception):
         pass
@@ -668,6 +678,7 @@ def _run_native(
             "a" * 40,
             "--output",
             str(tmp_path / "native"),
+            *extra,
         ],
     )
     with pytest.raises(Stop):
@@ -700,6 +711,78 @@ def test_native_without_skip_build_keeps_pyinstaller_on_macos_and_linux(monkeypa
         "packaging/code4me2-agent.spec",
     ] in calls
     assert not any("packaging/build_embedded_windows.py" in call for call in calls)
+
+
+PUBLISHED = ("--release-base-url", "https://github.com/o/r/releases/download/runtime-v0.0.8-rc.1")
+
+
+def _bundle(tmp_path: Path, *, descriptor: bool) -> Path:
+    bundle = tmp_path / "bundle"
+    bundle.mkdir(parents=True)
+    (bundle / ("code4me2-agent.exe" if descriptor else "code4me2-agent")).write_bytes(b"")
+    if descriptor:
+        descriptor_document = {"schema_version": 1, "args": ["-I"]}
+        (bundle / "code4me-launch.json").write_text(json.dumps(descriptor_document))
+    return bundle
+
+
+def _archives(calls: list[list[str]]) -> bool:
+    return any("packaging/archive_runtime.py" in call for call in calls)
+
+
+WINDOWS = dict(system="Windows", machine="AMD64", target="windows-x64")
+MACOS = dict(system="Darwin", machine="arm64", target="macos-arm64")
+
+
+@pytest.mark.parametrize("minimum", [None, "0.0.1", "0.0.2-beta", "0.0.2-rc.0"])
+def test_publishing_a_descriptor_runtime_needs_a_plugin_that_reads_the_descriptor(
+    monkeypatch, tmp_path, minimum
+):
+    bundle = _bundle(tmp_path, descriptor=True)
+    extra = ("--skip-build", "--bundle", str(bundle), *PUBLISHED)
+    if minimum is not None:
+        extra += ("--min-plugin-version", minimum)
+    calls: list[list[str]] = []
+
+    with pytest.raises(ValueError, match=r"needs --min-plugin-version 0\.0\.2-rc\.1 or later"):
+        _run_native(monkeypatch, tmp_path, **WINDOWS, extra=extra, calls=calls)
+    assert not _archives(calls)
+
+
+@pytest.mark.parametrize("minimum", ["0.0.2-rc.1", "0.0.2-rc.2", "0.0.2", "0.1.0"])
+def test_a_published_descriptor_runtime_with_a_new_enough_minimum_is_built(
+    monkeypatch, tmp_path, minimum
+):
+    bundle = _bundle(tmp_path, descriptor=True)
+    extra = ("--skip-build", "--bundle", str(bundle), *PUBLISHED, "--min-plugin-version", minimum)
+
+    assert _archives(_run_native(monkeypatch, tmp_path, **WINDOWS, extra=extra))
+
+
+def test_unpublished_and_descriptor_free_builds_need_no_minimum(monkeypatch, tmp_path):
+    # CI and chain builds of the Windows bundle publish nothing.
+    windows = _bundle(tmp_path / "w", descriptor=True)
+    extra = ("--skip-build", "--bundle", str(windows))
+    assert _archives(_run_native(monkeypatch, tmp_path / "w", **WINDOWS, extra=extra))
+    # A published macOS runtime has no descriptor: unchanged.
+    macos = _bundle(tmp_path / "m", descriptor=False)
+    extra = ("--skip-build", "--bundle", str(macos), *PUBLISHED)
+    assert _archives(_run_native(monkeypatch, tmp_path / "m", **MACOS, extra=extra))
+
+
+@pytest.mark.parametrize(
+    "minimum", [">=0.0.2", "v0.0.2", "0.0.2 ", "0.0.2-branch.gabc123", "latest"]
+)
+def test_a_minimum_plugin_version_the_server_cannot_compare_is_refused_before_building(
+    monkeypatch, tmp_path, minimum
+):
+    calls: list[list[str]] = []
+
+    with pytest.raises(ValueError, match=r"--min-plugin-version"):
+        _run_native(
+            monkeypatch, tmp_path, **MACOS, extra=("--min-plugin-version", minimum), calls=calls
+        )
+    assert calls == []  # not even the version stamp ran
 
 
 def _fake_runtime(tmp_path: Path, script: str) -> list[str]:
@@ -815,3 +898,61 @@ def _publish_prerelease_flags(version: str) -> list[str]:
 )
 def test_release_candidates_are_published_as_prereleases(version, prerelease):
     assert _publish_prerelease_flags(version) == (["--prerelease"] if prerelease else [])
+
+
+def _workflow() -> str:
+    return (
+        Path(__file__).resolve().parents[1] / ".github/workflows/build-managed-runtime.yml"
+    ).read_text()
+
+
+def _workflow_step(name: str) -> str:
+    return _workflow().split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+
+
+def _publish_from(version: str, ref: str) -> subprocess.CompletedProcess:
+    """Run the publish step up to its first ``gh`` call, as the workflow writes it."""
+    step = _workflow_step("Publish immutable runtime release")
+    script = step.split("run: |", 1)[1].split("if gh release view", 1)[0]
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"RELEASE_VERSION": version, "GITHUB_REF": ref, "PATH": "/usr/bin:/bin"},
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the publish job runs bash on Ubuntu")
+@pytest.mark.parametrize(
+    ("version", "ref", "allowed"),
+    [
+        ("0.0.8-rc.1", "refs/heads/feat/windows-signed-python", True),
+        ("0.0.8-rc.1+build.5", "refs/heads/feat/x", True),
+        ("0.0.8-rc.1", "refs/heads/main", True),
+        ("0.0.8", "refs/heads/main", True),
+        ("0.0.8", "refs/heads/feat/windows-signed-python", False),
+        ("0.0.8+build-1", "refs/heads/feat/x", False),
+        ("0.0.8", "refs/tags/runtime-v0.0.8", False),
+        ("0.0.8", "refs/heads/main-backup", False),
+    ],
+)
+def test_a_final_runtime_version_publishes_only_from_main(version, ref, allowed):
+    result = _publish_from(version, ref)
+
+    assert (result.returncode == 0) is allowed, result.stderr
+    if not allowed:
+        assert "publishes only from main" in result.stderr
+
+
+def test_windows_signing_needs_secrets_only_for_a_file_of_ours_and_the_launcher_signer_is_exact():
+    signing = _workflow_step("Sign Windows runtime")
+    # Nothing of ours to sign (the PSF-signed launcher): done before any secret is read.
+    assert signing.index("exit 0") < signing.index("Windows signing secrets are required")
+    assert signing.index("exit 0") < signing.index("CERTIFICATE_PFX)")
+    check = _workflow_step("Check the Windows launcher signature")
+    # The certificate's common name and organizations are compared whole, case and all.
+    assert "-notmatch" not in check and "-match" not in check
+    assert "'2.5.4.3'" in check and "'2.5.4.10'" in check
+    assert "$commonNames.Count -eq 1 -and $commonNames[0] -ceq $signer" in check
+    assert "$_ -cne $signer" in check and "$signer = 'Python Software Foundation'" in check

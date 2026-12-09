@@ -73,15 +73,43 @@ def runtime_launch_command(executable: Path) -> list[str]:
         return [str(executable)]
     document = json.loads(descriptor.read_text(encoding="utf-8"))
     args = document.get("args") if isinstance(document, dict) else None
+    schema_version = document.get("schema_version") if isinstance(document, dict) else None
     if (
         not isinstance(document, dict)
-        or document.get("schema_version") != 1
+        # The JSON integer 1 only, as the plugin reads it: not true, 1.0 or "1".
+        or type(schema_version) is not int
+        or schema_version != 1
         or not isinstance(args, list)
         or not 0 < len(args) <= 16
         or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in args)
     ):
         raise ValueError(f"{descriptor} must declare schema_version 1 and 1-16 non-empty string args")
     return [str(executable), *args]
+
+
+#: The first plugin that reads :data:`LAUNCH_DESCRIPTOR`. An older plugin starts
+#: the Windows runtime's bare python.exe with ``--self-check`` and fails without
+#: telling the participant to update, so a published descriptor runtime must
+#: declare at least this minimum plugin version.
+DESCRIPTOR_MIN_PLUGIN_VERSION = "0.0.2-rc.1"
+
+
+def plugin_version_floor(value: str):
+    """``value`` as the study server compares plugin versions (a PEP 440 ``Version``).
+
+    It must be a semantic version the server can parse: one it cannot parse
+    blocks every plugin from the study.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if not re.fullmatch(SEMVER, value):
+        raise ValueError(f"--min-plugin-version {value!r} is not a semantic version")
+    try:
+        return Version(value)
+    except InvalidVersion:
+        raise ValueError(
+            f"--min-plugin-version {value!r} is not a version the study server can compare"
+        ) from None
 
 
 def runtime_executable_name(target_platform: str) -> str:
@@ -490,6 +518,9 @@ def main() -> None:
             raise ValueError(f"native tests require {target}, current host is {host}")
         if not re.fullmatch(SEMVER, args.version) or not re.fullmatch(r"[0-9a-f]{40}", args.server_commit):
             raise ValueError("explicit semantic version and full server commit are required")
+        minimum = (
+            plugin_version_floor(args.min_plugin_version) if args.min_plugin_version else None
+        )
         if args.output.exists():
             raise ValueError("use a new output directory for an immutable release")
         if not args.skip_build:
@@ -513,6 +544,14 @@ def main() -> None:
                     ],
                     check=True,
                     stdout=sys.stderr,
+                )
+        if args.release_base_url and (args.bundle / LAUNCH_DESCRIPTOR).is_file():
+            # Publishing only: CI and chain builds of the same bundle need no minimum.
+            if minimum is None or minimum < plugin_version_floor(DESCRIPTOR_MIN_PLUGIN_VERSION):
+                raise ValueError(
+                    f"a published runtime started through {LAUNCH_DESCRIPTOR} needs "
+                    f"--min-plugin-version {DESCRIPTOR_MIN_PLUGIN_VERSION} or later; "
+                    "older plugins cannot start it"
                 )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="code4me-native-", dir=args.output.parent) as temporary:

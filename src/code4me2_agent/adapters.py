@@ -5645,9 +5645,36 @@ def _windows_inline_script(program: str, args: list[str]) -> str | None:
     return None
 
 
+# ``$r = pytest -q`` runs pytest; ``$env:X = 1`` or ``$n = $list.Count`` only
+# assigns a value. PowerShell reads what follows ``=`` as a command unless it
+# starts like a value: a number, a string, a variable, a type, a script block,
+# a hashtable or an operator.
+_POWERSHELL_ASSIGNMENT = re.compile(r"^\s*\$\S*?\s*(?:[-+*/%]|\?\?)?=(?!=)\s*")
+_POWERSHELL_VALUE_START = re.compile(r"""^(?:[\d"'$\[{@,!-]|\.\d)""")
+
+
+def _powershell_assigned_command(segment: str) -> str | None:
+    """The command a ``$name = ...`` segment runs ('' for a plain value), else None."""
+    match = _POWERSHELL_ASSIGNMENT.match(segment)
+    if match is None:
+        return None
+    value = segment[match.end() :].strip()
+    # A (sub)expression runs what it holds: ``$r = (pytest -q)``, ``$(...)``, ``@(...)``.
+    while value.startswith(("$(", "@(", "(")):
+        value = value[value.index("(") + 1 :]
+        if ")" in value:
+            value = value[: value.rindex(")")]
+        value = value.strip()
+    return "" if _POWERSHELL_VALUE_START.match(value) else value
+
+
 def _script_verifies(script: str, separators: re.Pattern[str], *, windows: bool) -> bool:
     """Whether any command of a shell ``script`` runs more than inspection."""
     for segment in separators.split(script):
+        if windows:
+            assigned = _powershell_assigned_command(segment)
+            if assigned is not None:
+                segment = assigned
         try:
             # PowerShell and cmd.exe keep backslashes (.\gradlew.bat) literal.
             words = shlex.split(segment, posix=not windows)
@@ -5657,7 +5684,7 @@ def _script_verifies(script: str, separators: re.Pattern[str], *, windows: bool)
             words = [word.strip("\"'") for word in words]
             words = [word for word in words if word]
             if words and words[0].startswith("$"):
-                continue  # PowerShell variable assignment ($env:X = 1)
+                continue  # reads a PowerShell variable ($r, $r.Count)
             while words and words[0].lower() in ("&", "call"):
                 words = words[1:]  # PowerShell's call operator, cmd's ``call``
             if words and words[0].startswith("@"):

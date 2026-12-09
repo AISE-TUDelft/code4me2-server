@@ -18,6 +18,7 @@ import pytest
 
 import code4me2_agent.command_tools as command_tools_module
 from code4me2_agent.command_tools import (
+    AcpCommandExecution,
     WorkspaceCommandTools,
     command_environment,
     decode_command_output,
@@ -35,7 +36,22 @@ DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PY;.PY
 LOOKUP_PATHEXT = DEFAULT_PATHEXT.lower()
 
 
-def _tools(tmp_path: Path, *, blocked=None) -> WorkspaceCommandTools:
+class _IdeTerminal:
+    """An IDE that advertises the ACP terminal capability; records what it is sent."""
+
+    terminal_enabled = True
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def run_command(self, **kwargs):
+        self.calls.append(kwargs)
+        return AcpCommandExecution(
+            exit_code=0, stdout="ran", stderr="", timed_out=False, output_truncated=False
+        )
+
+
+def _tools(tmp_path: Path, *, blocked=None, acp_backend=None) -> WorkspaceCommandTools:
     workspace = (tmp_path / "ws").resolve()
     workspace.mkdir(exist_ok=True)
     config = AgentConfig(
@@ -51,7 +67,9 @@ def _tools(tmp_path: Path, *, blocked=None) -> WorkspaceCommandTools:
             events.append(event)
 
     tools = WorkspaceCommandTools(
-        config, telemetry=AgentTelemetryRecorder(config, sinks=[Capture()])
+        config,
+        acp_backend=acp_backend,
+        telemetry=AgentTelemetryRecorder(config, sinks=[Capture()]),
     )
     tools.events = events  # type: ignore[attr-defined]
     return tools
@@ -103,6 +121,28 @@ def test_path_lookup_never_uses_the_current_directory(tmp_path, monkeypatch):
     assert find_windows_program("tool.cmd", search_path=search, pathext=LOOKUP_PATHEXT) == str(
         real / "tool.cmd"
     )
+
+
+def test_path_lookup_refuses_a_name_with_a_drive_or_a_directory(tmp_path, monkeypatch):
+    import ntpath
+
+    # Why: a drive-relative name replaces a PATH entry on another drive, and is then
+    # resolved against the current directory of drive C:.
+    assert ntpath.join("D:\\tools", "C:git.EXE") == "C:git.EXE"
+    real, repo = tmp_path / "real-bin", tmp_path / "repo"
+    (real / "sub").mkdir(parents=True)
+    repo.mkdir()
+    (real / "git.exe").write_text("real")
+    (real / "sub" / "git.exe").write_text("real")
+    (repo / "git.exe").write_text("planted")
+    if os.name != "nt":  # a file named like that only exists off Windows
+        (real / "C:git.exe").write_text("named like a drive-relative path")
+    monkeypatch.chdir(repo)
+    lookup = dict(search_path=str(real), pathext=LOOKUP_PATHEXT)
+
+    assert find_windows_program("git", **lookup) == str(real / "git.exe")
+    for name in ("C:git", "C:git.exe", "c:GIT", "sub/git", "sub\\git", "./git", ".\\git.exe"):
+        assert find_windows_program(name, **lookup) is None, name
 
 
 def test_path_order_wins_and_pathext_order_within_a_directory(tmp_path):
@@ -172,6 +212,38 @@ def test_the_blocked_check_also_sees_the_programs_final_name(tmp_path):
             request_id="q",
             started_at=time.perf_counter(),
         )
+
+
+def test_the_ide_terminal_backend_checks_the_file_a_bare_name_starts(tmp_path, monkeypatch):
+    real = tmp_path / "System32" / "powershell.exe"
+    real.parent.mkdir()
+    real.write_text("")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    short = bin_dir / "POWERS~1.EXE"  # as an 8.3 short name or a link names it
+    try:
+        short.symlink_to(real)
+    except OSError:
+        pytest.skip("cannot create a symbolic link here")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(command_tools_module, "_windows_host", lambda: True)
+
+    ide = _IdeTerminal()
+    blocked = _tools(tmp_path, blocked=["powershell"], acp_backend=ide)
+    with pytest.raises(
+        PermissionError, match=r"^powershell is blocked in this study and cannot run\. "
+    ):
+        blocked.run_command(["POWERS~1.EXE", "-NoProfile", "-Command", "x"], timeout_seconds=5)
+    assert ide.calls == []
+    denials = [e for e in blocked.events if e["event_type"] == "agent.tool.denied"]
+    assert [e["payload"]["denial_reason"] for e in denials] == ["command_blocked"]
+
+    # Not blocked: the IDE still gets the name exactly as written.
+    allowed = _tools(tmp_path, blocked=["git"], acp_backend=ide)
+    result = allowed.run_command(["POWERS~1.EXE", "-NoProfile"], timeout_seconds=5)
+    assert (result.backend_type, result.stdout) == ("acp", "ran")
+    assert ide.calls[0]["command"] == "POWERS~1.EXE"
+    assert ide.calls[0]["args"] == ["-NoProfile"]
 
 
 def test_cmd_metacharacters_and_parentheses_are_refused_for_batch_files(tmp_path):
@@ -247,13 +319,71 @@ def test_output_that_is_not_utf8_is_read_in_the_console_code_page_on_windows(mon
 
     # cmd.exe / Windows PowerShell output in the console code page.
     assert decode_command_output(f"{folder}\r\n".encode("cp850"), windows=True) == "Résumé\r\n"
-    # UTF-8 output (Python children, git, node) stays UTF-8, even cut mid-character.
+    # UTF-8 output (Python children, git, node) stays UTF-8, even cut mid-character
+    # where a slice can start inside one (the tail of truncated output).
     check = "✓ passed é".encode()
     assert decode_command_output(check, windows=True) == "✓ passed é"
-    assert decode_command_output(check[1:-1], windows=True) == "\ufffd\ufffd passed \ufffd"
+    assert decode_command_output(check[1:-1], windows=True, cut_start=True) == (
+        "\ufffd\ufffd passed \ufffd"
+    )
     assert decode_command_output(b"", windows=True) == ""
     # Off Windows nothing changes: invalid UTF-8 becomes replacement characters.
     assert decode_command_output(folder.encode("cp850"), windows=False) == "R\ufffdsum\ufffd"
+
+
+@pytest.mark.parametrize("codec", ["cp850", "cp437"])
+@pytest.mark.parametrize("text", ["élan\r\n", "Ça va", "über", "ñandú", "áé", "é"])
+def test_whole_output_that_starts_with_an_accented_letter_keeps_it(monkeypatch, codec, text):
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: codec)
+    data = text.encode(codec)
+    assert 0x80 <= data[0] <= 0xBF  # a UTF-8 continuation byte, and a letter here
+
+    # Whole output begins at a character: the leading byte is a letter, not a cut.
+    assert decode_command_output(data, windows=True) == text
+    # Only a slice that can begin inside a character skips a leading continuation
+    # byte: there é reads as the cut-off end of a UTF-8 character.
+    cut = decode_command_output("élan".encode(codec), windows=True, cut_start=True)
+    assert cut[1:] == "lan" and cut[0] != "é"
+
+
+def test_only_slices_that_can_start_inside_a_character_tolerate_a_cut(monkeypatch):
+    from functools import partial
+    from io import BytesIO
+
+    from code4me2_agent.command_tools import _deliver_stream, _PipeCollector
+
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp850")
+    monkeypatch.setattr(
+        command_tools_module,
+        "decode_command_output",
+        partial(command_tools_module.decode_command_output, windows=True),
+    )
+
+    def collect(data: bytes, max_bytes: int) -> _PipeCollector:
+        collector = _PipeCollector(BytesIO(data), max_bytes)
+        collector.run()
+        return collector
+
+    def streamed(collector: _PipeCollector) -> str:
+        updates: list[str] = []
+        _deliver_stream(updates.append, collector, collect(b"", 100))
+        return updates[0]
+
+    # Whole output (rendered and streamed) starts at a character: é stays é.
+    whole = collect("élan\r\n".encode("cp850"), 100)
+    assert whole.render() == ("élan\r\n", False)
+    assert whole.recent(100) == ("élan\r\n".encode("cp850"), False)
+    assert streamed(whole).startswith("élan")
+    # The tail of truncated output starts inside ✓ (0x9c 0x93) and is still UTF-8;
+    # max 12 bytes keeps 4 head and 8 tail bytes.
+    cut = collect(b"a" * 30 + "✓".encode() + b" done!", 12)
+    assert cut.render() == ("aaaa\n[... 27 bytes truncated ...]\n\ufffd\ufffd done!", True)
+    assert cut.recent(8) == (b"\x9c\x93 done!", True)
+    assert streamed(cut).endswith("\ufffd\ufffd done!")
+    # A streaming window inside the head can start inside a character too.
+    window = collect(b"x" * 20 + "✓ ok".encode(), 100)
+    assert window.recent(5) == ("✓ ok".encode()[1:], True)
+    assert window.recent(100) == (b"x" * 20 + "✓ ok".encode(), False)
 
 
 def test_the_windows_console_codec_falls_back_to_the_oem_code_page():
@@ -305,6 +435,37 @@ def test_powershell_and_cmd_scripts_are_verification_like_bash_scripts(monkeypat
         assert _is_verification_command(argv), argv
     # Direct argv: Windows names count as inspection only on a Windows host.
     assert _is_verification_command(["where", "python"]) is not windows_host
+
+
+@pytest.mark.parametrize("windows_host", [False, True])
+def test_a_powershell_assignment_counts_by_the_command_it_runs(monkeypatch, windows_host):
+    import code4me2_agent.adapters as adapters_module
+    from code4me2_agent.adapters import _is_verification_command
+
+    monkeypatch.setattr(adapters_module, "_windows_host", lambda: windows_host)
+    verification = (
+        ["pwsh", "-c", "$r = pytest -q; $r"],
+        ["powershell", "-Command", "$out=python -m pytest tests"],
+        ["pwsh", "-Command", "$r = (pytest -q); $LASTEXITCODE"],
+        ["pwsh", "-Command", "$r = $(npm test) | Out-String"],
+        ["pwsh", "-Command", "$global:code = & .\\gradlew.bat test"],
+        ["pwsh", "-Command", "$log += mvn -q test"],
+    )
+    inspection = (
+        ["pwsh", "-c", "$env:X = 1; git status"],
+        ["pwsh", "-c", "$files = Get-ChildItem -Recurse; $files.Count"],
+        ["pwsh", "-c", "$n = (Get-ChildItem).Count; $n"],
+        ["pwsh", "-c", "$name = 'pytest'; $ok = $true; $no = -not $ok; $h = @{a = 1}"],
+        ["pwsh", "-c", "$diff = git diff | Out-String; $diff"],
+        ["pwsh", "-c", "$x = (1 + 2); $s = [string]$x; $b = { pytest }"],
+    )
+    for argv in verification:
+        assert _is_verification_command(argv), argv
+    for argv in inspection:
+        assert not _is_verification_command(argv), argv
+    # POSIX shells keep their own rule: an unparsed assignment still counts.
+    assert _is_verification_command(["bash", "-c", "r=$(pytest -q)"])
+    assert not _is_verification_command(["bash", "-c", "X=1 && git status"])
 
 
 def test_shell_wrapped_test_runs_are_summarised_in_every_shell():
@@ -582,6 +743,26 @@ def test_a_short_8_3_path_obeys_the_blocked_list_by_its_long_name(tmp_path):
 
     with pytest.raises(PermissionError, match=r"^longprogramname is blocked"):
         tools.run_command([short], timeout_seconds=30)
+
+
+@WINDOWS_ONLY
+def test_a_bare_8_3_name_obeys_the_blocked_list_on_the_ide_terminal_too(tmp_path, monkeypatch):
+    import ctypes
+
+    program = _batch(tmp_path / "bin" / "longprogramname.cmd", "echo ran")
+    buffer = ctypes.create_unicode_buffer(1024)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(program), buffer, len(buffer)):
+        pytest.skip("no short path for this file")
+    short_name = Path(buffer.value).name
+    if short_name.lower() == program.name.lower():
+        pytest.skip("8.3 names are disabled on this volume")
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    ide = _IdeTerminal()
+    tools = _tools(tmp_path, blocked=["longprogramname"], acp_backend=ide)
+
+    with pytest.raises(PermissionError, match=r"^longprogramname is blocked"):
+        tools.run_command([short_name], timeout_seconds=30)
+    assert ide.calls == []
 
 
 @WINDOWS_ONLY
