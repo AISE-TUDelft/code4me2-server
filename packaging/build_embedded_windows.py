@@ -37,9 +37,15 @@ from pathlib import Path
 
 EMBED_VERSION = "3.13.15"
 EMBED_SHA256 = "d1f04d990aee1253d8569e8e5104e30fa9f5fa830899f14843448872d936a2cf"
-EMBED_URL = f"https://www.python.org/ftp/python/{EMBED_VERSION}/python-{EMBED_VERSION}-embed-amd64.zip"
+EMBED_URL = (
+    f"https://www.python.org/ftp/python/{EMBED_VERSION}/python-{EMBED_VERSION}-embed-amd64.zip"
+)
 LAUNCH_DESCRIPTOR = "code4me-launch.json"
 NATIVE_SUFFIXES = (".pyd", ".dll", ".so")
+# Packages that hand out paths to their data files, kept out of lib.zip: from a
+# zip, certifi.where() copies cacert.pem to %TEMP% at every launch (and leaves
+# it behind when the agent is killed).
+ALWAYS_ON_DISK = frozenset({"certifi"})
 
 
 def launch_descriptor(module: str) -> dict[str, object]:
@@ -64,14 +70,45 @@ def sha256_of(path: Path) -> str:
 
 
 def embeddable_zip(explicit: Path | None, cache: Path) -> Path:
-    archive = explicit or cache / f"python-{EMBED_VERSION}-embed-amd64.zip"
-    if explicit is None and not archive.is_file():
-        cache.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(EMBED_URL, timeout=120) as response, archive.open("wb") as sink:
+    """The pinned embeddable package: ``explicit``, else the cache, else a download.
+
+    A download lands under a temporary name and enters the cache only once its
+    SHA-256 matches; a cached file that no longer matches is deleted, so a bad
+    download is never reused. An ``explicit`` file is checked but left alone.
+    """
+    if explicit is not None:
+        actual = sha256_of(explicit)
+        if actual != EMBED_SHA256:
+            raise SystemExit(
+                f"embeddable Python {explicit} has SHA-256 {actual}, expected {EMBED_SHA256}"
+            )
+        return explicit
+    archive = cache / f"python-{EMBED_VERSION}-embed-amd64.zip"
+    if archive.is_file():
+        actual = sha256_of(archive)
+        if actual == EMBED_SHA256:
+            return archive
+        archive.unlink()
+        print(
+            f"deleted cached {archive.name}: SHA-256 {actual} does not match; downloading again",
+            file=sys.stderr,
+        )
+    cache.mkdir(parents=True, exist_ok=True)
+    partial = archive.with_name(archive.name + ".part")
+    try:
+        with (
+            urllib.request.urlopen(EMBED_URL, timeout=120) as response,
+            partial.open("wb") as sink,
+        ):
             shutil.copyfileobj(response, sink)
-    actual = sha256_of(archive)
-    if actual != EMBED_SHA256:
-        raise SystemExit(f"embeddable Python {archive} has SHA-256 {actual}, expected {EMBED_SHA256}")
+        actual = sha256_of(partial)
+        if actual != EMBED_SHA256:
+            raise SystemExit(
+                f"downloaded {EMBED_URL} has SHA-256 {actual}, expected {EMBED_SHA256}; deleted it"
+            )
+        partial.replace(archive)
+    finally:
+        partial.unlink(missing_ok=True)
     return archive
 
 
@@ -105,11 +142,17 @@ def compile_sourceless(root: Path) -> None:
     for source in sorted(root.rglob("*.py")):
         try:
             py_compile.compile(
-                str(source), cfile=str(source.with_suffix(".pyc")), dfile=source.relative_to(root).as_posix(),
-                doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+                str(source),
+                cfile=str(source.with_suffix(".pyc")),
+                dfile=source.relative_to(root).as_posix(),
+                doraise=True,
+                invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
             )
         except py_compile.PyCompileError as error:
-            print(f"kept source that does not compile: {source.relative_to(root)} ({error.msg.strip()})", file=sys.stderr)
+            print(
+                f"kept source that does not compile: {source.relative_to(root)} ({error.msg.strip()})",
+                file=sys.stderr,
+            )
             continue
         source.unlink()
 
@@ -120,7 +163,9 @@ def layout_site(site: Path, output: Path, keep: set[str]) -> list[str]:
     Returns the import paths its ``.pth`` files declare (as ``lib\\...``). The one
     ``.pth`` import pywin32 needs only adds its DLL directory, so the DLLs are
     copied beside the executable instead, where the loader finds them.
+    ``keep`` names packages kept on disk besides ``ALWAYS_ON_DISK``.
     """
+    keep = set(keep) | ALWAYS_ON_DISK
     shutil.rmtree(site / "bin", ignore_errors=True)
     extra_paths: list[str] = []
     dll_directories: list[str] = []
@@ -179,20 +224,39 @@ def assemble(
     with tempfile.TemporaryDirectory(prefix="c4m-site-") as temporary:
         site = Path(temporary) / "site"
         site.mkdir()
-        pip = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps", "--no-compile"]
+        pip = [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "--no-deps",
+            "--no-compile",
+        ]
         subprocess.run(
-            [*pip, "--only-binary=:all:", "--target", str(site),
-             *(arg for lock in requirements for arg in ("-r", str(lock)))],
+            [
+                *pip,
+                "--only-binary=:all:",
+                "--target",
+                str(site),
+                *(arg for lock in requirements for arg in ("-r", str(lock))),
+            ],
             check=True,
         )
         if install:
             subprocess.run([*pip, "--target", str(site), *map(str, install)], check=True)
         for package in copy_packages:
-            shutil.copytree(package, site / package.name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            shutil.copytree(
+                package, site / package.name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+            )
         extra_paths = layout_site(site, output, keep | {p.name for p in copy_packages})
 
-    (output / f"{stem}._pth").write_text(pth_text(stem, extra_paths), encoding="ascii", newline="\n")
-    (output / LAUNCH_DESCRIPTOR).write_text(json.dumps(launch_descriptor(module), indent=2) + "\n", encoding="utf-8")
+    (output / f"{stem}._pth").write_text(
+        pth_text(stem, extra_paths), encoding="ascii", newline="\n"
+    )
+    (output / LAUNCH_DESCRIPTOR).write_text(
+        json.dumps(launch_descriptor(module), indent=2) + "\n", encoding="utf-8"
+    )
 
 
 def main() -> None:
@@ -200,16 +264,28 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--exe-name", required=True, help="file name for the renamed python.exe")
     parser.add_argument("--module", required=True, help="module run with -m")
-    parser.add_argument("--requirements", type=Path, action="append", required=True, help="lock file (repeatable)")
-    parser.add_argument("--install", type=Path, action="append", default=[], help="local project to pip install")
-    parser.add_argument("--copy-package", type=Path, action="append", default=[], help="package directory to copy")
-    parser.add_argument("--keep-on-disk", action="append", default=[], help="top-level package kept out of lib.zip")
-    parser.add_argument("--embed-zip", type=Path, help="pre-downloaded embeddable package (still SHA-256 checked)")
+    parser.add_argument(
+        "--requirements", type=Path, action="append", required=True, help="lock file (repeatable)"
+    )
+    parser.add_argument(
+        "--install", type=Path, action="append", default=[], help="local project to pip install"
+    )
+    parser.add_argument(
+        "--copy-package", type=Path, action="append", default=[], help="package directory to copy"
+    )
+    parser.add_argument(
+        "--keep-on-disk", action="append", default=[], help="top-level package kept out of lib.zip"
+    )
+    parser.add_argument(
+        "--embed-zip", type=Path, help="pre-downloaded embeddable package (still SHA-256 checked)"
+    )
     parser.add_argument("--cache", type=Path, default=Path("build/embedded-python"))
     args = parser.parse_args()
 
     if sys.platform != "win32":
-        raise SystemExit("run on Windows, so pip selects Windows wheels and evaluates Windows markers")
+        raise SystemExit(
+            "run on Windows, so pip selects Windows wheels and evaluates Windows markers"
+        )
     minor = ".".join(EMBED_VERSION.split(".")[:2])
     if f"{sys.version_info.major}.{sys.version_info.minor}" != minor:
         raise SystemExit(f"run with Python {minor} to match the embeddable package")
@@ -225,7 +301,9 @@ def main() -> None:
         keep=set(args.keep_on_disk),
         embed_zip=embeddable_zip(args.embed_zip, args.cache),
     )
-    print(f"assembled {args.output} ({args.exe_name} -m {args.module}) on embeddable Python {EMBED_VERSION}")
+    print(
+        f"assembled {args.output} ({args.exe_name} -m {args.module}) on embeddable Python {EMBED_VERSION}"
+    )
 
 
 if __name__ == "__main__":

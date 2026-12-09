@@ -47,6 +47,27 @@ code-signing keys must live in hardware since June 2023, so the PFX secret only
 works for a legacy exportable certificate. Signing changes the archive bytes, so
 a signed build is a new runtime version with its own SHA-256.
 
+## Windows: the signed embeddable Python
+
+Smart App Control blocks an unsigned PyInstaller executable, so Windows does not
+use PyInstaller. `build_embedded_windows.py` lays out the PSF-signed embeddable
+Python (its `python.exe` renamed `code4me2-agent.exe`), the locked wheels
+(`requirements-runtime.lock` plus `requirements-runtime-windows.txt`) byte-identical
+to PyPI, and `code4me-launch.json`, the arguments the plugin puts first
+(`-I -B -X utf8 -m code4me2_agent`). `participant_release native` on Windows runs
+this assembler (never PyInstaller), and the workflow runs the same command. The
+optional Windows signing step signs only our own unsigned executable, which this
+layout does not have: third-party files must stay byte-identical to their wheels.
+
+`--self-check` (run by the plugin before it registers the agent, by
+`participant_release self-check --bundle dist/code4me2-agent` and by the release
+step) imports every native module the runtime ships: the list in
+`src/code4me2_agent/self_check.py`, which a test keeps equal to the extension
+modules of the locked distributions, plus pywin32 on Windows. A Windows
+Application Control block reports `"code": "application_control_blocked"` with the
+module, file and full error text. A version with a pre-release suffix
+(`0.0.8-rc.1`) is published as a GitHub pre-release, never as "Latest".
+
 ## Deferred managed runtimes
 
 - TODO: package, register, repair and certify Goose without PATH discovery.

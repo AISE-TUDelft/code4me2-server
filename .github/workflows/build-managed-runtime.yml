@@ -103,10 +103,18 @@ jobs:
           echo "PIP_NO_CACHE_DIR=true" >> "$GITHUB_ENV"
       - name: Install locked runtime and packaging toolchain
         shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
           python -m pip install \
             -r packaging/requirements-runtime.lock \
             -r packaging/requirements-build.lock
+          # The Windows runtime ships pywin32 (mcp's Job Object path) and
+          # colorama; the lock, compiled on macOS, omits them. Install the same
+          # pins so the tests and the self-check exercise them.
+          if [ "${TARGET_PLATFORM%%-*}" = "windows" ]; then
+            python -m pip install -r packaging/requirements-runtime-windows.txt
+          fi
           python -m pip install --no-deps .
       - name: Run managed runtime tests
         shell: bash
@@ -121,6 +129,7 @@ jobs:
       # Windows Smart App Control blocks the unsigned PyInstaller executable, so
       # Windows starts the agent through the PSF-signed embeddable python.exe
       # (renamed code4me2-agent.exe) with the locked wheels left byte-identical.
+      # Keep in step with participant_release.windows_assembler_command.
       - name: Assemble embedded-Python bundle
         if: matrix.platform == 'windows-x64'
         shell: bash
@@ -130,6 +139,14 @@ jobs:
           --requirements packaging/requirements-runtime.lock
           --requirements packaging/requirements-runtime-windows.txt
           --install . --keep-on-disk code4me2_agent
+      # The full self-check (every bundled native module, pywin32 on Windows)
+      # through the launch descriptor, as the plugin starts it; prints the
+      # verdict either way.
+      - name: Self-check the built bundle
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/src
+        run: python -m research.study.agents.participant_release self-check --bundle dist/code4me2-agent
       - name: Check the Windows launcher signature
         if: matrix.platform == 'windows-x64'
         shell: pwsh
@@ -210,12 +227,17 @@ jobs:
           $signTool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
             Where-Object FullName -Match '\\x64\\signtool.exe$' | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signTool) { throw "signtool.exe was not found" }
-          # Already-signed files (the PSF interpreter, Microsoft runtime DLLs) keep their signature.
-          Get-ChildItem dist\code4me2-agent -Recurse -File | Where-Object {
-            $_.Extension -in '.exe', '.dll', '.pyd' -and (Get-AuthenticodeSignature $_.FullName).Status -eq 'NotSigned'
-          } | ForEach-Object {
-            & $signTool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /sha1 $certificate.Thumbprint $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $($_.FullName)" }
+          # Only our own executable is ever signed. Third-party .pyd/.dll/.exe files
+          # (pywin32's pythonservice.exe and Pythonwin.exe included) stay
+          # byte-identical to their PyPI wheels: their Smart App Control trust is
+          # the reputation of those exact bytes. The embedded launcher is the
+          # PSF-signed python.exe, so on this layout there is nothing to sign.
+          $launcher = Join-Path (Resolve-Path dist\code4me2-agent).Path 'code4me2-agent.exe'
+          $own = @(@($launcher) | Where-Object { (Test-Path $_) -and (Get-AuthenticodeSignature $_).Status -eq 'NotSigned' })
+          if ($own.Count -eq 0) { Write-Output "::notice::No unsigned file of ours in the Windows runtime; nothing signed." }
+          foreach ($file in $own) {
+            & $signTool.FullName sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com /sha1 $certificate.Thumbprint $file
+            if ($LASTEXITCODE -ne 0) { throw "Signing failed for $file" }
           }
       - name: Test archived executable and emit native manifest
         shell: bash
@@ -322,7 +344,14 @@ jobs:
           if declared != present:
               raise SystemExit(f"declared archives {declared} != published zips {present}")
           PY
+          # A SemVer pre-release (0.0.8-rc.1, 1.0.0-beta) is published as a
+          # GitHub pre-release, so it never becomes the repository's "Latest".
+          release_flags=()
+          if [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+- ]]; then
+            release_flags+=(--prerelease)
+          fi
           gh release create "$tag" \
             --target "$GITHUB_SHA" \
             --title "Code4Me managed runtime $RELEASE_VERSION" \
+            "${release_flags[@]}" \
             release-assets/*.zip release-assets/code4me-managed-runtime-release.json

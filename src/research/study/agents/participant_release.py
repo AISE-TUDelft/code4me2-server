@@ -84,6 +84,76 @@ def runtime_launch_command(executable: Path) -> list[str]:
     return [str(executable), *args]
 
 
+def runtime_executable_name(target_platform: str) -> str:
+    """The packaged runtime's executable file name for ``os-arch``."""
+    return "code4me2-agent.exe" if target_platform.startswith("windows") else "code4me2-agent"
+
+
+def windows_assembler_command(python: str, bundle: Path) -> list[str]:
+    """The Windows runtime build: the PSF-signed embeddable Python, never PyInstaller.
+
+    Smart App Control blocks an unsigned PyInstaller executable, so Windows
+    starts the agent through a renamed signed python.exe with the locked wheels
+    left byte-identical. ``build-managed-runtime.yml`` runs the same command.
+    """
+    return [
+        python,
+        "packaging/build_embedded_windows.py",
+        "--output",
+        str(bundle),
+        "--exe-name",
+        "code4me2-agent.exe",
+        "--module",
+        "code4me2_agent",
+        "--requirements",
+        "packaging/requirements-runtime.lock",
+        "--requirements",
+        "packaging/requirements-runtime-windows.txt",
+        "--install",
+        ".",
+        "--keep-on-disk",
+        "code4me2_agent",
+    ]
+
+
+def _last_json_object(text: str) -> dict | None:
+    """The last line of ``text`` that is a JSON object (warnings may come first)."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def run_runtime_self_check(command: Sequence[str], *, timeout: float = 120) -> dict:
+    """Run ``command + --self-check`` and return its JSON; raise with the whole verdict if it failed.
+
+    The verdict (including any ``application_control_blocked`` code and the full
+    import error) goes into the exception, so a CI log shows why, not only that.
+    """
+    import subprocess
+
+    result = subprocess.run(
+        [*command, "--self-check"], capture_output=True, text=True, timeout=timeout
+    )
+    verdict = _last_json_object(result.stdout)
+    if result.returncode != 0 or verdict is None or verdict.get("status") != "ok":
+        detail = (
+            json.dumps(verdict, indent=2) if verdict is not None else result.stdout.strip()[-4000:]
+        )
+        stderr = result.stderr.strip()[-4000:]
+        raise ValueError(
+            f"packaged self-check failed (exit {result.returncode}):\n{detail}"
+            + (f"\nstderr:\n{stderr}" if stderr else "")
+        )
+    return verdict
+
+
 def canonical_platform(value: str) -> str:
     """Normalise ``os-arch`` to the single canonical spelling (``arm64``/``x64``).
 
@@ -386,8 +456,17 @@ def main() -> None:
     merge = commands.add_parser("merge", help="verify and combine native CI artifacts")
     merge.add_argument("--directory", type=Path, required=True)
     merge.add_argument("--output", type=Path, required=True)
+    check = commands.add_parser(
+        "self-check", help="run a built bundle's self-check through its launch descriptor"
+    )
+    check.add_argument("--bundle", type=Path, default=Path("dist/code4me2-agent"))
     args = parser.parse_args()
 
+    if args.command == "self-check":
+        host = canonical_platform(f"{platform.system()}-{platform.machine()}")
+        command = runtime_launch_command((args.bundle / runtime_executable_name(host)).resolve())
+        print(json.dumps(run_runtime_self_check(command), sort_keys=True))
+        return
     if args.command == "merge":
         documents = [json.loads(path.read_text()) for path in sorted(args.directory.glob("native-*.json"))]
         if not documents:
@@ -416,7 +495,25 @@ def main() -> None:
         if not args.skip_build:
             subprocess.run([sys.executable, "packaging/stamp_runtime_version.py", "--version", args.version], check=True, stdout=sys.stderr)
             subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/code4me2_agent"], check=True, stdout=sys.stderr)
-            subprocess.run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "packaging/code4me2-agent.spec"], check=True, stdout=sys.stderr)
+            if target.startswith("windows"):
+                subprocess.run(
+                    windows_assembler_command(sys.executable, args.bundle),
+                    check=True,
+                    stdout=sys.stderr,
+                )
+            else:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "PyInstaller",
+                        "--clean",
+                        "--noconfirm",
+                        "packaging/code4me2-agent.spec",
+                    ],
+                    check=True,
+                    stdout=sys.stderr,
+                )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="code4me-native-", dir=args.output.parent) as temporary:
             stage = Path(temporary)
@@ -425,16 +522,15 @@ def main() -> None:
             extracted = stage / "runtime"
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(extracted)
-            executable = "code4me2-agent.exe" if target.startswith("windows") else "code4me2-agent"
+            executable = runtime_executable_name(target)
             binary = (extracted / executable).resolve()
             binary.chmod(0o755)
             command = runtime_launch_command(binary)
             version = subprocess.run([*command, "--version"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
             if version != args.version:
                 raise ValueError("packaged executable version does not match the release")
-            checked = subprocess.run([*command, "--self-check"], check=True, capture_output=True, text=True, timeout=60)
-            if json.loads(checked.stdout).get("status") != "ok":
-                raise ValueError("packaged self-check failed")
+            verdict = run_runtime_self_check(command)
+            print(f"packaged self-check: {json.dumps(verdict, sort_keys=True)}", file=sys.stderr)
             request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "code4me-release-test", "version": "1"}}}) + "\n"
             process = subprocess.Popen([*command, "--managed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=extracted)
             try:

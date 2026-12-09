@@ -11,10 +11,11 @@ pass produces no recipe.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import zipfile
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 
@@ -28,9 +29,6 @@ from research.study.agents.participant_release import (
     runtime_launch_command,
     write_json,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 PASSING_TESTS = {"self_check": "PASS", "acp_initialize": "PASS", "ran_at": "2026-09-21T00:00:00Z"}
 
@@ -500,3 +498,320 @@ def test_embedded_layout_zips_pure_packages_and_keeps_the_rest_sourceless_on_dis
         capture_output=True, text=True, timeout=60,
     )
     assert imported.stdout.split() == ["1", "single", "2", "True"], imported.stderr
+
+
+# ------------------------------------------- embedded Windows build (W-A, 2026-12)
+
+
+class _Download:
+    def __init__(self, payload: bytes):
+        import io
+
+        self._stream = io.BytesIO(payload)
+
+    def __enter__(self):
+        return self._stream
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _serve(builder, monkeypatch, payload: bytes) -> list[str]:
+    requested: list[str] = []
+
+    def urlopen(url, timeout):
+        requested.append(url)
+        return _Download(payload)
+
+    monkeypatch.setattr(builder.urllib.request, "urlopen", urlopen)
+    return requested
+
+
+def test_a_download_with_the_wrong_sha256_is_deleted(tmp_path, monkeypatch):
+    builder = _embedded_windows_builder()
+    _serve(builder, monkeypatch, b"tampered embeddable package")
+    cache = tmp_path / "cache"
+
+    with pytest.raises(SystemExit, match="SHA-256"):
+        builder.embeddable_zip(None, cache)
+
+    assert list(cache.iterdir()) == []
+
+
+def test_a_cached_zip_that_no_longer_matches_is_replaced(tmp_path, monkeypatch):
+    import hashlib
+
+    builder = _embedded_windows_builder()
+    good = b"the pinned embeddable package"
+    monkeypatch.setattr(builder, "EMBED_SHA256", hashlib.sha256(good).hexdigest())
+    requested = _serve(builder, monkeypatch, good)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    cached = cache / f"python-{builder.EMBED_VERSION}-embed-amd64.zip"
+    cached.write_bytes(b"truncated download from an earlier run")
+
+    assert builder.embeddable_zip(None, cache) == cached
+    assert cached.read_bytes() == good and requested == [builder.EMBED_URL]
+    # A good cached file is reused without downloading.
+    assert builder.embeddable_zip(None, cache) == cached and len(requested) == 1
+    assert sorted(p.name for p in cache.iterdir()) == [cached.name]
+
+
+def test_an_explicit_zip_is_checked_but_never_deleted(tmp_path, monkeypatch):
+    builder = _embedded_windows_builder()
+    _serve(builder, monkeypatch, b"unused")
+    explicit = tmp_path / "python-embed.zip"
+    explicit.write_bytes(b"someone else's file")
+
+    with pytest.raises(SystemExit, match="SHA-256"):
+        builder.embeddable_zip(explicit, tmp_path / "cache")
+
+    assert explicit.read_bytes() == b"someone else's file"
+
+
+def test_certifi_stays_on_disk_so_where_needs_no_temporary_copy(tmp_path):
+    """From lib.zip, certifi.where() would copy cacert.pem to the temp dir at every launch."""
+    import certifi
+
+    builder = _embedded_windows_builder()
+    assert "certifi" in builder.ALWAYS_ON_DISK
+    real = Path(certifi.__file__).parent
+    site = tmp_path / "work" / "site"
+    site.mkdir(parents=True)
+    shutil.copytree(real, site / "certifi", ignore=shutil.ignore_patterns("__pycache__"))
+    (site / "pure_pkg").mkdir()
+    (site / "pure_pkg" / "__init__.py").write_text("")
+    output = tmp_path / "out"
+    output.mkdir()
+
+    builder.layout_site(site, output, set())
+
+    lib = output / "lib"
+    assert (lib / "certifi" / "cacert.pem").is_file()
+    assert not any(
+        name.startswith("certifi/") for name in zipfile.ZipFile(output / "lib.zip").namelist()
+    )
+    where = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys; sys.path[:0] = sys.argv[1:]; import certifi; print(certifi.where())",
+            str(lib),
+            str(output / "lib.zip"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert where.returncode == 0, where.stderr
+    assert Path(where.stdout.strip()) == (lib / "certifi" / "cacert.pem").resolve()
+
+
+def test_the_windows_build_is_the_assembler_never_pyinstaller():
+    from research.study.agents.participant_release import windows_assembler_command
+
+    command = windows_assembler_command("python.exe", Path("dist/code4me2-agent"))
+
+    assert command[:2] == ["python.exe", "packaging/build_embedded_windows.py"]
+    assert not any("PyInstaller" in part or part.endswith(".spec") for part in command)
+    # The workflow assembles with exactly these arguments.
+    workflow = (
+        Path(__file__).resolve().parents[1] / ".github/workflows/build-managed-runtime.yml"
+    ).read_text()
+    after = workflow.split("- name: Assemble embedded-Python bundle", 1)[1]
+    assemble = after.split("- name:", 1)[0]
+    folded = [
+        line
+        for line in assemble.split("run: >-", 1)[1].splitlines()
+        if not line.strip().startswith("#")
+    ]
+    assert " ".join(folded).split() == [
+        "python",
+        *[part.replace("\\", "/") for part in command[1:]],
+    ]
+
+
+def _run_native(
+    monkeypatch, tmp_path, *, system: str, machine: str, target: str
+) -> list[list[str]]:
+    """``participant_release native`` up to the archive step, with every command recorded."""
+    import platform as platform_module
+
+    from research.study.agents import participant_release
+
+    calls: list[list[str]] = []
+
+    class Stop(Exception):
+        pass
+
+    def run(command, *args, **kwargs):
+        calls.append([str(part) for part in command])
+        if "packaging/archive_runtime.py" in calls[-1]:
+            raise Stop
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(platform_module, "system", lambda: system)
+    monkeypatch.setattr(platform_module, "machine", lambda: machine)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "participant_release",
+            "native",
+            "--version",
+            "0.0.8-rc.1",
+            "--platform",
+            target,
+            "--server-commit",
+            "a" * 40,
+            "--output",
+            str(tmp_path / "native"),
+        ],
+    )
+    with pytest.raises(Stop):
+        participant_release.main()
+    return calls
+
+
+def test_native_without_skip_build_assembles_on_windows(monkeypatch, tmp_path):
+    from research.study.agents.participant_release import windows_assembler_command
+
+    calls = _run_native(
+        monkeypatch, tmp_path, system="Windows", machine="AMD64", target="windows-x64"
+    )
+
+    assert windows_assembler_command(sys.executable, Path("dist/code4me2-agent")) in calls
+    assert not any("PyInstaller" in call for call in calls)
+
+
+def test_native_without_skip_build_keeps_pyinstaller_on_macos_and_linux(monkeypatch, tmp_path):
+    calls = _run_native(
+        monkeypatch, tmp_path, system="Darwin", machine="arm64", target="macos-arm64"
+    )
+
+    assert [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--clean",
+        "--noconfirm",
+        "packaging/code4me2-agent.spec",
+    ] in calls
+    assert not any("packaging/build_embedded_windows.py" in call for call in calls)
+
+
+def _fake_runtime(tmp_path: Path, script: str) -> list[str]:
+    program = tmp_path / "fake_runtime.py"
+    program.write_text(script, encoding="utf-8")
+    return [sys.executable, str(program)]
+
+
+def test_the_release_self_check_tolerates_warnings_before_the_verdict(tmp_path):
+    from research.study.agents.participant_release import run_runtime_self_check
+
+    command = _fake_runtime(
+        tmp_path,
+        (
+            "import json, sys\n"
+            "assert sys.argv[1:] == ['--self-check']\n"
+            "print('DeprecationWarning: something noisy')\n"
+            "print(json.dumps({'status': 'ok', 'code': 'ok'}))\n"
+        ),
+    )
+
+    assert run_runtime_self_check(command) == {"status": "ok", "code": "ok"}
+
+
+def test_a_failed_release_self_check_shows_the_whole_verdict(tmp_path):
+    from research.study.agents.participant_release import run_runtime_self_check
+
+    command = _fake_runtime(
+        tmp_path,
+        (
+            "import json, sys\n"
+            "print(json.dumps({'status': 'failed', 'code': 'application_control_blocked',\n"
+            "                  'module': 'jiter.jiter', 'error': 'ImportError: DLL load failed'}))\n"
+            "print('traceback detail', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        ),
+    )
+
+    with pytest.raises(ValueError) as error:
+        run_runtime_self_check(command)
+
+    message = str(error.value)
+    assert "exit 1" in message and "application_control_blocked" in message
+    assert "jiter.jiter" in message and "traceback detail" in message
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX script stands in for the runtime")
+def test_the_self_check_subcommand_runs_the_bundle_through_its_descriptor(tmp_path):
+    import os
+    import stat
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    runtime = bundle / "code4me2-agent"
+    runtime.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        "print(json.dumps({'status': 'ok', 'argv': sys.argv[1:]}))\n"
+    )
+    runtime.chmod(runtime.stat().st_mode | stat.S_IEXEC)
+    (bundle / "code4me-launch.json").write_text(
+        json.dumps({"schema_version": 1, "args": ["-X", "utf8"]})
+    )
+    environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "research.study.agents.participant_release",
+            "self-check",
+            "--bundle",
+            str(bundle),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=environment,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"argv": ["-X", "utf8", "--self-check"], "status": "ok"}
+
+
+def _publish_prerelease_flags(version: str) -> list[str]:
+    """Run the publish step's pre-release decision exactly as the workflow writes it."""
+    workflow = (
+        Path(__file__).resolve().parents[1] / ".github/workflows/build-managed-runtime.yml"
+    ).read_text()
+    lines = workflow.split("release_flags=()", 1)[1].split("gh release create", 1)[0]
+    script = "release_flags=()" + lines + 'printf "%s\\n" "${release_flags[@]}"\n'
+    result = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"RELEASE_VERSION": version, "PATH": "/usr/bin:/bin"},
+    )
+    assert result.returncode == 0, result.stderr
+    return [line for line in result.stdout.splitlines() if line]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the publish job runs bash on Ubuntu")
+@pytest.mark.parametrize(
+    ("version", "prerelease"),
+    [
+        ("0.0.8-rc.1", True),
+        ("1.0.0-beta", True),
+        ("0.0.8-rc.1+build.5", True),
+        ("0.0.8", False),
+        ("0.0.8+build-1", False),
+        ("1.2.3", False),
+    ],
+)
+def test_release_candidates_are_published_as_prereleases(version, prerelease):
+    assert _publish_prerelease_flags(version) == (["--prerelease"] if prerelease else [])
