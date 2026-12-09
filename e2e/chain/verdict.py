@@ -40,14 +40,17 @@ CLAIMS: Dict[str, str] = {
                     "descriptor is ok and every native file the runtime and proxy load, loads.",
     "sac-chain": "Under real Smart App Control: the whole chat works.",
     "sac-events": "Under real Smart App Control: no 3077 block for any shipped file.",
+    "sac-confirm": "After the chat, a fresh round of never-seen unsigned code is still blocked with 4551 by real "
+                   "Smart App Control (it was enforcing from the biting round to the end).",
     "rep-enable": "Custom policy from the inbox SmartAppControl.xml (signers + ISG reputation) is enforced.",
     "rep-negative": "Under the custom policy, never-seen unsigned code is blocked with 4551 (the policy bites).",
     "rep-positive": "Cloud reputation (Defender cloud protection on; signers + ISG only, no hash or path rule for "
                     "any shipped file): the self-check is ok and every native file the runtime and proxy load, loads.",
     "rep-chain": "Cloud reputation (signers + ISG only): the whole chat works.",
     "rep-events": "Cloud reputation (signers + ISG only): no 3077 block for any shipped file.",
-    "pin": "A NEW base policy WITHOUT ISG (signers + runner paths only) plus hash allow rules ONLY for unsigned "
-           "shipped files proven identical to the locked PyPI wheels; the reputation base is removed.",
+    "pin": "A NEW base policy WITHOUT ISG (signers + runner paths only) plus hash allow rules ONLY for shipped files "
+           "that are unsigned (or signed with an expired certificate) AND proven identical to the locked PyPI wheels "
+           "or the SHA-256-pinned python.org embeddable package; the reputation base is removed.",
     "pin-negative": "With the pinned rules, never-seen unsigned code is still blocked with 4551.",
     "pin-positive": "Pinned wheels, no reputation: the PSF-signed launcher is trusted by its signature; the "
                     "self-check is ok; every native file the runtime and proxy load, loads.",
@@ -67,13 +70,14 @@ INFORMATIONAL: Dict[str, str] = {
 }
 COMMON_GATES = ("plain", "provenance")
 SAC_GATES = ("sac-on", "sac-negative")
-SAC_BITE_GATES = ("sac-positive", "sac-chain", "sac-events")
+SAC_BITE_GATES = ("sac-positive", "sac-chain", "sac-events", "sac-confirm")
 REP_GATES = ("rep-enable", "rep-negative")
 REP_CLOUD_GATES = ("rep-positive", "rep-chain", "rep-events")
 PIN_GATES = ("pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
 CUSTOM_GATES = REP_GATES + REP_CLOUD_GATES + PIN_GATES
-PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted by its signature, nothing unsigned ships except "
-                "unmodified PyPI wheel files, the whole chat works under enforcement. It does NOT prove the cloud "
+PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted by its signature, nothing unsigned (or expired-signed) "
+                "ships except unmodified files of the locked PyPI wheels and the pinned python.org embeddable package, "
+                "the whole chat works under enforcement. It does NOT prove the cloud "
                 "reputation of those wheel files: the reputation stage with cloud protection on (or real Smart App "
                 "Control on the owner's machine) does.")
 
@@ -143,7 +147,12 @@ def negative_lines(label: str, path: Path) -> List[str]:
     document = _load(path)
     if not isinstance(document, dict):
         return []
-    lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}):"]
+    rounds = document.get("rounds") or [document]
+    lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}, {len(rounds)} round(s)):"]
+    for number, earlier in enumerate(rounds[:-1], 1):
+        outcomes = ", ".join(f"{item.get('outcome')}{'/' + str(item.get('winerror')) if item.get('winerror') else ''}"
+                             for item in earlier.get("controls") or [])
+        lines.append(f"  - round {number} at {earlier.get('at')} did not bite: {outcomes}")
     for control in document.get("controls") or []:
         verdict = control.get("outcome")
         if verdict == "exit":
@@ -241,6 +250,10 @@ def provenance_lines(path: Path) -> List[str]:
     for entry in document.get("files") or []:
         if entry.get("verdict") == "wheel":
             per_wheel[entry.get("wheel")] = per_wheel.get(entry.get("wheel"), 0) + 1
+        elif entry.get("verdict") == "signed-expired":
+            lines.append(f"  - signed, signer certificate expired {entry.get('certificate_not_after')}: "
+                         f"`{entry.get('root')}:{entry.get('relative')}` sha256 `{entry.get('sha256')}`, identical to "
+                         f"`{entry.get('wheel')}`")
         elif entry.get("verdict") != "signed":
             lines.append(f"  - {entry.get('verdict')}: `{entry.get('root')}:{entry.get('relative')}` "
                          f"sha256 `{entry.get('sha256')}`")
@@ -280,8 +293,8 @@ def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) ->
     section: List[str] = []
     section += sac_switch_lines(report_dir / "sac" / "switch.json")
     for label, relative in (("SAC baseline (before the switch)", "sac/baseline-negative.json"),
-                            ("real SAC", "sac/negative.json"), ("reputation", "reputation/negative.json"),
-                            ("pinned wheels", "pinned/negative.json")):
+                            ("real SAC", "sac/negative.json"), ("real SAC, after the chat", "sac/confirm-negative.json"),
+                            ("reputation", "reputation/negative.json"), ("pinned wheels", "pinned/negative.json")):
         section += negative_lines(label, report_dir / relative)
     if section:
         lines += ["", "### Negative controls"] + section

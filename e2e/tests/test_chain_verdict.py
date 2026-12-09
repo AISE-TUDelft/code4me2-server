@@ -69,7 +69,7 @@ class GateTest(unittest.TestCase):
 
     def test_sac_that_bites_gates_on_the_sac_stages(self):
         document = steps(plain="success", provenance="success", sac_on="success", sac_negative="bites:true",
-                         sac_positive="success", sac_chain="success", sac_events="success")
+                         sac_positive="success", sac_chain="success", sac_events="success", sac_confirm="success")
         required, bites = verdict.gates("sac", document)
         self.assertTrue(bites)
         self.assertIn("sac-chain", required)
@@ -77,6 +77,9 @@ class GateTest(unittest.TestCase):
         self.assertEqual(verdict.failed_gates("sac", document), [])
         document["sac-positive"]["outcome"] = "failure"
         self.assertEqual(verdict.failed_gates("sac", document), ["sac-positive"])
+        document["sac-positive"]["outcome"] = "success"
+        document["sac-confirm"]["outcome"] = "failure"  # enforcement must hold until after the chat
+        self.assertEqual(verdict.failed_gates("sac", document), ["sac-confirm"])
 
     def test_sac_that_does_not_bite_falls_back_to_the_custom_gates(self):
         document = steps(sac_on="success", sac_negative="bites:false", **ALL_CUSTOM)

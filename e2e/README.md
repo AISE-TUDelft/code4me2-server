@@ -396,18 +396,21 @@ paths first.
 `.github/workflows/windows-chain.yml` runs it on `macos-15` and `ubuntu-24.04`
 without a policy, and on Windows in two legs after a `build-windows` job that only
 builds the inputs. Each Windows leg first runs the chain **without any policy**
-(functional proof), then `chain/provenance.py` checks that every shipped PE file is
-Authenticode-signed or byte-identical to a file in the exact PyPI wheels the lock
-files name (pip downloads them before anything is enforced), then:
+(functional proof). Then `chain/provenance.py` checks that every shipped PE file is
+Authenticode-signed with a current certificate, or byte-identical to a file in the
+exact PyPI wheels the lock files name or in the SHA-256-pinned python.org embeddable
+package (both downloaded before anything is enforced). Then:
 
 - `windows-arm64-sac` (`windows-11-arm`, a Windows 11 client): switches **real Smart
-  App Control** on in place (`chain/controls.py sac on`). Negative controls run before
-  and after the switch: a never-seen unsigned exe (the old PyInstaller agent and the
-  runtime's launcher with its signature stripped) and a never-seen unsigned `.pyd`
-  loaded by the signed launcher must be blocked with Win32 error 4551 after it. Only
-  then the positive controls, the chain and the CodeIntegrity events count. This is
-  the cloud-reputation claim. If the switch does not bite, the leg falls back to the
-  custom policy below.
+  App Control** on in place (`chain/controls.py sac on`, which waits for the 3099
+  activation of `VerifiedAndReputableDesktop`). Negative controls run before and after
+  the switch: a never-seen unsigned exe (the old PyInstaller agent and the runtime's
+  launcher with its signature stripped) and a never-seen unsigned `.pyd` loaded by the
+  signed launcher must be blocked with Win32 error 4551 after it. The in-place switch
+  comes into force unevenly, so up to four fresh rounds run (all recorded) until one
+  bites; then the positive controls, the chain and the CodeIntegrity events count, and
+  a final round after the chat must still bite. If no round bites, the leg falls back
+  to the custom policy below.
 - `windows-x64-custom` (`windows-2025`): a custom policy from the inbox
   `SmartAppControl.xml` (`chain/appcontrol.ps1 enable`; template provenance in
   `chain/policy/PROVENANCE.md`). The runner images ship Defender's cloud-delivered
@@ -416,10 +419,13 @@ files name (pip downloads them before anything is enforced), then:
   when cloud protection is on: then it is the cloud-reputation claim (controls, the
   chain, no 3077); otherwise it only records. Stage *pinned wheels*
   (`appcontrol.ps1 pin`: a new base policy without ISG plus a supplemental policy with
-  hash rules only for the wheel-identical files) always gates. It proves the
-  PSF-signed launcher is trusted by its signature, nothing unsigned ships except
-  unmodified PyPI wheel files, and the whole chat works under enforcement; it does not
-  prove those files' cloud reputation.
+  hash rules) always gates. Only files that are unsigned, or signed with an expired
+  certificate, get a hash rule, and only when they are byte-identical to the locked
+  PyPI wheels or the SHA-256-pinned python.org embeddable package. The template's
+  "Revoked Expired As Unsigned" treats python.org's `libffi-8.dll` (PSF certificate
+  valid until 2025-01-15) as unsigned. The stage proves the PSF-signed launcher is
+  trusted by its signature, nothing else unsigned ships, and the whole chat works
+  under enforcement; it does not prove those files' cloud reputation.
 
 Positive controls (`controls.py positive`) require the runtime self-check (code `ok`)
 and every native file the runtime (its self-check list) and the proxy import, or that

@@ -174,6 +174,34 @@ class ActivationTest(unittest.TestCase):
         self.assertIsNone(controls.activation_event(records, "2026-12-09T19:30:00Z"))
 
 
+class RoundsAndTreesTest(unittest.TestCase):
+    def test_rounds_stop_at_the_first_that_bites_and_keep_the_history(self):
+        from unittest import mock
+
+        blocked = {"outcome": "blocked", "winerror": 4551}
+        outcomes = iter([
+            {"controls": [{"outcome": "exit", "exit": 0}, blocked, {"outcome": "loaded"}], "bites": False},
+            {"controls": [blocked, blocked, blocked], "bites": True},
+            {"controls": [], "bites": False},
+        ])
+        with mock.patch.object(controls, "negative_controls", side_effect=lambda *a, **k: next(outcomes)), \
+                mock.patch("time.sleep") as slept:
+            result = controls.negative_rounds(Path("rt"), Path("w"), [], rounds=4, interval=15)
+        self.assertTrue(result["bites"])
+        self.assertEqual(len(result["rounds"]), 2)
+        self.assertFalse(result["rounds"][0]["bites"])
+        self.assertEqual(slept.call_count, 1)
+
+    def test_a_tree_without_an_image_list_or_required_images_fails(self):
+        good = {"imports": [{"ok": True}], "must_load": [{"result": "loaded"}]}
+        self.assertTrue(controls.tree_ok(good, 1))
+        self.assertFalse(controls.tree_ok({**good, "images_error": "OSError: ctypes blocked"}, 1))
+        self.assertFalse(controls.tree_ok({"imports": [{"ok": True}], "must_load": []}, 0))
+        self.assertFalse(controls.tree_ok({**good, "must_load": [{"result": "blocked"}]}, 1))
+        self.assertFalse(controls.tree_ok({**good, "imports": [{"ok": False}]}, 1))
+        self.assertFalse(controls.tree_ok(good, 2))
+
+
 class MustLoadTest(unittest.TestCase):
     def test_must_load_is_probe_plus_observed_under_the_root_without_exes(self):
         probe = [RUNTIME + r"\code4me2-agent.exe", RUNTIME + r"\python313.dll", RUNTIME + r"\lib\rpds\rpds.pyd",

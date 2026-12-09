@@ -15,6 +15,7 @@ Sub-commands:
               signed launcher. ``bites`` is true only when every control is
               blocked with 4551. ``--expect blocked`` fails otherwise;
               ``--expect report`` only records (the A/B baseline before a switch).
+              ``--rounds N`` repeats with fresh copies until a round bites.
 ``positive``  The runtime self-check through its descriptor must return code
               ``ok``; through each tree's own launcher, the modules the runtime
               (self-check list) and the proxy import must import, and every
@@ -364,6 +365,30 @@ def pick_pyd(runtime_root: Path) -> Optional[Path]:
     return None
 
 
+def negative_rounds(runtime_root: Path, work: Path, negative_exes: Sequence[Path], rounds: int = 1,
+                    interval: float = 15.0) -> Dict[str, Any]:
+    """Up to ``rounds`` rounds of fresh negative controls, stopping at the first that bites.
+
+    Real Smart App Control switched on in place came into force unevenly: run 48385635762 blocked
+    all three controls ~5 s after its 3099 activation, run 48388707425 only one of three ~2 s after.
+    Every round is recorded; ``controls``/``bites`` are the deciding (last) round, and the stages
+    after it run only when it bit. A later confirmation round (``--expect blocked``) must bite too.
+    """
+    import time
+
+    history: List[Dict[str, Any]] = []
+    for index in range(max(1, rounds)):
+        if index:
+            time.sleep(interval)
+        result = negative_controls(runtime_root, work / f"round{index + 1}", negative_exes)
+        result["at"] = utc_now()
+        history.append(result)
+        if result["bites"]:
+            break
+    last = history[-1]
+    return {"controls": last["controls"], "bites": last["bites"], "rounds": history}
+
+
 def negative_controls(runtime_root: Path, work: Path, negative_exes: Sequence[Path]) -> Dict[str, Any]:
     work.mkdir(parents=True, exist_ok=True)
     launcher_path, _ = runtime_launcher(runtime_root)
@@ -465,13 +490,13 @@ def positive_controls(runtime_root: Path, proxy_root: Path, work: Path, observed
             "launcher": str(tree["launcher"]),
             "imports": imports,
             "import_error": imported.get("error"),
+            # No image list (e.g. ctypes itself refused) must not pass as "nothing to load".
+            "images_error": imported.get("loaded_images_error") or (None if images else "no loaded images listed"),
             "must_load": loads,
             "load_error": loaded.get("error"),
             "observed_in_chain": len(tree["observed"]),
-            "ok": (not imported.get("error") and not loaded.get("error") and bool(imports)
-                   and all(item.get("ok") for item in imports)
-                   and len(loads) == len(required) and all(item.get("result") == "loaded" for item in loads)),
         }
+        section["ok"] = tree_ok(section, len(required))
         result["trees"][label] = section
         for item in imports:
             if not item.get("ok") and item.get("blocked"):
@@ -485,6 +510,14 @@ def positive_controls(runtime_root: Path, proxy_root: Path, work: Path, observed
     result["blocked_shipped"] = _dedupe(result["blocked_shipped"])
     result["ok"] = result["self_check"]["ok"] and all(tree["ok"] for tree in result["trees"].values())
     return result
+
+
+def tree_ok(section: Dict[str, Any], required: int) -> bool:
+    """Every import worked, the image list was read, and every required image (at least one) loaded."""
+    imports, loads = section.get("imports") or [], section.get("must_load") or []
+    return (not section.get("import_error") and not section.get("images_error") and not section.get("load_error")
+            and bool(imports) and all(item.get("ok") for item in imports)
+            and required > 0 and len(loads) == required and all(item.get("result") == "loaded" for item in loads))
 
 
 def _dedupe(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -518,7 +551,7 @@ def positive_lines(result: Dict[str, Any]) -> List[str]:
         for item in loads:
             if item.get("result") != "loaded":
                 lines.append(f"    {item.get('result')}: {item['path']} ({item.get('error')})")
-        for key in ("import_error", "load_error"):
+        for key in ("import_error", "images_error", "load_error"):
             if tree.get(key):
                 lines.append(f"    {key}: {tree[key]}")
     for item in result["blocked_shipped"]:
@@ -728,6 +761,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     negative.add_argument("--out", type=Path, required=True)
     negative.add_argument("--expect", choices=("blocked", "report"), default="blocked")
     negative.add_argument("--github-output", metavar="NAME", help="write NAME=true|false (bites) to GITHUB_OUTPUT")
+    negative.add_argument("--rounds", type=int, default=1, help="rounds until one bites (all are recorded)")
+    negative.add_argument("--interval", type=float, default=15.0, help="seconds between rounds")
 
     positive = commands.add_parser("positive")
     positive.add_argument("--runtime-root", type=Path, required=True)
@@ -770,13 +805,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     quiet_error_mode()
 
     if args.command == "negative":
-        result = negative_controls(args.runtime_root, args.work, _negative_exes(args.negative_exe_dir))
+        result = negative_rounds(args.runtime_root, args.work, _negative_exes(args.negative_exe_dir),
+                                 args.rounds, args.interval)
         result.update({"expect": args.expect, "at": utc_now()})
         write_json(args.out, result)
-        print("negative controls (never-seen unsigned code):")
-        for control in result["controls"]:
-            print(control_line(control))
-        print(f"bites (every control blocked with 4551): {str(result['bites']).lower()}")
+        for number, current in enumerate(result["rounds"], 1):
+            print(f"negative controls (never-seen unsigned code), round {number} at {current['at']}:")
+            for control in current["controls"]:
+                print(control_line(control))
+        print(f"bites (every control blocked with 4551): {str(result['bites']).lower()} "
+              f"after {len(result['rounds'])} round(s)")
         if args.github_output:
             append_github_file("GITHUB_OUTPUT", f"{args.github_output}={str(result['bites']).lower()}")
         if args.expect == "blocked" and not result["bites"]:

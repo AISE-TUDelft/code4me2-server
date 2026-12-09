@@ -322,9 +322,17 @@ jobs:
             python -m pip download --no-deps --only-binary=:all: @target --dest $env:CHAIN_WHEELS -r $requirements.FullName
             if ($LASTEXITCODE) { throw "pip download -r $($requirements.Name) failed" }
           }
+          # The python.org embeddable package the runtime and proxy were assembled from, checked
+          # against the SHA-256 build_embedded_windows.py pins.
+          $pin = python code4me2-server/e2e/chain/provenance.py embed-pin --assembler code4me2-server/packaging/build_embedded_windows.py
+          if ($LASTEXITCODE) { throw 'cannot read the embeddable pin' }
+          $embedVersion, $embedSha256 = "$pin".Trim().Split(' ')
+          $embed = "$env:RUNNER_TEMP\python-$embedVersion-embed-amd64.zip"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$embedVersion/python-$embedVersion-embed-amd64.zip" -OutFile $embed
           python code4me2-server/e2e/chain/provenance.py check @roots --signatures "$out\signatures.json" `
-            --wheels $env:CHAIN_WHEELS --out "$out\pe-provenance.json" --pin-dir $env:CHAIN_PINS
-          if ($LASTEXITCODE) { throw 'a shipped PE file is neither signed nor a locked PyPI wheel file' }
+            --wheels $env:CHAIN_WHEELS --embeddable $embed --embeddable-sha256 $embedSha256 `
+            --out "$out\pe-provenance.json" --pin-dir $env:CHAIN_PINS
+          if ($LASTEXITCODE) { throw 'a shipped PE file is neither signed with a current certificate nor a locked archive file' }
       - name: Defender cloud protection on (ISG can reach the cloud) and ISG diagnostics
         id: defender
         continue-on-error: true
@@ -349,7 +357,7 @@ jobs:
         if: ${{ matrix.mode == 'sac' && steps.sac-on.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac" --out "%CHAIN_REPORT%\sac\negative.json" --expect report --github-output bites
+        run: python code4me2-server\e2e\chain\controls.py negative --rounds 4 --interval 15 --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac" --out "%CHAIN_REPORT%\sac\negative.json" --expect report --github-output bites
       - name: Decide the enforced variant
         if: ${{ always() }}
         shell: python
@@ -388,6 +396,12 @@ jobs:
         continue-on-error: true
         shell: cmd
         run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_SAC_SINCE%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\sac\events.json"
+      - name: "SAC: negative controls again after the chat (still blocked with 4551)"
+        id: sac-confirm
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-confirm" --out "%CHAIN_REPORT%\sac\confirm-negative.json" --expect blocked
       - name: "SAC: never-imported shipped natives (informational)"
         id: sac-unused
         if: ${{ env.CHAIN_SAC == 'true' }}

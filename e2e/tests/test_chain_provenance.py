@@ -141,6 +141,63 @@ class CheckTest(unittest.TestCase):
                          ["runtime:lib/pywin32_system32/pywintypes313.dll", "runtime:pywintypes313.dll"])
         self.assertNotIn("code4me2-agent", " ".join(names))  # signed files are never pinned
 
+    def test_an_expired_signer_certificate_needs_the_embeddable_package(self):
+        # libffi-8.dll of python.org 3.13.15: PSF-signed, certificate valid until 2025-01-15. App Control's
+        # "Revoked Expired As Unsigned" (the Smart App Control template) treats it as unsigned.
+        libffi = self.runtime / "libffi-8.dll"
+        libffi.write_bytes(pe_bytes(b"libffi", certificate=b"PSF!" * 4))
+        records = self.signatures(**{str(libffi): "Valid"})
+        records[provenance.path_key(str(libffi))]["not_after"] = "2025-01-15T23:59:59.0000000Z"
+        result = provenance.check(self.roots, records, self.wheels)
+        entry = provenance.lookup(result, str(libffi))
+        self.assertEqual(entry["verdict"], provenance.UNMATCHED)
+        self.assertFalse(result["ok"])
+        embeddable = self.temp / "python-3.13.15-embed-amd64.zip"
+        with zipfile.ZipFile(embeddable, "w") as archive:
+            archive.writestr("libffi-8.dll", libffi.read_bytes())
+            archive.writestr("python313._pth", b"python313.zip")
+        result = provenance.check(self.roots, records, self.wheels, [embeddable])
+        entry = provenance.lookup(result, str(libffi))
+        self.assertEqual((entry["verdict"], entry["wheel"]), (provenance.EXPIRED, embeddable.name))
+        self.assertTrue(result["ok"])
+        pins = provenance.write_pins(result, self.temp / "pins")
+        self.assertIn(provenance.EXPIRED, {pin["verdict"] for pin in pins})
+        self.assertTrue(any("expired 2025-01-15" in line for line in provenance.summary_lines(result)))
+
+    def test_a_current_certificate_stays_signed(self):
+        records = self.signatures()
+        records[provenance.path_key(str(self.launcher))]["not_after"] = "2099-01-01T00:00:00Z"
+        self.assertEqual(provenance.lookup(provenance.check(self.roots, records, self.wheels),
+                                           str(self.launcher))["verdict"], provenance.SIGNED)
+        self.assertFalse(provenance.certificate_expired({"not_after": "2099-01-01T00:00:00.1234567Z"}))
+        self.assertTrue(provenance.certificate_expired({"not_after": "2025-01-15T23:59:59.0000000Z"}))
+        self.assertFalse(provenance.certificate_expired({}))
+
+    def test_the_embeddable_package_must_match_its_pin(self):
+        embeddable = self.temp / "python-3.13.15-embed-amd64.zip"
+        with zipfile.ZipFile(embeddable, "w") as archive:
+            archive.writestr("python313._pth", b"x")
+        signatures = self.temp / "s.json"
+        signatures.write_text("[]", encoding="utf-8")
+        argv = ["check", "--root", f"runtime={self.runtime}", "--signatures", str(signatures), "--wheels",
+                str(self.wheels), "--out", str(self.temp / "o.json"), "--embeddable", str(embeddable)]
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(provenance.main(argv + ["--embeddable-sha256", "00" * 32]), 2)
+            self.assertEqual(provenance.main(argv), 2)
+            self.assertEqual(provenance.main(argv + ["--embeddable-sha256", provenance.sha256_file(embeddable)]), 1)
+
+    def test_the_embeddable_pin_is_read_from_the_assembler(self):
+        assembler = E2E.parent / "packaging" / "build_embedded_windows.py"
+        version, digest = provenance.embed_pin(assembler.read_text(encoding="utf-8"))
+        self.assertRegex(version, r"^3\.13\.\d+$")
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.assertEqual(provenance.main(["embed-pin", "--assembler", str(assembler)]), 0)
+        self.assertEqual(stdout.getvalue().split(), [version, digest])
+        with self.assertRaises(ValueError):
+            provenance.embed_pin("EMBED_VERSION = 3")
+
     def test_lookup_ignores_case_and_separators(self):
         result = provenance.check(self.roots, self.signatures(), self.wheels)
         entry = provenance.lookup(result, str(self.cffi).upper())

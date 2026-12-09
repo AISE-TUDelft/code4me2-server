@@ -19,8 +19,10 @@
     pin         The "pinned-wheels" stage, independent of cloud reputation: a NEW base
                 policy from the same template WITHOUT ISG (signers + the runner paths
                 only), a supplemental policy with Hash rules for the files in -PinDir
-                (provenance.py copies there only unsigned shipped files proven
-                byte-identical to the locked PyPI wheels), then the reputation base is
+                (provenance.py copies there only shipped files that are unsigned, or
+                signed with an expired certificate, AND byte-identical to a file in the
+                locked PyPI wheels or the SHA-256-pinned python.org embeddable
+                package), then the reputation base is
                 removed. Even if that removal waited for a reboot, two base policies
                 must both allow a file, so the ISG-free policy still decides. Export
                 C4M_APPCONTROL_PINNED.
@@ -320,13 +322,18 @@ function Invoke-Signatures {
     foreach ($file in $paths) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
         $certificate = $signature.SignerCertificate
+        # App Control policies with "Revoked Expired As Unsigned" (the Smart App Control template)
+        # treat a signature whose signer certificate has expired as unsigned: record its validity.
         $records.Add([ordered]@{
-                path    = $file
-                status  = [string] $signature.Status
-                type    = [string] $signature.SignatureType
-                signer  = if ($certificate) { $certificate.Subject } else { $null }
-                issuer  = if ($certificate) { $certificate.Issuer } else { $null }
-                message = [string] $signature.StatusMessage
+                path        = $file
+                status      = [string] $signature.Status
+                type        = [string] $signature.SignatureType
+                signer      = if ($certificate) { $certificate.Subject } else { $null }
+                issuer      = if ($certificate) { $certificate.Issuer } else { $null }
+                not_before  = if ($certificate) { $certificate.NotBefore.ToUniversalTime().ToString('o') } else { $null }
+                not_after   = if ($certificate) { $certificate.NotAfter.ToUniversalTime().ToString('o') } else { $null }
+                timestamped = [bool] $signature.TimeStamperCertificate
+                message     = [string] $signature.StatusMessage
             })
     }
     $folder = Split-Path -Parent $OutFile
