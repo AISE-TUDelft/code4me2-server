@@ -332,6 +332,7 @@ class Chain:
             except (AcpError, AcpClosed, TimeoutError) as error:
                 report.check("answer.stop_reason", False, self.failure_detail(error, stderr_path))
             self.judge_tools(conn, session_id)
+            self.record_loaded_modules(process, agent)
         finally:
             self.graceful_end(process, conn, agent, stderr_path, session_id is not None)
 
@@ -350,6 +351,31 @@ class Chain:
         else:
             self.report.skip("windows.image_names", "not Windows")
             self.report.info("processes.images", f"proxy={names['proxy']} agent={names['agent']}")
+
+    def record_loaded_modules(self, process: subprocess.Popen, agent: Optional[procs.Proc]) -> None:
+        """Windows: the shipped images the live proxy and agent loaded during the chat.
+
+        App Control positive controls (``controls.py positive --observed``) must
+        load each of them; files no process loads are only reported.
+        """
+        if not IS_WINDOWS:
+            self.report.skip("processes.loaded_modules", "Windows only")
+            return
+        observed: Dict[str, Any] = {}
+        errors: Dict[str, str] = {}
+        for label, pid, root in (("proxy", process.pid, self.proxy_root), ("agent", agent.pid if agent else None,
+                                                                          self.runtime_root)):
+            if pid is None:
+                errors[label] = "no process"
+                continue
+            try:
+                observed[label] = procs.under(procs.modules(pid), str(root))
+            except Exception as error:  # noqa: BLE001 - evidence only; it must never fail the chat
+                errors[label] = f"{type(error).__name__}: {error}"
+        self.report.sections["loaded_modules"] = {**observed, "errors": errors}
+        self.report.info("processes.loaded_modules",
+                         ", ".join(f"{label}: {len(paths)} shipped images" for label, paths in observed.items())
+                         + (f"; errors: {errors}" if errors else ""))
 
     def judge_tools(self, conn: AcpConnection, session_id: str) -> None:
         report, scenario = self.report, self.scenario

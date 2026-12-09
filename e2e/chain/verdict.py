@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""The Windows chain job's verdict: which claims each stage proved, and the gate.
+
+Every stage step in ``windows-chain.yml`` runs with ``continue-on-error`` so one
+failing stage never hides the others. This script reads the step outcomes
+(``toJSON(steps)`` in ``--steps-env``) and the stage reports under
+``--report-dir``, writes a Markdown summary (``GITHUB_STEP_SUMMARY`` and
+``verdict.md``), and exits 1 when a gating stage did not succeed.
+
+Variants (``--mode``):
+
+* ``sac``: real Smart App Control on a Windows 11 client. Gates: the
+  policy-free chain, provenance, the switch, the negative controls. When the
+  switch bites: positive controls, the chain and the event report under it.
+  When it does not bite: the custom-policy gates (fallback).
+* ``custom``: the custom App Control policy. The ``reputation`` stage (pure
+  ISG) is informational; the ``pinned-wheels`` stage gates.
+
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+CLAIMS: Dict[str, str] = {
+    "plain": "No policy: the whole chat works on Windows (tools, PATHEXT .cmd shim, .\\tool.bat, Job Object hard "
+             "kill, image names, path lengths with LongPathsEnabled=0).",
+    "provenance": "Every shipped PE file is Authenticode-signed or byte-identical (SHA-256) to a file in the exact "
+                  "PyPI wheels the lock files name; nothing else unsigned ships.",
+    "sac-on": "Real Smart App Control (VerifiedAndReputableDesktop) was switched on in place.",
+    "sac-negative": "Under real Smart App Control, never-seen unsigned code is refused (the controls ran).",
+    "sac-positive": "Under real Smart App Control (cloud reputation, nothing pinned): the self-check through the "
+                    "descriptor is ok and every native file the runtime and proxy load, loads.",
+    "sac-chain": "Under real Smart App Control: the whole chat works.",
+    "sac-events": "Under real Smart App Control: no 3077 block for any shipped file.",
+    "rep-enable": "Custom policy from the inbox SmartAppControl.xml (signers + ISG) is enforced.",
+    "rep-negative": "Under the custom policy, never-seen unsigned code is blocked with 4551 (the policy bites).",
+    "pin": "Hash allow rules added ONLY for unsigned shipped files proven identical to the locked PyPI wheels.",
+    "pin-negative": "With the pinned rules, never-seen unsigned code is still blocked with 4551.",
+    "pin-positive": "Pinned wheels: the PSF-signed launcher is trusted; the self-check is ok; every native file "
+                    "the runtime and proxy load, loads.",
+    "pin-chain": "Pinned wheels: the whole chat works under enforcement.",
+    "pin-events": "Pinned wheels: no 3077 block for any shipped file.",
+}
+INFORMATIONAL: Dict[str, str] = {
+    "defender": "Defender/cloud protection state, the attempt to enable it, ISG diagnostics switched on.",
+    "sac-baseline": "Before the switch the same negative controls run (A/B: the switch causes the blocks).",
+    "sac-unused": "Under real SAC: never-imported shipped natives (report only).",
+    "rep-positive": "Pure ISG reputation on this image: which shipped natives it vouches for (report only).",
+    "rep-events": "Pure ISG reputation: CodeIntegrity events (report only).",
+    "pin-unused": "Pinned wheels: never-imported shipped natives (report only).",
+    "verbose": "CodeIntegrity Verbose channel (3090/3091/3092).",
+}
+COMMON_GATES = ("plain", "provenance")
+SAC_GATES = ("sac-on", "sac-negative")
+SAC_BITE_GATES = ("sac-positive", "sac-chain", "sac-events")
+CUSTOM_GATES = ("rep-enable", "rep-negative", "pin", "pin-negative", "pin-positive", "pin-chain", "pin-events")
+PINNED_SCOPE = ("Pinned wheels proves: our launcher is trusted, nothing unsigned ships except unmodified PyPI wheel "
+                "files, the whole chat works under enforcement. It does NOT prove the cloud reputation of those "
+                "wheel files: real Smart App Control (or the owner's machine) does.")
+
+
+def outcome(steps: Dict[str, Any], step: str) -> str:
+    entry = steps.get(step)
+    return str(entry.get("outcome")) if isinstance(entry, dict) else "not run"
+
+
+def sac_bites(steps: Dict[str, Any]) -> bool:
+    entry = steps.get("sac-negative") or {}
+    return (entry.get("outputs") or {}).get("bites") == "true"
+
+
+def gates(mode: str, steps: Dict[str, Any]) -> Tuple[List[str], Optional[bool]]:
+    """The gating steps for this variant, and whether real SAC bit (None outside ``sac``)."""
+    if mode == "sac":
+        bites = sac_bites(steps)
+        return list(COMMON_GATES + SAC_GATES + (SAC_BITE_GATES if bites else CUSTOM_GATES)), bites
+    if mode == "custom":
+        return list(COMMON_GATES + CUSTOM_GATES), None
+    raise ValueError(f"unknown mode {mode!r}")
+
+
+def failed_gates(mode: str, steps: Dict[str, Any]) -> List[str]:
+    required, _ = gates(mode, steps)
+    return [step for step in required if outcome(steps, step) != "success"]
+
+
+def _load(path: Path) -> Optional[Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def chain_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return [f"- **{label}**: no report ({path.name} missing)"]
+    assertions = document.get("assertions") or []
+    counts: Dict[str, int] = {}
+    for assertion in assertions:
+        counts[assertion.get("status")] = counts.get(assertion.get("status"), 0) + 1
+    failed = [assertion.get("name") for assertion in assertions if assertion.get("status") == "FAIL"]
+    passed = [assertion.get("name") for assertion in assertions if assertion.get("status") == "PASS"]
+    lines = [f"- **{label}**: {document.get('result')} - {counts.get('PASS', 0)} passed, {counts.get('FAIL', 0)} "
+             f"failed, {counts.get('SKIP', 0)} skipped, {counts.get('INFO', 0)} info"]
+    if failed:
+        lines.append(f"  - failed: {', '.join(failed)}")
+    if passed:
+        lines.append(f"  - passed: {', '.join(passed)}")
+    return lines
+
+
+def negative_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    lines = [f"- **{label}** (bites={str(document.get('bites')).lower()}):"]
+    for control in document.get("controls") or []:
+        verdict = control.get("outcome")
+        code = control.get("winerror")
+        lines.append(f"  - {control.get('name')}: {verdict}" + (f" (Win32 error {code})" if code is not None else "")
+                     + (f" exit {control.get('exit')}" if control.get("exit") is not None else ""))
+    return lines
+
+
+def blocked_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    check = document.get("self_check") or {}
+    self_check_doc = check.get("document") or {}
+    lines = [f"- **{label}**: positive controls {'PASS' if document.get('ok') else 'FAIL'}; self-check "
+             f"code={self_check_doc.get('code')} status={self_check_doc.get('status')}"]
+    for tree, section in (document.get("trees") or {}).items():
+        imports = section.get("imports") or []
+        loads = section.get("must_load") or []
+        lines.append(f"  - {tree}: imports {sum(1 for i in imports if i.get('ok'))}/{len(imports)}, must-load "
+                     f"{sum(1 for i in loads if i.get('result') == 'loaded')}/{len(loads)}")
+    for item in document.get("blocked_shipped") or []:
+        lines.append(f"  - BLOCKED `{item.get('relative') or item.get('path')}` sha256 `{item.get('sha256')}` "
+                     f"wheel `{item.get('wheel')}` ({item.get('tree')}, {item.get('via')})")
+    return lines
+
+
+def unused_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    lines = []
+    for tree, section in (document.get("trees") or {}).items():
+        lines.append(f"- **{label}** {tree}: never-imported natives probed {section.get('probed')}, loaded "
+                     f"{section.get('loaded')}, blocked {len(section.get('blocked') or [])} (report only)")
+    return lines
+
+
+def event_lines(label: str, path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    events = document.get("events") or []
+    counts: Dict[int, int] = {}
+    for event in events:
+        counts[event.get("id")] = counts.get(event.get("id"), 0) + 1
+    lines = [f"- **{label}** since {document.get('since')}: {counts or 'no events'}"]
+    for event in document.get("offending") or []:
+        shipped = event.get("shipped") or {}
+        lines.append(f"  - 3077 on shipped `{shipped.get('relative') or event.get('file')}` sha256 "
+                     f"`{shipped.get('sha256')}` wheel `{shipped.get('wheel')}`")
+    return lines
+
+
+def sac_switch_lines(path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    lines = [f"- VerifiedAndReputablePolicyState {document.get('state_before')} -> {document.get('state_after')}; "
+             f"VerifiedAndReputableDesktop enforced+authorized before={document.get('active_before')} "
+             f"after={document.get('active_after')}"]
+    for policy in document.get("policies_after") or []:
+        lines.append(f"  - after: {policy.get('FriendlyName')} IsEnforced={policy.get('IsEnforced')} "
+                     f"IsAuthorized={policy.get('IsAuthorized')}")
+    return lines
+
+
+def provenance_lines(path: Path) -> List[str]:
+    document = _load(path)
+    if not isinstance(document, dict):
+        return []
+    lines = [f"- PE files: {document.get('counts')}"]
+    per_wheel: Dict[str, int] = {}
+    for entry in document.get("files") or []:
+        if entry.get("verdict") == "wheel":
+            per_wheel[entry.get("wheel")] = per_wheel.get(entry.get("wheel"), 0) + 1
+        elif entry.get("verdict") != "signed":
+            lines.append(f"  - {entry.get('verdict')}: `{entry.get('root')}:{entry.get('relative')}` "
+                         f"sha256 `{entry.get('sha256')}`")
+    for wheel, count in sorted(per_wheel.items()):
+        lines.append(f"  - unsigned, identical to `{wheel}`: {count}")
+    return lines
+
+
+def summary(mode: str, variant: str, steps: Dict[str, Any], report_dir: Path) -> Tuple[bool, List[str]]:
+    required, bites = gates(mode, steps)
+    failed = failed_gates(mode, steps)
+    lines = [f"## Windows chain verdict: {variant} ({mode})", ""]
+    if mode == "sac":
+        if bites:
+            lines.append("**Real Smart App Control was active and bit**: every negative control was blocked with "
+                         "Win32 error 4551 after the switch (see the baseline before it).")
+        else:
+            lines.append("**Real Smart App Control did NOT bite** (or its controls could not run): nothing under it "
+                         "is claimed; the custom enforced policy ran on this runner instead.")
+        lines.append("")
+    lines += ["| gate | claim | outcome |", "| --- | --- | --- |"]
+    for step in required:
+        lines.append(f"| `{step}` | {CLAIMS.get(step, '')} | {outcome(steps, step)} |")
+    lines += ["", "| informational | what it shows | outcome |", "| --- | --- | --- |"]
+    for step, text in INFORMATIONAL.items():
+        if step in steps:
+            lines.append(f"| `{step}` | {text} | {outcome(steps, step)} |")
+    if any(step in required for step in CUSTOM_GATES):
+        lines += ["", f"_{PINNED_SCOPE}_"]
+    lines += ["", "### Chats"]
+    for label, name in (("no policy", "plain"), ("real Smart App Control", "sac"), ("pinned wheels", "pinned")):
+        if (report_dir / name / "report.json").exists() or name == "plain":
+            lines += chain_lines(label, report_dir / name / "report.json")
+    lines += ["", "### Provenance"] + provenance_lines(report_dir / "provenance" / "pe-provenance.json")
+    section: List[str] = []
+    section += sac_switch_lines(report_dir / "sac" / "switch.json")
+    for label, relative in (("SAC baseline (before the switch)", "sac/baseline-negative.json"),
+                            ("real SAC", "sac/negative.json"), ("reputation", "reputation/negative.json"),
+                            ("pinned wheels", "pinned/negative.json")):
+        section += negative_lines(label, report_dir / relative)
+    if section:
+        lines += ["", "### Negative controls"] + section
+    section = []
+    for label, relative in (("real SAC", "sac/controls.json"), ("reputation (pure ISG)", "reputation/controls.json"),
+                            ("pinned wheels", "pinned/controls.json")):
+        section += blocked_lines(label, report_dir / relative)
+    for label, relative in (("real SAC", "sac/unused.json"), ("pinned wheels", "pinned/unused.json")):
+        section += unused_lines(label, report_dir / relative)
+    if section:
+        lines += ["", "### Positive controls and blocked shipped files"] + section
+    section = []
+    for label, relative in (("real SAC", "sac/events.json"), ("reputation", "reputation/events.json"),
+                            ("pinned wheels", "pinned/events.json")):
+        section += event_lines(label, report_dir / relative)
+    if section:
+        lines += ["", "### CodeIntegrity events"] + section
+    lines += ["", f"**Result: {'PASS' if not failed else 'FAIL'}**"
+              + (f" - failed gates: {', '.join(failed)}" if failed else "")]
+    return not failed, lines
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="verdict.py", description=__doc__.splitlines()[0])
+    parser.add_argument("--mode", choices=("sac", "custom"), required=True)
+    parser.add_argument("--variant", required=True)
+    parser.add_argument("--report-dir", type=Path, required=True)
+    parser.add_argument("--steps-env", default="STEPS_JSON", help="environment variable holding toJSON(steps)")
+    args = parser.parse_args(argv)
+    try:
+        steps = json.loads(os.environ.get(args.steps_env) or "{}")
+    except ValueError as error:
+        print(f"verdict: {args.steps_env} is not JSON: {error}", file=sys.stderr)
+        return 2
+    ok, lines = summary(args.mode, args.variant, steps, args.report_dir)
+    text = "\n".join(lines) + "\n"
+    print(text)
+    args.report_dir.mkdir(parents=True, exist_ok=True)
+    (args.report_dir / "verdict.md").write_text(text, encoding="utf-8")
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if target:
+        with open(target, "a", encoding="utf-8") as stream:
+            stream.write(text)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="backslashreplace")
+    raise SystemExit(main())

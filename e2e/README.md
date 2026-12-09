@@ -393,12 +393,40 @@ root, and on Windows the two image names. Logs and `fakes.json` go beside the
 report. `chain/stage.py` places CI-built or released inputs at the plugin's install
 paths first.
 
-`.github/workflows/windows-chain.yml` runs it on `windows-2025` and
-`windows-11-arm` under an enforced App Control policy (`chain/appcontrol.ps1`:
-`enable`, `controls`, `report`, `disable`; template provenance in
-`chain/policy/PROVENANCE.md`; `report`'s verdict is `chain/ci_events.py`), and on
-`macos-15` and `ubuntu-24.04` without one. Its unit tests are `tests/test_chain_*.py`;
-with no PowerShell at hand, `test_chain_appcontrol.py` checks the scripts statically.
+`.github/workflows/windows-chain.yml` runs it on `macos-15` and `ubuntu-24.04`
+without a policy, and on Windows in two legs after a `build-windows` job that only
+builds the inputs. Each Windows leg first runs the chain **without any policy**
+(functional proof), then `chain/provenance.py` checks that every shipped PE file is
+Authenticode-signed or byte-identical to a file in the exact PyPI wheels the lock
+files name (pip downloads them before anything is enforced), then:
+
+- `windows-arm64-sac` (`windows-11-arm`, a Windows 11 client): switches **real Smart
+  App Control** on in place (`chain/controls.py sac on`). Negative controls run before
+  and after the switch: a never-seen unsigned exe (the old PyInstaller agent and the
+  runtime's launcher with its signature stripped) and a never-seen unsigned `.pyd`
+  loaded by the signed launcher must be blocked with Win32 error 4551 after it. Only
+  then the positive controls, the chain and the CodeIntegrity events count. This is
+  the cloud-reputation claim. If the switch does not bite, the leg falls back to the
+  custom policy below.
+- `windows-x64-custom` (`windows-2025`): a custom policy from the inbox
+  `SmartAppControl.xml` (`chain/appcontrol.ps1 enable`; template provenance in
+  `chain/policy/PROVENANCE.md`). Stage *reputation* (signers + ISG only) is
+  informational: this image has cloud protection off, and the leg records what ISG
+  vouches for. Stage *pinned wheels* (`appcontrol.ps1 pin`: a supplemental policy with
+  hash rules only for the wheel-identical files) gates. It proves the PSF-signed
+  launcher is trusted, nothing unsigned ships except unmodified PyPI wheel files, and
+  the whole chat works under enforcement; it does not prove those files' cloud
+  reputation.
+
+Positive controls (`controls.py positive`) require the runtime self-check (code `ok`)
+and every native file the runtime (its self-check list) and the proxy import, or that
+the live processes loaded in the policy-free chain, to load; never-imported files
+(pywin32's Pythonwin, isapi, win32comext) are only reported (`controls.py unused`).
+After the switch everything runs from Python with `shell: cmd`, because unsigned
+PowerShell may be constrained under real Smart App Control. `chain/verdict.py` gates
+each leg and writes the step summary (which stage proves which claim). Unit tests:
+`tests/test_chain_*.py`; with no PowerShell at hand, `test_chain_appcontrol.py` checks
+the scripts statically and `test_chain_verdict.py` checks the workflow wiring.
 
 ## Harness regression tests
 

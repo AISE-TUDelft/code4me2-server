@@ -1,12 +1,22 @@
 name: Windows chain
 
 # The real research proxy starts the real managed runtime and one ACP chat runs
-# tool calls against local fakes (e2e/chain/run_chain.py). On Windows the chat runs
-# under an ENFORCED App Control policy built like Smart App Control
-# (e2e/chain/appcontrol.ps1): negative controls prove the policy blocks unknown
-# unsigned code before the chain runs. macOS and Linux run the same chain for
-# parity, without a policy. probe-sac only reports whether real Smart App Control
-# can be switched on in place on a runner; it never gates anything.
+# tool calls against local fakes (e2e/chain/run_chain.py).
+#
+# build-windows only builds the Windows inputs. Each chain-windows leg then runs
+# every stage with continue-on-error and gates in its last step
+# (e2e/chain/verdict.py), so one failing stage or variant never hides another:
+#   1. plain: the chain WITHOUT any policy (functional proof);
+#   2. provenance: every shipped PE file is signed or byte-identical to a file in
+#      the exact PyPI wheels the lock files name;
+#   3a. windows-arm64-sac: REAL Smart App Control switched on in place on a
+#      Windows 11 client (Defender cloud on); A/B negative controls prove it
+#      bites, then positive controls, the chain and the CodeIntegrity events
+#      under it. If it does not bite, the leg falls back to 3b;
+#   3b. windows-x64-custom: a custom policy from the inbox SmartAppControl.xml.
+#      Stage "reputation" (signers + ISG only) is informational; stage
+#      "pinned-wheels" (hash rules ONLY for the wheel-identical files) gates.
+# macOS and Linux run the same chain for parity, without a policy.
 
 on:
   push:
@@ -81,9 +91,10 @@ jobs:
           echo "Plugin ref: $ref; runtime tag: ${INPUT_RUNTIME_TAG:-<build from this commit>}"
 
   build-windows:
+    # Builds and uploads the Windows inputs only; nothing is enforced here.
     needs: resolve
     runs-on: windows-2025
-    timeout-minutes: 75
+    timeout-minutes: 60
     defaults:
       run:
         shell: pwsh
@@ -94,7 +105,6 @@ jobs:
       - name: Chain paths
         run: |
           "CHAIN_INPUTS=$env:RUNNER_TEMP\chain-inputs" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "CHAIN_REPORT=$env:RUNNER_TEMP\chain-report" | Add-Content -LiteralPath $env:GITHUB_ENV
       - uses: actions/checkout@v4
         with:
           path: code4me2-server
@@ -110,6 +120,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'could not create the C:\w junction' }
           git config --global --add safe.directory '*'
           Get-ChildItem C:\w | Format-Table Name, LinkType, Target
+          Write-Host "plugin: $(git -C C:\w\code4me2 rev-parse HEAD); server: $(git -C C:\w\code4me2-server rev-parse HEAD)"
       - uses: actions/setup-python@v5
         with:
           # build_embedded_windows.py pins embeddable CPython 3.13, so wheels and
@@ -179,9 +190,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          New-Item -ItemType Directory -Force "$env:CHAIN_INPUTS\proxy", "$env:CHAIN_INPUTS\negative" | Out-Null
+          New-Item -ItemType Directory -Force "$env:CHAIN_INPUTS\proxy", "$env:CHAIN_INPUTS\negative", "$env:CHAIN_INPUTS\requirements" | Out-Null
           Copy-Item "$env:RUNNER_TEMP\native-release\*" $env:CHAIN_INPUTS
           Copy-Item C:\w\code4me2\build\research-runtime-staging\* "$env:CHAIN_INPUTS\proxy" -Recurse
+          # The pins both bundles were installed from: provenance.py downloads exactly these wheels.
+          Copy-Item C:\w\code4me2-server\packaging\requirements-runtime.lock, C:\w\code4me2-server\packaging\requirements-runtime-windows.txt `
+            "$env:CHAIN_INPUTS\requirements"
+          Copy-Item C:\w\code4me2\telemetry-acp-proxy\requirements-windows-bundle.txt "$env:CHAIN_INPUTS\requirements\proxy-requirements-windows-bundle.txt"
           # Negative control: the unsigned PyInstaller agent of runtime-v0.0.7 (Smart App Control blocked it).
           $old = "$env:RUNNER_TEMP\runtime-v0.0.7"
           gh release download runtime-v0.0.7 --repo $env:GITHUB_REPOSITORY --dir $old --pattern code4me-agent-windows-x64.zip
@@ -189,7 +204,7 @@ jobs:
             Expand-Archive "$old\code4me-agent-windows-x64.zip" "$old\x"
             Copy-Item "$old\x\code4me2-agent.exe" "$env:CHAIN_INPUTS\negative\code4me2-agent-v0.0.7.exe"
           } else {
-            Write-Warning 'runtime-v0.0.7 is not downloadable; the controls compile their own unsigned exe'
+            Write-Warning 'runtime-v0.0.7 is not downloadable; the controls use the stripped launcher and the .pyd only'
             $global:LASTEXITCODE = 0
           }
           Get-ChildItem $env:CHAIN_INPUTS -Recurse -Depth 1 | Format-Table FullName, Length
@@ -199,63 +214,37 @@ jobs:
           path: ${{ runner.temp }}/chain-inputs
           if-no-files-found: error
           retention-days: 3
-      - name: Chain unit tests on Windows
-        working-directory: code4me2-server/e2e
-        run: |
-          python -m unittest discover -s tests -p "test_chain_*.py" -v
-      - name: Stage like the plugin; LongPathsEnabled=0 (a participant's default)
-        run: |
-          $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
-          $before = (Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).LongPathsEnabled
-          Write-Host "LongPathsEnabled before: $before"
-          Set-ItemProperty -LiteralPath $key -Name LongPathsEnabled -Value 0 -Type DWord
-          $manifest = Get-ChildItem $env:CHAIN_INPUTS -Filter '*.json' | Where-Object Name -Match '^(native-windows-x64|code4me-managed-runtime-release)\.json$' | Select-Object -First 1
-          python code4me2-server/e2e/chain/stage.py stage --runtime-zip "$env:CHAIN_INPUTS\code4me-agent-windows-x64.zip" `
-            --runtime-manifest $manifest.FullName --proxy-root "$env:CHAIN_INPUTS\proxy" `
-            --system-dir "$env:LOCALAPPDATA\JetBrains\$env:IDE_SYSTEM_NAME" --github-env
-          if ($LASTEXITCODE) { throw 'staging failed' }
-      - name: Enforce the App Control policy
-        run: |
-          & code4me2-server/e2e/chain/appcontrol.ps1 enable -RuntimeRoot $env:CHAIN_RUNTIME_ROOT -ProxyRoot $env:CHAIN_PROXY_ROOT
-      - name: App Control negative and positive controls
-        run: |
-          $negative = Get-ChildItem "$env:CHAIN_INPUTS\negative" -Filter *.exe | Select-Object -First 1
-          $arguments = @{ RuntimeRoot = $env:CHAIN_RUNTIME_ROOT; ProxyRoot = $env:CHAIN_PROXY_ROOT }
-          if ($negative) { $arguments.NegativeExe = $negative.FullName }
-          & code4me2-server/e2e/chain/appcontrol.ps1 controls @arguments
-      - name: Chain test under the enforced policy
-        run: |
-          python code4me2-server/e2e/chain/run_chain.py --runtime-root $env:CHAIN_RUNTIME_ROOT `
-            --proxy-root $env:CHAIN_PROXY_ROOT --report "$env:CHAIN_REPORT\report.json"
-      - name: CodeIntegrity events (fails on a 3077 for a shipped file)
-        if: ${{ always() }}
-        run: |
-          & code4me2-server/e2e/chain/appcontrol.ps1 report -RuntimeRoot $env:CHAIN_RUNTIME_ROOT -ProxyRoot $env:CHAIN_PROXY_ROOT -OutDir $env:CHAIN_REPORT
-      - name: Remove the App Control policy
-        if: ${{ always() }}
-        run: |
-          & code4me2-server/e2e/chain/appcontrol.ps1 disable
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: chain-report-windows-x64
-          path: ${{ runner.temp }}/chain-report
-          if-no-files-found: warn
 
-  chain-windows-arm:
-    # Windows 11 client (25H2) with Defender on; the x64 runtime and proxy run
-    # under emulation, as on a participant's Arm laptop (decision D5).
+  chain-windows:
+    # One leg per enforcement variant (decision D1/D5: x64 runtime and proxy, emulated on Arm).
     needs: build-windows
-    runs-on: windows-11-arm
-    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: windows-x64-custom
+            os: windows-2025
+            mode: custom
+          - variant: windows-arm64-sac
+            os: windows-11-arm
+            mode: sac
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
     defaults:
       run:
         shell: pwsh
+    env:
+      CHAIN_MODE: ${{ matrix.mode }}
     steps:
       - name: Chain paths
         run: |
-          "CHAIN_INPUTS=$env:RUNNER_TEMP\chain-inputs" | Add-Content -LiteralPath $env:GITHUB_ENV
-          "CHAIN_REPORT=$env:RUNNER_TEMP\chain-report" | Add-Content -LiteralPath $env:GITHUB_ENV
+          @(
+            "CHAIN_INPUTS=$env:RUNNER_TEMP\chain-inputs",
+            "CHAIN_REPORT=$env:RUNNER_TEMP\chain-report",
+            "CHAIN_WORK=$env:SystemDrive\c4m-appcontrol",
+            "CHAIN_WHEELS=$env:RUNNER_TEMP\chain-wheels",
+            "CHAIN_PINS=$env:RUNNER_TEMP\chain-pins"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
       - uses: actions/checkout@v4
         with:
           path: code4me2-server
@@ -265,13 +254,21 @@ jobs:
           path: ${{ runner.temp }}/chain-inputs
       - uses: actions/setup-python@v5
         with:
-          # The runner's own native arm64 interpreter; the chain needs no wheels.
+          # The runner's own interpreter (native arm64 on windows-11-arm); the chain needs no wheels.
           python-version: "3.13"
-      - name: Chain unit tests on Windows on Arm
+      - name: Runner facts
+        run: |
+          python -c "import platform, sys, sysconfig; print('python', sys.version, platform.machine(), sysconfig.get_platform())"
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) build $($os.BuildNumber) $($os.OSArchitecture)"
+          $python = (Get-Command python).Source
+          $signature = Get-AuthenticodeSignature -LiteralPath $python
+          Write-Host "$python signature: $($signature.Status) $($signature.SignerCertificate.Subject)"
+      - name: Chain unit tests on this runner
         working-directory: code4me2-server/e2e
         run: |
-          python -c "import platform; print('python machine:', platform.machine())"
-          python -m unittest discover -s tests -p "test_chain_*.py" -v
+          python -m unittest discover -s tests -p "test_chain_*.py"
+          if ($LASTEXITCODE) { throw 'the chain unit tests failed' }
       - name: Stage like the plugin; LongPathsEnabled=0 (a participant's default)
         run: |
           $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem'
@@ -283,31 +280,215 @@ jobs:
             --runtime-manifest $manifest.FullName --proxy-root "$env:CHAIN_INPUTS\proxy" `
             --system-dir "$env:LOCALAPPDATA\JetBrains\$env:IDE_SYSTEM_NAME" --github-env
           if ($LASTEXITCODE) { throw 'staging failed' }
-      - name: Enforce the App Control policy
-        run: |
-          & code4me2-server/e2e/chain/appcontrol.ps1 enable -RuntimeRoot $env:CHAIN_RUNTIME_ROOT -ProxyRoot $env:CHAIN_PROXY_ROOT
-      - name: App Control negative and positive controls
-        run: |
-          $negative = Get-ChildItem "$env:CHAIN_INPUTS\negative" -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          $arguments = @{ RuntimeRoot = $env:CHAIN_RUNTIME_ROOT; ProxyRoot = $env:CHAIN_PROXY_ROOT }
-          if ($negative) { $arguments.NegativeExe = $negative.FullName }
-          & code4me2-server/e2e/chain/appcontrol.ps1 controls @arguments
-      - name: Chain test under the enforced policy
+
+      # 1. Functional proof without any policy.
+      - name: "Plain: the chain without any policy"
+        id: plain
+        continue-on-error: true
+        timeout-minutes: 25
         run: |
           python code4me2-server/e2e/chain/run_chain.py --runtime-root $env:CHAIN_RUNTIME_ROOT `
-            --proxy-root $env:CHAIN_PROXY_ROOT --report "$env:CHAIN_REPORT\report.json"
-      - name: CodeIntegrity events (fails on a 3077 for a shipped file)
+            --proxy-root $env:CHAIN_PROXY_ROOT --report "$env:CHAIN_REPORT\plain\report.json"
+          if ($LASTEXITCODE) { throw "the policy-free chain failed (exit $LASTEXITCODE)" }
+      - name: "Plain: upload its report"
         if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chain-report-${{ matrix.variant }}-plain
+          path: ${{ runner.temp }}/chain-report/plain
+          if-no-files-found: warn
+
+      # 2. Before any enforcement: where every shipped PE file comes from.
+      - name: "Provenance: every shipped PE file is signed or a locked PyPI wheel file"
+        id: provenance
+        continue-on-error: true
+        timeout-minutes: 15
         run: |
-          & code4me2-server/e2e/chain/appcontrol.ps1 report -RuntimeRoot $env:CHAIN_RUNTIME_ROOT -ProxyRoot $env:CHAIN_PROXY_ROOT -OutDir $env:CHAIN_REPORT
-      - name: Remove the App Control policy
+          $out = "$env:CHAIN_REPORT\provenance"
+          New-Item -ItemType Directory -Force $out, $env:CHAIN_WHEELS | Out-Null
+          $roots = @('--root', "runtime=$env:CHAIN_RUNTIME_ROOT", '--root', "proxy=$env:CHAIN_PROXY_ROOT")
+          python code4me2-server/e2e/chain/provenance.py list-pe @roots --out "$out\pe-files.txt"
+          if ($LASTEXITCODE) { throw 'listing the PE files failed' }
+          & code4me2-server/e2e/chain/appcontrol.ps1 signatures -ListFile "$out\pe-files.txt" -OutFile "$out\signatures.json"
+          # The exact wheels the pins name, for win_amd64 CPython 3.13 (what the x64 assembler installed).
+          $target = @()
+          if ((python -c "import sysconfig; print(sysconfig.get_platform())") -ne 'win-amd64') {
+            $target = @('--platform', 'win_amd64', '--python-version', '3.13', '--implementation', 'cp', '--abi', 'cp313')
+          }
+          foreach ($requirements in Get-ChildItem "$env:CHAIN_INPUTS\requirements" -File) {
+            Write-Host "pip download -r $($requirements.Name) $($target -join ' ')"
+            python -m pip download --no-deps --only-binary=:all: @target --dest $env:CHAIN_WHEELS -r $requirements.FullName
+            if ($LASTEXITCODE) { throw "pip download -r $($requirements.Name) failed" }
+          }
+          python code4me2-server/e2e/chain/provenance.py check @roots --signatures "$out\signatures.json" `
+            --wheels $env:CHAIN_WHEELS --out "$out\pe-provenance.json" --pin-dir $env:CHAIN_PINS
+          if ($LASTEXITCODE) { throw 'a shipped PE file is neither signed nor a locked PyPI wheel file' }
+      - name: Defender, cloud protection and ISG diagnostics (informational)
+        id: defender
+        continue-on-error: true
+        run: |
+          & code4me2-server/e2e/chain/appcontrol.ps1 defender -OutDir "$env:CHAIN_REPORT\defender"
+
+      # 3a. Real Smart App Control (windows-11-arm). Python only after the switch.
+      - name: "SAC baseline: the negative controls before the switch (A/B)"
+        id: sac-baseline
+        if: ${{ matrix.mode == 'sac' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-baseline" --out "%CHAIN_REPORT%\sac\baseline-negative.json" --expect report
+      - name: "SAC: switch real Smart App Control on (VerifiedAndReputablePolicyState=1)"
+        id: sac-on
+        if: ${{ matrix.mode == 'sac' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py sac on --out "%CHAIN_REPORT%\sac\switch.json" --github-env
+      - name: "SAC: negative controls (never-seen unsigned code must be blocked with 4551)"
+        id: sac-negative
+        if: ${{ matrix.mode == 'sac' && steps.sac-on.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac" --out "%CHAIN_REPORT%\sac\negative.json" --expect report --github-output bites
+      - name: Decide the enforced variant
         if: ${{ always() }}
+        shell: python
+        env:
+          BITES: ${{ steps.sac-negative.outputs.bites }}
+        run: |
+          import os
+          sac = os.environ["CHAIN_MODE"] == "sac" and os.environ.get("BITES") == "true"
+          custom = not sac
+          print(f"mode={os.environ['CHAIN_MODE']} real SAC bites={os.environ.get('BITES')!r}: "
+                f"{'real Smart App Control stages' if sac else 'custom-policy stages'}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as stream:
+              stream.write(f"CHAIN_SAC={str(sac).lower()}\nCHAIN_CUSTOM={str(custom).lower()}\n")
+      - name: "SAC: PowerShell language mode under it (informational)"
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        run: |
+          Write-Host "LanguageMode: $($ExecutionContext.SessionState.LanguageMode)"
+      - name: "SAC: positive controls (self-check; every native the runtime and proxy load)"
+        id: sac-positive
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py positive --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\sac-positive" --observed "%CHAIN_REPORT%\plain\report.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\sac\controls.json"
+      - name: "SAC: the chain under real Smart App Control"
+        id: sac-chain
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 25
+        shell: cmd
+        run: python code4me2-server\e2e\chain\run_chain.py --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --report "%CHAIN_REPORT%\sac\report.json"
+      - name: "SAC: CodeIntegrity events (no 3077 for a shipped file)"
+        id: sac-events
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_SAC_SINCE%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\sac\events.json"
+      - name: "SAC: never-imported shipped natives (informational)"
+        id: sac-unused
+        if: ${{ env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py unused --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\sac-unused" --positive "%CHAIN_REPORT%\sac\controls.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\sac\unused.json"
+      - name: "SAC: switch it off again (it did not bite; fall back to the custom policy)"
+        if: ${{ matrix.mode == 'sac' && env.CHAIN_CUSTOM == 'true' && steps.sac-on.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py sac off --out "%CHAIN_REPORT%\sac\switch-off.json"
+
+      # 3b. Custom App Control policy: reputation (informational), then pinned wheels (gate).
+      - name: "Reputation: enforce the inbox SmartAppControl.xml policy (signers + ISG)"
+        id: rep-enable
+        if: ${{ env.CHAIN_CUSTOM == 'true' }}
+        continue-on-error: true
+        run: |
+          & code4me2-server/e2e/chain/appcontrol.ps1 enable -PreferInbox -RuntimeRoot $env:CHAIN_RUNTIME_ROOT `
+            -ProxyRoot $env:CHAIN_PROXY_ROOT -WorkDir $env:CHAIN_WORK
+      - name: "Reputation: negative controls (must be blocked with 4551)"
+        id: rep-negative
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\reputation" --out "%CHAIN_REPORT%\reputation\negative.json" --expect blocked
+      - name: "Reputation: which shipped natives ISG vouches for (informational)"
+        id: rep-positive
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py positive --informational --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\reputation-positive" --observed "%CHAIN_REPORT%\plain\report.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\controls.json"
+      - name: "Reputation: CodeIntegrity events (informational)"
+        id: rep-events
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py events --informational --since "%C4M_APPCONTROL_STARTED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\events.json"
+      - name: "Pinned wheels: add hash rules for the wheel-identical shipped files only"
+        id: pin
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' && steps.provenance.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          & code4me2-server/e2e/chain/appcontrol.ps1 pin -PinDir $env:CHAIN_PINS -WorkDir $env:CHAIN_WORK
+      - name: "Pinned wheels: negative controls (still blocked with 4551)"
+        id: pin-negative
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\pinned" --out "%CHAIN_REPORT%\pinned\negative.json" --expect blocked
+      - name: "Pinned wheels: positive controls (self-check; every native the runtime and proxy load)"
+        id: pin-positive
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py positive --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\pinned-positive" --observed "%CHAIN_REPORT%\plain\report.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\pinned\controls.json"
+      - name: "Pinned wheels: the chain under the enforced policy"
+        id: pin-chain
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 25
+        shell: cmd
+        run: python code4me2-server\e2e\chain\run_chain.py --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --report "%CHAIN_REPORT%\pinned\report.json"
+      - name: "Pinned wheels: CodeIntegrity events (no 3077 for a shipped file)"
+        id: pin-events
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_APPCONTROL_PINNED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\pinned\events.json"
+      - name: "Pinned wheels: never-imported shipped natives (informational)"
+        id: pin-unused
+        if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py unused --runtime-root "%CHAIN_RUNTIME_ROOT%" --proxy-root "%CHAIN_PROXY_ROOT%" --work "%CHAIN_WORK%\pinned-unused" --positive "%CHAIN_REPORT%\pinned\controls.json" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\pinned\unused.json"
+      - name: Remove the App Control policies
+        if: ${{ always() && env.CHAIN_CUSTOM == 'true' }}
         run: |
           & code4me2-server/e2e/chain/appcontrol.ps1 disable
+
+      - name: CodeIntegrity Verbose channel (informational)
+        id: verbose
+        if: ${{ always() }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py verbose-dump --out "%CHAIN_REPORT%\verbose\events.json"
+      - name: "SAC: switch it off at the end (best effort)"
+        if: ${{ always() && env.CHAIN_SAC == 'true' }}
+        continue-on-error: true
+        shell: cmd
+        run: python code4me2-server\e2e\chain\controls.py sac off --out "%CHAIN_REPORT%\sac\switch-off.json"
+      - name: Verdict (gates and the step summary)
+        if: ${{ always() }}
+        shell: cmd
+        env:
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: python code4me2-server\e2e\chain\verdict.py --mode ${{ matrix.mode }} --variant ${{ matrix.variant }} --report-dir "%CHAIN_REPORT%"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: chain-report-windows-arm64
+          name: chain-report-${{ matrix.variant }}
           path: ${{ runner.temp }}/chain-report
           if-no-files-found: warn
 
@@ -427,16 +608,3 @@ jobs:
           name: chain-report-${{ matrix.platform }}
           path: ${{ runner.temp }}/chain-report
           if-no-files-found: warn
-
-  probe-sac:
-    # Informational only, in its own job: can real Smart App Control be switched on
-    # in place on a runner? The answer never gates the workflow.
-    runs-on: windows-11-arm
-    continue-on-error: true
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: Probe real Smart App Control
-        shell: pwsh
-        run: |
-          & e2e/chain/appcontrol.ps1 probe-sac

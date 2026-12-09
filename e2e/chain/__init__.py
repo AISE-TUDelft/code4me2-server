@@ -17,8 +17,15 @@ Modules:
 * :mod:`chain.driver` runs the two chats and evaluates them;
 * :mod:`chain.stage` places CI-built or released inputs at the plugin's install paths.
 
-``appcontrol.ps1`` (with ``build-policy.ps1``) enforces a Smart App Control
-equivalent on a Windows runner; see ``policy/PROVENANCE.md``. Its ``report``
-verdict (which CodeIntegrity 3077 events block a shipped file) is
-:mod:`chain.ci_events`, so it is unit-tested without PowerShell.
+Windows enforcement (``.github/workflows/windows-chain.yml``):
+
+* :mod:`chain.provenance`: every shipped PE file is signed or a locked PyPI wheel file;
+* :mod:`chain.controls`: negative/positive controls, the real Smart App Control switch
+  and the CodeIntegrity event report (Python, so it also works under real SAC);
+  ``probe_natives.py`` runs inside the shipped launchers for it;
+* :mod:`chain.ci_events`: which 3077 events block a shipped file;
+* :mod:`chain.verdict`: the per-leg gate and step summary;
+* ``appcontrol.ps1`` (with ``build-policy.ps1``): the custom App Control policy
+  (``enable``, ``pin``, ``disable``) and the signature/Defender inputs; see
+  ``policy/PROVENANCE.md``.
 """

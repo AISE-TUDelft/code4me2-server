@@ -92,6 +92,53 @@ if IS_WINDOWS:  # pragma: no cover - exercised on the Windows runners
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.CloseHandle.restype = wintypes.BOOL
 
+    _TH32CS_SNAPMODULE = 0x00000008
+    _TH32CS_SNAPMODULE32 = 0x00000010
+    _ERROR_BAD_LENGTH = 24
+
+    class _MODULEENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("th32ModuleID", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("GlblcntUsage", wintypes.DWORD),
+            ("ProccntUsage", wintypes.DWORD),
+            ("modBaseAddr", ctypes.c_void_p),
+            ("modBaseSize", wintypes.DWORD),
+            ("hModule", wintypes.HMODULE),
+            ("szModule", wintypes.WCHAR * 256),
+            ("szExePath", wintypes.WCHAR * 260),
+        ]
+
+    _kernel32.Module32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+    _kernel32.Module32FirstW.restype = wintypes.BOOL
+    _kernel32.Module32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MODULEENTRY32W)]
+    _kernel32.Module32NextW.restype = wintypes.BOOL
+
+    def _modules_windows(pid: int) -> List[str]:
+        handle = None
+        for _ in range(10):
+            handle = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPMODULE | _TH32CS_SNAPMODULE32, pid)
+            if handle and handle != _INVALID_HANDLE_VALUE:
+                break
+            error = ctypes.get_last_error()
+            if error != _ERROR_BAD_LENGTH:
+                raise ctypes.WinError(error)
+            time.sleep(0.1)
+        if not handle or handle == _INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(_ERROR_BAD_LENGTH)
+        paths: List[str] = []
+        try:
+            entry = _MODULEENTRY32W()
+            entry.dwSize = ctypes.sizeof(_MODULEENTRY32W)
+            ok = _kernel32.Module32FirstW(handle, ctypes.byref(entry))
+            while ok:
+                paths.append(entry.szExePath)
+                ok = _kernel32.Module32NextW(handle, ctypes.byref(entry))
+        finally:
+            _kernel32.CloseHandle(handle)
+        return sorted(set(paths))
+
     def _snapshot_windows() -> Dict[int, Proc]:
         handle = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
         if not handle or handle == _INVALID_HANDLE_VALUE:
@@ -112,6 +159,19 @@ if IS_WINDOWS:  # pragma: no cover - exercised on the Windows runners
 
 def snapshot() -> Dict[int, Proc]:
     return _snapshot_windows() if IS_WINDOWS else _snapshot_posix()
+
+
+def modules(pid: int) -> List[str]:
+    """Paths of the images (exe, DLLs, .pyd) loaded in process ``pid``. Windows only."""
+    if not IS_WINDOWS:
+        raise NotImplementedError("module lists are read on Windows only")
+    return _modules_windows(pid)
+
+
+def under(paths: Iterable[str], root: str) -> List[str]:
+    """The paths inside ``root`` (Windows rules: any case, either separator)."""
+    prefix = os.path.normpath(root).replace("/", "\\").rstrip("\\").lower() + "\\"
+    return sorted(path for path in paths if os.path.normpath(path).replace("/", "\\").lower().startswith(prefix))
 
 
 def children(table: Dict[int, Proc], pid: int) -> List[Proc]:

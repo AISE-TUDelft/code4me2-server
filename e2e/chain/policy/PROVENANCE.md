@@ -36,8 +36,8 @@ this "Status" section with the date it was vendored.
 
 Until then `enable` picks, in order: `-Template`; with `-PreferInbox` the inbox
 `SmartAppControl.xml`; the vendored file (pin checked); the inbox
-`%WINDIR%\schemas\CodeIntegrity\ExamplePolicies\SmartAppControl.xml` (Windows 11 22H2+,
-so `windows-11-arm`; unverified on `windows-2025`); last, the inbox `AllowMicrosoft.xml`
+`%WINDIR%\schemas\CodeIntegrity\ExamplePolicies\SmartAppControl.xml` (present on
+`windows-2025` too, run 48373003162; CI passes `-PreferInbox`); last, the inbox `AllowMicrosoft.xml`
 with ISG on. That last one is STRICTER than SignedReputable (it lacks the AuthRoot and
 Azure Code Signing signers), so a blocked PSF-signed launcher under it can be a false
 failure; the log says which template was used and lists the inbox example policies.
@@ -47,7 +47,8 @@ failure; the log says which template was used and lists the inbox example polici
 - removes `Enabled:Audit Mode` and, for the inbox Smart App Control template,
   `Enabled:Conditional Windows Lockdown Policy`;
 - sets options 0 (UMCI), 6 (unsigned policy), 11 (script enforcement off, so `pwsh`
-  steps keep FullLanguage), 14 (Intelligent Security Graph), 16 (no reboot) and 18
+  steps keep FullLanguage), 14 (Intelligent Security Graph), 16 (no reboot), 17
+  (supplemental policies: `pin` adds the pinned-wheels hash rules as one) and 18
   (FilePath rules on user-writable runner paths);
 - merges FilePath allow rules for the runner's own directories only (runner install,
   tool cache, Program Files, Windows); it refuses to run if a rule covers the runtime,

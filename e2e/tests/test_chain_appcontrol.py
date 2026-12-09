@@ -202,13 +202,14 @@ class DetectorSelfTest(unittest.TestCase):
 
     def test_parser_sees_the_real_scripts(self):
         params, assigned, functions = parse((CHAIN / "appcontrol.ps1").read_text(encoding="utf-8"))
-        self.assertIn("NegativeExe", params)
+        self.assertIn("PinDir", params)
         self.assertIn("RuntimeRoot", params)
         self.assertNotIn("true", {name.lower() for name in params})
         self.assertIn("PolicyName", assigned)
-        self.assertIn("Invoke-Controls", functions)
-        self.assertIn("unsignedCopy", functions["Invoke-Controls"][1])
-        self.assertIn("Source", functions["New-UniqueCopy"][0])
+        self.assertIn("SupplementalName", assigned)
+        self.assertIn("Invoke-Pin", functions)
+        self.assertIn("pinned", functions["Invoke-Pin"][1])
+        self.assertIn("Arguments", functions["Invoke-PolicyBuild"][0])
 
 
 class AppControlScriptTest(unittest.TestCase):
@@ -234,17 +235,29 @@ class AppControlScriptTest(unittest.TestCase):
             with self.subTest(script=script.name):
                 self.assertNotRegex(code_only(script.read_text(encoding="utf-8")), r"RandomNumberGenerator\]::Fill\s*\(")
 
-    def test_report_judges_the_blocked_file_not_the_whole_message(self):
+    def test_controls_and_the_event_report_are_python(self):
+        # Under real Smart App Control unsigned PowerShell may run constrained, so the
+        # controls and the event verdict live in controls.py / ci_events.py.
         text = code_only((CHAIN / "appcontrol.ps1").read_text(encoding="utf-8"))
-        report = text[text.index("function Invoke-Report"):text.index("function Invoke-Disable")]
-        self.assertIn("ci_events.py", report)
-        self.assertIn("--controls", report)
-        self.assertNotIn(".Message.IndexOf", report)
-        self.assertNotRegex(report, r"\$message\.IndexOf")
+        for gone in ("function Invoke-Controls", "function Invoke-Report", "ctypes.WinDLL", "Start-Native"):
+            self.assertNotIn(gone, text)
+        controls = (CHAIN / "controls.py").read_text(encoding="utf-8")
+        self.assertIn("ci_events.offending", controls)
+        self.assertIn("ci_events.classify_all", controls)
+
+    def test_pinned_rules_are_a_hash_only_supplemental_policy(self):
+        text = code_only((CHAIN / "build-policy.ps1").read_text(encoding="utf-8"))
+        supplemental = text[text.index("if ($Mode -eq 'supplemental')"):text.index("if (-not $RulesFile)")]
+        self.assertIn("-Level Hash", supplemental)
+        self.assertIn("-SupplementsBasePolicyID", supplemental)
+        self.assertNotIn("-FilePathRule", supplemental)
+        self.assertNotRegex(supplemental, r"-Level\s+(?!Hash)\w+")
+        # The base policy must accept the supplemental one (option 17).
+        self.assertRegex(text, r"foreach \(\$option in @\([^)]*\b17\b")
 
     def test_every_subcommand_is_dispatched(self):
         text = (CHAIN / "appcontrol.ps1").read_text(encoding="utf-8")
-        for command in ("enable", "controls", "report", "disable", "probe-sac"):
+        for command in ("enable", "pin", "disable", "signatures", "defender"):
             self.assertRegex(text, rf"(?m)^\s*'{re.escape(command)}'\s*\{{")
 
 
