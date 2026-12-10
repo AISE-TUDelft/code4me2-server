@@ -350,6 +350,23 @@ def sac_switch_lines(path: Path) -> List[str]:
     for policy in document.get("policies_after") or []:
         lines.append(f"  - after: {policy.get('FriendlyName')} IsEnforced={policy.get('IsEnforced')} "
                      f"IsAuthorized={policy.get('IsAuthorized')}")
+    engagement = document.get("engagement")
+    if isinstance(engagement, dict):
+        probes = engagement.get("probes") or []
+        blocked = [probe for probe in probes if probe.get("outcome") == "blocked" and probe.get("winerror") == 4551]
+        actions = ", ".join(f"{action.get('action')} at {action.get('t')} s" for action in engagement.get("actions") or [])
+        lines.append(f"  - took hold (uncounted probes): {str(engagement.get('engaged')).lower()} after "
+                     f"{engagement.get('seconds')} s, {len(probes)} probe(s), first blocked at "
+                     f"{blocked[0].get('t') if blocked else 'never'} s" + (f"; {actions}" if actions else ""))
+    for when in ("before", "after"):
+        diagnostics = document.get(f"diagnostics_{when}")
+        if isinstance(diagnostics, dict):
+            os_info = diagnostics.get("os") or {}
+            lines.append(f"  - {when}: uptime {diagnostics.get('uptime_seconds')} s, build {os_info.get('CurrentBuild')}."
+                         f"{os_info.get('UBR')}, services {diagnostics.get('services')}")
+    events = document.get("events")
+    if isinstance(events, dict) and events.get("counts") is not None:
+        lines.append(f"  - CodeIntegrity Operational events, last 10 min: {events.get('counts')}")
     return lines
 
 
@@ -489,13 +506,18 @@ def decide(mode: str, steps: Dict[str, Any]) -> Tuple[bool, List[str]]:
 PROVEN = (REAL_SAC, SIGNERS_ISG_CLOUD)
 
 
-def claims_report(needs: Dict[str, Any]) -> Tuple[bool, List[str]]:
+def claims_report(needs: Dict[str, Any], event_name: str = "", dispatch_tag: str = "") -> Tuple[bool, List[str]]:
     """The final job: which reputation claim each Windows leg proved, and whether that is enough.
 
-    Fails when no leg proved a claim, and when a published runtime was tested but
-    no real-SAC leg that ran it proved ``real-sac``. Each leg's own gate is not
-    repeated here (its job is already red or green).
+    Fails when no leg proved a reputation claim (real Smart App Control, or signers + ISG
+    with cloud protection on). Real Smart App Control specifically is required only for a
+    release validation: a ``workflow_dispatch`` with ``runtimeTag``, for that tag. On a
+    push or pull request the in-place switch may not take hold on the runner (run
+    48432401543: activation logged, nothing blocked); a published runtime tested there
+    without real SAC is a ``::warning::`` and a summary line, not a failure. Each leg's own
+    gate is not repeated here (its job is already red or green).
     """
+    validation = event_name == "workflow_dispatch" and bool(dispatch_tag)
     resolve = needs.get("resolve") if isinstance(needs.get("resolve"), dict) else {}
     chain = needs.get("chain-windows") if isinstance(needs.get("chain-windows"), dict) else {}
     try:
@@ -519,10 +541,17 @@ def claims_report(needs: Dict[str, Any]) -> Tuple[bool, List[str]]:
     elif not any(row["claim"] in PROVEN for row in rows):
         failures.append("no Windows leg proved a reputation claim: neither real Smart App Control nor signers + ISG "
                         "with cloud protection on")
+    warnings = []
     for tag in sorted({row["runtime_tag"] for row in rows if row["runtime_tag"]}):
         if not any(row["runtime_tag"] == tag and row["mode"] == "sac" and row["claim"] == REAL_SAC for row in rows):
-            failures.append(f"the published runtime {tag} was tested, but real Smart App Control did not prove it "
-                            "(no real-SAC leg that ran it proved real-sac)")
+            problem = (f"the published runtime {tag} was tested, but real Smart App Control did not prove it "
+                       "(no real-SAC leg that ran it proved real-sac)")
+            if validation and tag == dispatch_tag:
+                failures.append(problem + "; a runtimeTag dispatch is a release validation and needs real SAC")
+            else:
+                warnings.append(problem + "; the in-place switch did not take hold on the runner, so this "
+                                "push/PR run proves no real-SAC claim for it (dispatch with runtimeTag to validate)")
+    fell_back = [row["variant"] for row in rows if row["mode"] == "sac" and row["real_sac"] != "true"]
     results = ", ".join(f"{job}={entry.get('result', 'unknown')}" for job, entry in sorted(needs.items())
                         if job != "resolve" and isinstance(entry, dict))
     lines = ["## Windows chain: reputation claims", "",
@@ -537,7 +566,13 @@ def claims_report(needs: Dict[str, Any]) -> Tuple[bool, List[str]]:
     for row in rows:
         if row["claim"] in CLAIM_TEXT:
             lines.append(f"- {row['variant']}: {CLAIM_TEXT[row['claim']]}.")
+    if fell_back:
+        lines.append(f"- Real Smart App Control did not take hold on {', '.join(fell_back)}: "
+                     "the leg(s) fell back to the custom App Control policy and claim no real SAC.")
+    lines.append(f"- Gate: {'release validation (workflow_dispatch with runtimeTag ' + dispatch_tag + '): real SAC required for it' if validation else 'a reputation claim on any Windows leg is required; real SAC is reported, not required'}.")
+    lines += [f"- Warning: {warning}." for warning in warnings]
     lines += ["", f"**Result: {'PASS' if not failures else 'FAIL'}**"]
+    lines += [f"::warning title=Windows chain claims::{warning}" for warning in warnings]
     lines += [f"::error title=Windows chain claims::{failure}" for failure in failures]
     return not failures, lines
 
@@ -576,11 +611,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if argv and argv[0] == "claims":
         parser = argparse.ArgumentParser(prog="verdict.py claims")
         parser.add_argument("--needs-env", default="NEEDS_JSON", help="environment variable holding toJSON(needs)")
+        parser.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""),
+                            help="github.event_name (default: GITHUB_EVENT_NAME)")
+        parser.add_argument("--dispatch-tag", default=os.environ.get("CHAIN_DISPATCH_TAG", ""),
+                            help="the runtimeTag input of a workflow_dispatch (default: CHAIN_DISPATCH_TAG)")
         args = parser.parse_args(argv[1:])
         needs = _steps_from_env(args.needs_env)
         if needs is None:
             return 2
-        ok, lines = claims_report(needs)
+        ok, lines = claims_report(needs, args.event_name.strip(), args.dispatch_tag.strip())
         text = "\n".join(lines) + "\n"
         print(text)
         _append("GITHUB_STEP_SUMMARY", [line for line in lines if not line.startswith("::")])

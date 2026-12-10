@@ -413,8 +413,15 @@ enforced), or else validly signed. Then:
   the switch: a never-seen unsigned exe (the old PyInstaller agent and the runtime's
   launcher with its signature stripped and random bytes appended) and a never-seen
   unsigned `.pyd` loaded by the signed launcher must be blocked with Win32 error 4551
-  after it. The in-place switch comes into force unevenly, so up to four fresh rounds
-  run (all recorded) until one bites. Real SAC counts only when all three hold: the
+  after it. The in-place switch comes into force unevenly: in some runs every control
+  was blocked within 5 s, in others the 3099 activation was logged but Smart App
+  Control evaluated nothing for over a minute (no Verbose 3092 at all). So `appcontrol.ps1
+  defender` starts the AppID plumbing before the baseline, and `sac on` records
+  diagnostics before and after (uptime, OS build, AppID and Defender services, the CI
+  registry tree, the policies, the last 10 minutes of CodeIntegrity events) and probes
+  with fresh unsigned launcher copies for up to 3 minutes until one is blocked,
+  re-applying the switch once and refreshing once more. Those probes never count. Then
+  up to four fresh rounds run (all recorded) until one bites. Real SAC counts only when all three hold: the
   baseline before the switch blocked nothing, the switch was seen active (the 3099
   event or the policy enforced afterwards), and a post-switch round blocked every
   control (`verdict.py decide`, the same rule as the gate). Then the Prepare-time
@@ -485,7 +492,10 @@ exposes `real_sac`, `cloud` and `claim` (`real-sac`, `signers-isg-cloud` or `non
 as step and job outputs and emits a `::warning::` when a leg fell back from real SAC
 or cloud protection stayed off, so a green leg says what it did not prove. The final
 `chain-claims` job states which reputation claim each leg proved and fails when none
-did, or when a published runtime was tested and real SAC did not prove it.
+did. Real SAC itself is required only on a release validation, a `workflow_dispatch`
+with `runtimeTag`, for that tag. On a push or pull request a leg whose in-place switch
+did not take hold (including the `released-runtime-tag` leg) is a `::warning::` and a
+summary line, not a failure.
 
 `controls.py sac on|off` and `appcontrol.ps1 enable|pin|disable|defender` change the
 machine's Smart App Control, App Control or Defender state, and refuse to run unless

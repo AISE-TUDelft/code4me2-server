@@ -150,6 +150,60 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(controls.decode_tool_output(b"plain"), "plain")
 
 
+class EngagementTest(unittest.TestCase):
+    """The uncounted probes after the in-place switch (controls.engage)."""
+
+    def run_engage(self, outcomes, **bounds):
+        clock = {"now": 0.0}
+        probes = iter(outcomes)
+        calls = []
+
+        def probe():
+            return next(probes)
+
+        def sleep(seconds):
+            clock["now"] += seconds
+
+        result = controls.engage(probe, reapply=lambda: calls.append("reapply") or {"refresh_on": 0},
+                                 refresh=lambda: calls.append("refresh") or {"exit": 0},
+                                 sleep=sleep, clock=lambda: clock["now"], **bounds)
+        return result, calls
+
+    def test_the_first_blocked_probe_ends_the_wait(self):
+        ran = {"outcome": "exit", "exit": 3221225595}
+        blocked = {"outcome": "blocked", "winerror": 4551}
+        result, calls = self.run_engage([ran, ran, blocked], interval=10)
+        self.assertTrue(result["engaged"])
+        self.assertEqual(result["seconds"], 20.0)
+        self.assertEqual(len(result["probes"]), 3)
+        self.assertEqual(calls, [])
+
+    def test_it_reapplies_once_refreshes_once_and_gives_up_at_the_bound(self):
+        ran = {"outcome": "exit", "exit": 3221225595}
+        result, calls = self.run_engage([ran] * 30, timeout=180, interval=10, reapply_after=60, refresh_after=120)
+        self.assertFalse(result["engaged"])
+        self.assertEqual(calls, ["reapply", "refresh"])
+        self.assertEqual([action["t"] for action in result["actions"]], [60.0, 120.0])
+        self.assertEqual(result["probes"][-1]["t"], 180.0)
+
+    def test_another_win32_error_is_not_engagement(self):
+        other = {"outcome": "blocked", "winerror": 4556}  # blocked, but not the 4551 a control requires
+        result, _ = self.run_engage([other, {"outcome": "blocked", "winerror": 4551}], interval=10)
+        self.assertEqual(result["seconds"], 10.0)
+
+    def test_the_switch_lines_show_probes_and_diagnostics(self):
+        lines = controls.sac_lines({
+            "action": "on", "at": "2026-12-10T00:00:00Z", "state_before": 0, "state_after": 1,
+            "engagement": {"engaged": True, "seconds": 20.0, "actions": [],
+                           "probes": [{"t": 0.0, "outcome": "exit"}, {"t": 10.0, "outcome": "blocked", "winerror": 4551}]},
+            "diagnostics_before": {"uptime_seconds": 300.0, "os": {"UBR": 7171}, "services": {"AppIDSvc": "STOPPED"}},
+            "events": {"counts": {3099: 3}}})
+        text = "\n".join(lines)
+        self.assertIn("engaged=True after 20.0 s; probes 0.0s:exit, 10.0s:BLOCKED", text)
+        self.assertIn("'AppIDSvc': 'STOPPED'", text)
+        self.assertIn("{3099: 3}", text)
+
+
 class ActivationTest(unittest.TestCase):
     """3099 as run 48385635762 logged it when real Smart App Control came into force."""
 
@@ -336,16 +390,16 @@ class EphemeralRunnerGuardTest(unittest.TestCase):
     def test_the_switch_runs_on_a_runner_or_with_the_loud_override(self):
         code, switch, _ = self.run_sac("on", GITHUB_HOSTED)
         self.assertEqual(code, 0)
-        switch.assert_called_once_with("on")
+        switch.assert_called_once_with("on", None, None, 180.0)
         code, switch, stderr = self.run_sac("off", {}, controls.THROWAWAY_VM_FLAG)
         self.assertEqual(code, 0)
-        switch.assert_called_once_with("off")
+        switch.assert_called_once_with("off", None, None, 180.0)
         self.assertIn("WARNING", stderr)
 
     def test_status_only_reads_and_is_never_refused(self):
         code, switch, _ = self.run_sac("status", {})
         self.assertEqual(code, 0)
-        switch.assert_called_once_with("status")
+        switch.assert_called_once_with("status", None, None, 180.0)
 
     def test_the_switch_exports_what_it_saw(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -353,7 +407,7 @@ class EphemeralRunnerGuardTest(unittest.TestCase):
             code, _, _ = self.run_sac("on", {**GITHUB_HOSTED, "GITHUB_OUTPUT": str(output)}, "--github-output")
             self.assertEqual(code, 0)
             self.assertEqual(output.read_text(encoding="utf-8").splitlines(),
-                             ["active_after=true", "activation_seen=true"])
+                             ["active_after=true", "activation_seen=true", "engaged=false"])
 
 
 VERSION = "0.0.8-rc.1"

@@ -26,8 +26,9 @@ name: Windows chain
 # third leg (windows-arm64-sac-released) runs 3a against that release's
 # Windows archive (the proxy still comes from build-windows); a runtimeTag
 # dispatch instead tests its tag on every leg, through the same code path.
-# chain-claims states which reputation claim was proven and fails when none was,
-# or when a published runtime was tested and real Smart App Control did not prove it.
+# chain-claims states which reputation claim was proven and fails when none was; real
+# Smart App Control is required only on a release validation (workflow_dispatch with
+# runtimeTag); on a push or PR a fallback from real SAC is a warning.
 # macOS and Linux run the same chain for parity, without a policy.
 
 on:
@@ -414,7 +415,13 @@ jobs:
         if: ${{ matrix.mode == 'sac' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py sac on --out "%CHAIN_REPORT%\sac\switch.json" --github-env --github-output
+        timeout-minutes: 15
+        # Before: diagnostics (uptime, OS build, AppID/Defender services, the CI registry tree, the
+        # VerifiedAndReputable* policies; the defender step started AppID). After the flip: wait for the 3099
+        # activation, then UNCOUNTED probes (fresh unsigned launcher copies) for up to 180 s until
+        # one is blocked, re-applying the switch once at 60 s and refreshing once more at 120 s
+        # (run 48432401543 never took hold in 60 s). The counted rounds are the next step's.
+        run: python code4me2-server\e2e\chain\controls.py sac on --out "%CHAIN_REPORT%\sac\switch.json" --github-env --github-output --runtime-root "%CHAIN_RUNTIME_ROOT%" --work "%CHAIN_WORK%\sac-engage" --engage-timeout 180
       - name: "SAC: negative controls (never-seen unsigned code must be blocked with 4551)"
         id: sac-negative
         if: ${{ matrix.mode == 'sac' && steps.sac-on.outcome == 'success' }}
@@ -735,7 +742,7 @@ jobs:
   chain-claims:
     # Which reputation claim the Windows legs proved (each leg gates its own stages). Fails when
     # no leg proved one (real Smart App Control on Windows 11, or signers + ISG with cloud
-    # protection on), or when a published runtime was tested and real SAC did not prove it.
+    # protection on), and on a runtimeTag dispatch when real SAC did not prove that release.
     # Runs when a leg failed too, but not on a run cancelled (e.g. superseded by cancel-in-progress).
     needs: [resolve, chain-windows, chain-posix]
     if: ${{ !cancelled() }}
@@ -746,7 +753,11 @@ jobs:
           path: code4me2-server
           sparse-checkout: e2e/chain
           persist-credentials: false
+      # Fails when no Windows leg proved a reputation claim. Real SAC itself is required only on a
+      # release validation (workflow_dispatch with runtimeTag); on a push or PR a leg whose in-place
+      # switch did not take hold is a ::warning:: and a summary line.
       - name: State the proven reputation claim
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
+          CHAIN_DISPATCH_TAG: ${{ inputs.runtimeTag }}
         run: python3 code4me2-server/e2e/chain/verdict.py claims

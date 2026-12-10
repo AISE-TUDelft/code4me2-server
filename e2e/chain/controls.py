@@ -63,7 +63,7 @@ import time
 import uuid
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -902,15 +902,161 @@ def wait_for_activation(since: str, rounds: Sequence[float] = (60.0, 60.0)) -> D
     return {"seen": False, "waited_seconds": round(time.monotonic() - started, 1), "attempts": attempts}
 
 
-def sac_switch(action: str) -> Dict[str, Any]:  # pragma: no cover - Windows only
+def engage(probe: Callable[[], Dict[str, Any]], *, reapply: Callable[[], Dict[str, Any]],
+           refresh: Callable[[], Dict[str, Any]], sleep: Callable[[float], None], clock: Callable[[], float],
+           timeout: float = 180.0, interval: float = 10.0, reapply_after: float = 60.0,
+           refresh_after: float = 120.0) -> Dict[str, Any]:
+    """Uncounted probes until real Smart App Control blocks one, within ``timeout`` seconds.
+
+    The in-place switch took hold unevenly: runs 48385635762, 48412580776 and 48415459340
+    blocked every control 4-9 s after the flip; 48432401543 (both Arm legs) logged the 3099
+    activation yet blocked nothing in four rounds over 60 s, and Smart App Control's engine
+    logged no evaluation (Verbose 3092) at all. Each probe is a fresh, never-seen unsigned
+    copy of the launcher; after ``reapply_after`` seconds the switch is applied once more
+    (off, refresh, on, refresh), after ``refresh_after`` one more ``CiTool --refresh``.
+    A probe never counts as a negative-control round: ``controls.py negative`` decides.
+    """
+    started = clock()
+    probes: List[Dict[str, Any]] = []
+    actions: List[Dict[str, Any]] = []
+    reapplied = refreshed = False
+    while True:
+        elapsed = clock() - started
+        result = dict(probe())
+        result["t"] = round(elapsed, 1)
+        probes.append(result)
+        if is_4551(result):
+            return {"engaged": True, "seconds": round(elapsed, 1), "probes": probes, "actions": actions}
+        if elapsed >= timeout:
+            return {"engaged": False, "seconds": round(elapsed, 1), "probes": probes, "actions": actions}
+        if not reapplied and elapsed >= reapply_after:
+            reapplied = True
+            actions.append({"t": round(elapsed, 1), "action": "reapply", **reapply()})
+        elif not refreshed and elapsed >= refresh_after:
+            refreshed = True
+            actions.append({"t": round(elapsed, 1), "action": "refresh", **refresh()})
+        sleep(interval)
+
+
+def stripped_probe(runtime_root: Path, work: Path) -> Dict[str, Any]:  # pragma: no cover - Windows only
+    """One uncounted engagement probe: a fresh, never-seen unsigned copy of the launcher."""
+    launcher_path, _ = runtime_launcher(runtime_root)
+    copy = unique_copy(launcher_path, work / f"probe-{uuid.uuid4().hex[:8]}.exe", strip=True)
+    return {"file": copy.name, **_trim(start([copy, "--version"], timeout=60))}
+
+
+def service_state(name: str) -> str:  # pragma: no cover - Windows only
+    started = start(["sc.exe", "query", name], timeout=30)
+    match = re.search(r"STATE\s*:\s*\d+\s+(\w+)", started.get("stdout") or "")
+    return match.group(1) if match else f"unknown ({started.get('outcome')} {started.get('exit')})"
+
+
+def registry_tree(path: str, depth: int = 3) -> Dict[str, Any]:  # pragma: no cover - Windows only
+    """Every value under HKLM\\``path`` (subkeys to ``depth``), for before/after comparison."""
+    import winreg
+
+    def walk(key: Any, level: int) -> Dict[str, Any]:
+        node: Dict[str, Any] = {}
+        index = 0
+        while True:
+            try:
+                name, value, kind = winreg.EnumValue(key, index)
+            except OSError:
+                break
+            node[name or "(default)"] = value.hex()[:128] if isinstance(value, bytes) else value
+            index += 1
+        if level < depth:
+            index = 0
+            while True:
+                try:
+                    child = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(key, child, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as sub:
+                        node[child + "\\"] = walk(sub, level + 1)
+                except OSError as error:
+                    node[child + "\\"] = f"unreadable: {error}"
+                index += 1
+        return node
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            return walk(key, 0)
+    except OSError as error:
+        return {"error": str(error)}
+
+
+def sac_diagnostics() -> Dict[str, Any]:  # pragma: no cover - Windows only
+    """What might decide whether the in-place switch takes hold (compared across runs)."""
+    import ctypes
+
+    version = registry_tree(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", depth=0)
+    tick_count = ctypes.windll.kernel32.GetTickCount64
+    tick_count.restype = ctypes.c_uint64
+    return {
+        "at": utc_now(),
+        "uptime_seconds": round(tick_count() / 1000.0, 1),
+        "os": {key: version.get(key) for key in ("CurrentBuild", "UBR", "DisplayVersion", "EditionID", "BuildLabEx")},
+        "services": {name: service_state(name) for name in ("AppIDSvc", "appid", "applockerfltr", "WinDefend",
+                                                             "SecurityHealthService", "wscsvc")},
+        "ci_registry": registry_tree(r"SYSTEM\CurrentControlSet\Control\CI"),
+        "sac_policies_full": [policy for policy in citool_policies(citool("--list-policies", "-json")["output"])
+                              if "VerifiedAndReputable" in str(policy.get("FriendlyName", ""))],
+    }
+
+
+def recent_events(since: str) -> Dict[str, Any]:  # pragma: no cover - Windows only
+    """Every CodeIntegrity Operational event since ``since``: ids, times, policy and file."""
+    try:
+        records = since_filter(wevtutil_query(CI_OPERATIONAL, ()), since)
+    except (OSError, RuntimeError, ElementTree.ParseError) as error:
+        return {"error": str(error)}
+    counts: Dict[int, int] = {}
+    listing = []
+    for event in ci_events.classify_all(records, [], None):
+        counts[event["id"]] = counts.get(event["id"], 0) + 1
+        listing.append({"id": event["id"], "time": event["time"], "policy": event_policy(event),
+                        "file": event["file"], "message": (event.get("message") or "")[:240]})
+    return {"since": since, "counts": counts, "events": listing[-400:]}
+
+
+def sac_switch(action: str, runtime_root: Optional[Path] = None, work: Optional[Path] = None,
+               engage_timeout: float = 180.0) -> Dict[str, Any]:  # pragma: no cover - Windows only
+    import time
+
     document: Dict[str, Any] = {"action": action, "at": utc_now(), "state_before": read_sac_state()}
     document["policies_before"] = sac_policies(citool_policies(citool("--list-policies", "-json")["output"]))
+    if action == "on":
+        # (`appcontrol.ps1 defender` started the AppID plumbing before the A/B baseline.)
+        document["diagnostics_before"] = sac_diagnostics()
+        document["at"] = utc_now()
     if action in ("on", "off"):
         write_sac_state(1 if action == "on" else 0)
         refresh = citool("--refresh", "-json")
         document["refresh"] = {key: refresh[key] for key in ("exit", "output")}
     if action == "on":
         document["activation"] = wait_for_activation(document["at"])
+        if runtime_root is not None and work is not None:
+            work.mkdir(parents=True, exist_ok=True)
+
+            def reapply() -> Dict[str, Any]:
+                write_sac_state(0)
+                off = citool("--refresh", "-json")
+                time.sleep(5)
+                since = utc_now()
+                write_sac_state(1)
+                on = citool("--refresh", "-json")
+                return {"refresh_off": off.get("exit"), "refresh_on": on.get("exit"),
+                        "activation": wait_for_activation(since, rounds=(30.0,))}
+
+            document["engagement"] = engage(
+                lambda: stripped_probe(runtime_root, work), reapply=reapply,
+                refresh=lambda: {"exit": citool("--refresh", "-json").get("exit")},
+                sleep=time.sleep, clock=time.monotonic, timeout=engage_timeout)
+        document["diagnostics_after"] = sac_diagnostics()
+        document["events"] = recent_events(
+            (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
     document["state_after"] = read_sac_state()
     document["policies_after"] = sac_policies(citool_policies(citool("--list-policies", "-json")["output"]))
     document["active_before"] = sac_active(document["policies_before"])
@@ -934,6 +1080,20 @@ def sac_lines(document: Dict[str, Any]) -> List[str]:
     if activation is not None:
         lines.append(f"3099 activation of {SAC_POLICY} seen: {activation.get('seen')} at {activation.get('time')} "
                      f"(waited {activation.get('waited_seconds')} s; {activation.get('attempts')})")
+    engagement = document.get("engagement")
+    if engagement is not None:
+        outcomes = ", ".join(f"{probe.get('t')}s:{'BLOCKED' if is_4551(probe) else probe.get('outcome')}"
+                             for probe in engagement.get("probes", []))
+        lines.append(f"engagement (uncounted probes): engaged={engagement.get('engaged')} after "
+                     f"{engagement.get('seconds')} s; probes {outcomes}; actions {engagement.get('actions')}")
+    for when in ("before", "after"):
+        diagnostics = document.get(f"diagnostics_{when}")
+        if diagnostics:
+            lines.append(f"diagnostics {when}: uptime {diagnostics.get('uptime_seconds')} s, os {diagnostics.get('os')}, "
+                         f"services {diagnostics.get('services')}")
+    events = document.get("events") or {}
+    if events.get("counts") is not None:
+        lines.append(f"CodeIntegrity Operational events in the last 10 min: {events.get('counts')}")
     return lines
 
 
@@ -943,7 +1103,7 @@ def sac_lines(document: Dict[str, Any]) -> List[str]:
 
 
 def wevtutil_query(log: str, ids: Sequence[int]) -> List[Dict[str, Any]]:  # pragma: no cover - Windows only
-    query = "*[System[(" + " or ".join(f"EventID={event_id}" for event_id in ids) + ")]]"
+    query = "*[System[(" + " or ".join(f"EventID={event_id}" for event_id in ids) + ")]]" if ids else "*"
     command = ["wevtutil", "qe", log, f"/q:{query}", "/f:RenderedXml", "/e:Events"]
     result = subprocess.run([*command, "/uni:true"], capture_output=True, timeout=300)
     if result.returncode != 0:
@@ -1053,6 +1213,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     sac.add_argument("--github-env", action="store_true", help="export C4M_SAC_SINCE (the switch time)")
     sac.add_argument("--github-output", action="store_true",
                      help="write active_after and activation_seen (true|false) to GITHUB_OUTPUT")
+    sac.add_argument("--runtime-root", type=Path, help="with --work: probe until the switch takes hold (uncounted)")
+    sac.add_argument("--work", type=Path, help="directory for the uncounted engagement probes")
+    sac.add_argument("--engage-timeout", type=float, default=180.0, help="seconds to wait for a probe to be blocked")
     sac.add_argument(THROWAWAY_VM_FLAG, dest="throwaway_vm", action="store_true",
                      help="DANGER: allow on/off outside an ephemeral GitHub-hosted runner (a VM you will discard)")
 
@@ -1140,7 +1303,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.throwaway_vm and not ephemeral_runner():
             print(f"WARNING: {THROWAWAY_VM_FLAG}: switching Smart App Control on a machine that is not a "
                   "GitHub-hosted runner; it may not be reversible.", file=sys.stderr)
-        document = sac_switch(args.action)
+        document = sac_switch(args.action, args.runtime_root, args.work, args.engage_timeout)
         write_json(args.out, document)
         for line in sac_lines(document):
             print(line)
@@ -1150,6 +1313,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             activation = document.get("activation") or {}
             append_github_file("GITHUB_OUTPUT", f"active_after={str(document.get('active_after') is True).lower()}")
             append_github_file("GITHUB_OUTPUT", f"activation_seen={str(activation.get('seen') is True).lower()}")
+            engagement = document.get("engagement") or {}
+            append_github_file("GITHUB_OUTPUT", f"engaged={str(engagement.get('engaged') is True).lower()}")
         return 0 if document["ok"] else 1
 
     if args.command == "events":

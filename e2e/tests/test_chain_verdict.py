@@ -286,6 +286,26 @@ RELEASED_LEG = {"key": "released", "variant": "windows-arm64-sac-released", "os"
                 "runtime_tag": "runtime-v0.0.8-rc.1"}
 
 
+class SwitchLinesTest(unittest.TestCase):
+    def test_the_switch_summary_shows_engagement_and_diagnostics(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "switch.json"
+            path.write_text(json.dumps({
+                "state_before": 0, "state_after": 1, "active_before": False, "active_after": True,
+                "activation": {"seen": True, "time": "2026-12-10T00:00:01Z"},
+                "engagement": {"engaged": False, "seconds": 180.0,
+                               "probes": [{"t": 0.0, "outcome": "exit"}, {"t": 180.0, "outcome": "exit"}],
+                               "actions": [{"t": 60.0, "action": "reapply"}, {"t": 120.0, "action": "refresh"}]},
+                "diagnostics_before": {"uptime_seconds": 420.5, "os": {"CurrentBuild": "26200", "UBR": 7171},
+                                       "services": {"AppIDSvc": "RUNNING"}},
+                "events": {"counts": {"3099": 6}}}), encoding="utf-8")
+            text = "\n".join(verdict.sac_switch_lines(path))
+        self.assertIn("took hold (uncounted probes): false after 180.0 s, 2 probe(s), first blocked at never s; "
+                      "reapply at 60.0 s, refresh at 120.0 s", text)
+        self.assertIn("before: uptime 420.5 s, build 26200.7171", text)
+        self.assertIn("last 10 min: {'3099': 6}", text)
+
+
 class ClaimsTest(unittest.TestCase):
     def test_one_proven_claim_is_enough(self):
         ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG], {
@@ -309,21 +329,40 @@ class ClaimsTest(unittest.TestCase):
         self.assertIn("unreported", "\n".join(lines))
         self.assertFalse(verdict.claims_report({})[0])  # the resolve job failed: no legs at all
 
-    def test_a_published_runtime_needs_real_sac(self):
-        built_proven = {"custom_claim": "signers-isg-cloud", "sac_claim": "real-sac"}
-        ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG],
-                                                {**built_proven, "released_claim": "signers-isg-cloud"}))
-        self.assertFalse(ok)  # the release fell back to the custom policy: not good enough
-        self.assertTrue(any("runtime-v0.0.8-rc.1 was tested, but real Smart App Control did not prove it" in line
-                            for line in lines))
+    def test_a_published_runtime_without_real_sac_warns_on_push_and_fails_a_release_validation(self):
+        built_proven = {"custom_claim": "signers-isg-cloud", "sac_claim": "real-sac", "sac_real_sac": "true"}
+        fallback = {**built_proven, "released_claim": "signers-isg-cloud", "released_real_sac": "false"}
+        # Push / pull request with the tracked tag file: the in-place switch may not take hold.
+        for event in ("push", "pull_request", ""):
+            with self.subTest(event=event):
+                ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG], fallback), event)
+                self.assertTrue(ok)
+                text = "\n".join(lines)
+                self.assertIn("::warning title=Windows chain claims::the published runtime runtime-v0.0.8-rc.1 was "
+                              "tested, but real Smart App Control did not prove it", text)
+                self.assertIn("Real Smart App Control did not take hold on windows-arm64-sac-released", text)
+                self.assertNotIn("::error", text)
         ok, _ = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG],
-                                            {**built_proven, "released_claim": "real-sac"}))
+                                            {**built_proven, "released_claim": "real-sac", "released_real_sac": "true"}),
+                                      "push")
         self.assertTrue(ok)
-        # A runtimeTag dispatch: every leg runs the release; the real-SAC leg must prove it.
+        # A runtimeTag dispatch is a release validation: every leg runs the tag; real SAC must prove it.
         dispatched = [{**CUSTOM_LEG, "runtime_tag": "runtime-v0.0.8-rc.2"}, {**SAC_LEG, "runtime_tag": "runtime-v0.0.8-rc.2"}]
-        self.assertFalse(verdict.claims_report(needs(dispatched, {"custom_claim": "signers-isg-cloud",
-                                                                  "sac_claim": "none"}))[0])
-        self.assertTrue(verdict.claims_report(needs(dispatched, {"custom_claim": "none", "sac_claim": "real-sac"}))[0])
+        ok, lines = verdict.claims_report(needs(dispatched, {"custom_claim": "signers-isg-cloud", "sac_claim": "none"}),
+                                          "workflow_dispatch", "runtime-v0.0.8-rc.2")
+        self.assertFalse(ok)
+        self.assertTrue(any(line.startswith("::error") and "release validation" in line for line in lines))
+        self.assertTrue(verdict.claims_report(needs(dispatched, {"custom_claim": "none", "sac_claim": "real-sac"}),
+                                              "workflow_dispatch", "runtime-v0.0.8-rc.2")[0])
+        # A dispatch without runtimeTag validates nothing in particular: the fallback only warns.
+        self.assertTrue(verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG], fallback),
+                                              "workflow_dispatch", "")[0])
+
+    def test_no_real_sac_on_a_push_is_still_green_with_cloud_reputation(self):
+        ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG], {
+            "custom_claim": "signers-isg-cloud", "sac_claim": "signers-isg-cloud", "sac_real_sac": "false"}), "push")
+        self.assertTrue(ok)
+        self.assertIn("Real Smart App Control did not take hold on windows-arm64-sac", "\n".join(lines))
 
     def test_main_reads_the_needs_and_writes_the_summary(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -453,6 +492,8 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertIn("if: ${{ !cancelled() }}", claims)
         self.assertNotIn("always()", claims)
         self.assertIn("NEEDS_JSON: ${{ toJSON(needs) }}", claims)
+        # Real SAC is required only on a release validation: the claims job must see the dispatch tag.
+        self.assertIn("CHAIN_DISPATCH_TAG: ${{ inputs.runtimeTag }}", claims)
         self.assertIn("verdict.py claims", claims)
         self.assertIn("matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}", text)
         self.assertIn("stage.py plan --tag-file code4me2-server/e2e/chain/released-runtime-tag", text)

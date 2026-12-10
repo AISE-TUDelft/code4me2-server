@@ -377,6 +377,15 @@ function Get-DefenderState {
     return $snapshot
 }
 
+function Get-AppIdServices {
+    $states = [ordered]@{}
+    foreach ($service in 'AppIDSvc', 'appid', 'applockerfltr') {
+        $query = (& sc.exe query $service 2>&1 | Out-String)
+        $states[$service] = if ($query -match 'STATE\s*:\s*\d+\s+(\w+)') { $Matches[1] } else { "unknown (exit $LASTEXITCODE)" }
+    }
+    return $states
+}
+
 function Invoke-Defender {
     $folder = if ($OutDir) { $OutDir } else { $WorkDir }
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
@@ -413,6 +422,14 @@ function Invoke-Defender {
             Select-Object * -ExcludeProperty PS*
     } catch { $document.ci_policy_registry = "unreadable: $($_.Exception.Message)" }
     Write-Host "CI TestFlags: $($document.ci_testflags); $($document.verbose_channel)"
+    # The AppID plumbing ISG (and Smart App Control's reputation check) uses: record whether it
+    # ran by itself, then start it, BEFORE the A/B baseline of the real-SAC leg, so the baseline
+    # and the switched-on rounds differ only in the switch.
+    $document.appid_services_before = Get-AppIdServices
+    $appidtel = (& appidtel.exe start 2>&1 | Out-String).Trim()
+    $document.appidtel_start = "exit $LASTEXITCODE $appidtel"
+    $document.appid_services_after = Get-AppIdServices
+    Write-Host "AppID services before: $($document.appid_services_before | ConvertTo-Json -Compress); appidtel start: $($document.appidtel_start); after: $($document.appid_services_after | ConvertTo-Json -Compress)"
     # Cloud-delivered protection on (MAPS reporting, antimalware service running): ISG can ask
     # Microsoft's cloud, as on a consumer Windows 11 where it is on by default.
     $maps = if ($document.after.preferences) { [int] $document.after.preferences.MAPSReporting } else { 0 }
