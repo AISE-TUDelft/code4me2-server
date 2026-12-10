@@ -421,7 +421,13 @@ enforced), or else validly signed. Then:
   registry tree, the policies, the last 10 minutes of CodeIntegrity events) and probes
   with fresh unsigned launcher copies for up to 3 minutes until one is blocked,
   re-applying the switch once and refreshing once more. Those probes never count. Then
-  up to four fresh rounds run (all recorded) until one bites. With the AppID plumbing
+  up to four fresh rounds run (all recorded) until one bites. None of this makes the
+  in-place switch deterministic. With AppID running it took hold at once on both legs
+  of run 48436407464 and held to the end. In the four leg-runs of 48439323661 (two
+  attempts) it never took hold in about 190 s twice, and twice blocked a single probe
+  right after a re-application or refresh, with the counted rounds 20 s later running
+  again. Registry, services, image and Defender state showed no difference. It is
+  decided per run; a leg whose rounds do not bite falls back. With the AppID plumbing
   running, Smart App Control's first evaluation of a shipped file can still refuse it
   once (run 48436407464: `pywintypes313.dll`, `win32job.pyd`; seconds later both loaded).
   The runtime's self-check therefore retries a refused module within 14 s and lists it
