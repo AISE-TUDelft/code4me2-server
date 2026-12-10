@@ -20,7 +20,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     rm -rf /var/lib/apt/lists/*
 
 RUN conda create -y -n myenv python=3.10 && conda clean -a -y
-RUN /bin/bash -c "source activate myenv && conda install -y -c conda-forge huggingface_hub[cli] && conda clean -a -y"
+# No conda-forge install into this env: it lets the solver replace the env's
+# interpreter, and since late 2026 it picks GraalPy (no `ssl` module, so every
+# pip step below fails). `huggingface_hub[cli]` comes from requirements.txt.
 
 COPY requirements.txt .
 # On arm64 the default PyPI torch wheel is the CUDA build, which pulls ~4 GB of
