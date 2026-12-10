@@ -54,13 +54,18 @@ def _run(
     windows=False,
     probe=lambda path: None,
     platforms=("darwin", "linux", "win32"),
+    retry_budget_seconds=0.0,
+    sleep=lambda seconds: None,
 ):
+    # No retry by default: these tests are about what a lasting refusal looks like.
     return run_self_check(
         runtime_version="9.9.9",
         supported_platforms=set(platforms),
         import_module=import_module,
         probe=probe,
         windows=windows,
+        retry_budget_seconds=retry_budget_seconds,
+        sleep=sleep,
     )
 
 
@@ -334,6 +339,96 @@ def test_a_block_is_named_even_when_another_module_failed_first():
     assert [f["module"] for f in checks["failures"]] == ["_cffi_backend", "rpds.rpds"]
 
 
+# --------------------------------------------- a refusal that lifts on retry
+
+
+def _blocked(module="win32job", path=r"C:\rt\lib\win32\win32job.pyd"):
+    leaf = module.rpartition(".")[2]
+    return ImportError(
+        f"DLL load failed while importing {leaf}: An Application Control policy has blocked this file.",
+        name=leaf,
+        path=path,
+    )
+
+
+def _flaky(refusals: dict[str, int]):
+    """``refusals[name]`` imports of ``name`` are refused by Application Control, then it loads."""
+    left = dict(refusals)
+
+    def import_module(name):
+        if left.get(name, 0) > 0:
+            left[name] -= 1
+            raise _blocked(name)
+        return _Anything()
+
+    return import_module
+
+
+def test_a_refusal_that_lifts_on_retry_passes_and_is_reported():
+    # Windows chain run 48436407464: Smart App Control refused win32job.pyd at the first
+    # self-check; a new process loaded it seconds later.
+    pauses = []
+    checks, exit_code = _run(
+        _flaky({"win32job": 1}), windows=True, retry_budget_seconds=14.0, sleep=pauses.append
+    )
+
+    assert (exit_code, checks["status"], checks["code"]) == (0, "ok", "ok")
+    assert pauses == [2.0]
+    [retry] = checks["retried"]
+    assert retry["module"] == "win32job"
+    assert retry["code"] == APPLICATION_CONTROL_BLOCKED
+    assert retry["file"] == r"C:\rt\lib\win32\win32job.pyd"
+    assert (retry["loaded_on_retry"], retry["waited_seconds"]) == (True, 2.0)
+    assert "failures" not in checks
+    json.dumps(checks)
+
+
+def test_a_lasting_refusal_still_fails_after_the_retries():
+    pauses = []
+    checks, exit_code = _run(
+        _flaky({"win32job": 99}), windows=True, retry_budget_seconds=14.0, sleep=pauses.append
+    )
+
+    assert (exit_code, checks["status"], checks["code"]) == (1, "failed", APPLICATION_CONTROL_BLOCKED)
+    assert pauses == [2.0, 4.0, 8.0]
+    assert checks["module"] == "win32job"
+    assert checks["failures"][0]["retried_seconds"] == 14.0
+    assert "retried" not in checks
+
+
+def test_the_retries_share_one_budget():
+    pauses = []
+    checks, exit_code = _run(
+        _flaky({"_cffi_backend": 99, "jiter.jiter": 99}),
+        windows=True,
+        retry_budget_seconds=10.0,
+        sleep=pauses.append,
+    )
+
+    assert exit_code == 1
+    assert sum(pauses) == 10.0  # 2 + 4 + 4 (clipped), then nothing left for jiter
+    assert [f["module"] for f in checks["failures"]] == ["_cffi_backend", "jiter.jiter"]
+    assert "retried_seconds" not in checks["failures"][1]
+
+
+def test_no_retry_off_windows_or_for_other_failures():
+    pauses = []
+    _run(_flaky({"jiter.jiter": 1}), windows=False, retry_budget_seconds=14.0, sleep=pauses.append)
+    missing = _fake_imports({"jiter.jiter": ModuleNotFoundError("No module named 'jiter'", name="jiter")})
+    checks, _ = _run(missing, windows=True, retry_budget_seconds=14.0, sleep=pauses.append)
+    assert pauses == []
+    assert checks["code"] == "dependency_missing"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(None, 14.0), ("", 14.0), ("0", 0.0), ("3.5", 3.5), ("-1", 0.0), ("many", 14.0), ("999", 56.0)],
+)
+def test_the_retry_budget_override(raw, expected):
+    environ = {} if raw is None else {self_check.RETRY_BUDGET_ENV_VAR: raw}
+    assert self_check.retry_budget(environ) == expected
+
+
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
@@ -444,7 +539,11 @@ def test_the_cli_reports_a_simulated_block_and_exits_non_zero(tmp_path):
     script.write_text(SIMULATED_BLOCK, encoding="utf-8")
 
     result = subprocess.run(
-        [sys.executable, str(script)], capture_output=True, text=True, timeout=120
+        [sys.executable, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, self_check.RETRY_BUDGET_ENV_VAR: "0"},
     )
 
     assert result.returncode == 1, result.stderr
@@ -482,6 +581,8 @@ def _subprocess_env() -> dict[str, str]:
     env = dict(os.environ)
     source = str(REPOSITORY / "src")
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [source, env.get("PYTHONPATH")]))
+    # The simulated blocks never lift: do not wait for a retry.
+    env[self_check.RETRY_BUDGET_ENV_VAR] = "0"
     return env
 
 

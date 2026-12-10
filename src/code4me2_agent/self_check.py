@@ -20,7 +20,8 @@ import os
 import platform
 import re
 import sys
-from typing import Any, Callable, Iterator
+import time
+from typing import Any, Callable, Iterator, Sequence
 
 #: Win32 errors of a code-integrity refusal: ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
 #: (4551), the ERROR_SYSTEM_INTEGRITY_REPUTATION_* codes Smart App Control uses
@@ -82,6 +83,31 @@ WINDOWS_MODULES = (
 
 ImportModule = Callable[[str], Any]
 LoadProbe = Callable[[str], "int | None"]
+Sleep = Callable[[float], None]
+
+#: Smart App Control asks Microsoft's cloud about a file the first time it loads. On a
+#: Windows 11 runner with Smart App Control on, that first evaluation refused one pywin32
+#: file per run (CodeIntegrity 3092 with PassesSmartlocker=false, then 3077) that a new
+#: process loaded a few seconds later (Windows chain run 48436407464). So a module refused
+#: by Application Control is imported again after these pauses before the refusal counts.
+APPLICATION_CONTROL_RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0)
+#: The most the retries may wait in one self-check, so a lasting block still finishes well
+#: inside the plugin's 60-second Prepare bound on Windows. ``CODE4ME_SELF_CHECK_RETRY_SECONDS``
+#: overrides it (``0`` turns the retry off; the test suite uses that for simulated blocks).
+APPLICATION_CONTROL_RETRY_BUDGET_SECONDS = 14.0
+RETRY_BUDGET_ENV_VAR = "CODE4ME_SELF_CHECK_RETRY_SECONDS"
+
+
+def retry_budget(environ: "dict[str, str] | os._Environ[str]" = os.environ) -> float:
+    """The retry budget in seconds: the default, or a non-negative override from the environment."""
+    raw = environ.get(RETRY_BUDGET_ENV_VAR)
+    if raw is None or not raw.strip():
+        return APPLICATION_CONTROL_RETRY_BUDGET_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return APPLICATION_CONTROL_RETRY_BUDGET_SECONDS
+    return min(max(value, 0.0), APPLICATION_CONTROL_RETRY_BUDGET_SECONDS * 4)
 
 
 def native_modules(*, windows: bool) -> tuple[str, ...]:
@@ -198,6 +224,40 @@ def _dependencies_text(failure: dict[str, Any], exc: BaseException) -> str:
     return f"failed: {failure['module']}"
 
 
+def _import_with_retries(
+    module: str,
+    attributes: tuple[str, ...],
+    import_module: ImportModule,
+    first: dict[str, Any],
+    *,
+    windows: bool,
+    probe: LoadProbe,
+    sleep: Sleep,
+    delays: Sequence[float],
+    budget: list[float],
+) -> "tuple[bool, dict[str, Any], BaseException | None]":
+    """Retry a module Application Control refused, within ``budget[0]`` seconds of pauses.
+
+    Returns ``(loaded, last_failure, last_error)``; ``budget[0]`` is decremented in place.
+    """
+    failure, error = first, None
+    for delay in delays:
+        if budget[0] <= 0:
+            break
+        pause = min(delay, budget[0])
+        sleep(pause)
+        budget[0] -= pause
+        try:
+            _import(module, attributes, import_module)
+        except Exception as exc:  # noqa: BLE001 - a retry failure is reported like the first
+            failure, error = classify_failure(module, exc, windows=windows, probe=probe), exc
+            if failure["code"] != APPLICATION_CONTROL_BLOCKED:
+                break
+            continue
+        return True, failure, None
+    return False, failure, error
+
+
 def run_self_check(
     *,
     runtime_version: str,
@@ -205,9 +265,18 @@ def run_self_check(
     import_module: ImportModule = importlib.import_module,
     probe: LoadProbe = load_error_code,
     windows: bool | None = None,
+    sleep: Sleep = time.sleep,
+    retry_delays: Sequence[float] = APPLICATION_CONTROL_RETRY_DELAYS,
+    retry_budget_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """The self-check document and the process exit code (0 only when it passed)."""
+    """The self-check document and the process exit code (0 only when it passed).
+
+    On Windows a module that Application Control refused is imported again (see
+    ``APPLICATION_CONTROL_RETRY_DELAYS``); one that then loads is listed under
+    ``retried`` and does not fail the check, one that stays refused does.
+    """
     windows = os.name == "nt" if windows is None else windows
+    budget = [retry_budget() if retry_budget_seconds is None else max(retry_budget_seconds, 0.0)]
     checks: dict[str, Any] = {
         "runtime_version": runtime_version,
         "platform": sys.platform,
@@ -221,15 +290,32 @@ def run_self_check(
     # than by the first package that happens to import it.
     imports = [(module, ()) for module in native_modules(windows=windows)] + list(CORE_IMPORTS)
     failures: list[dict[str, Any]] = []
+    retried: list[dict[str, Any]] = []
     first_error: BaseException | None = None
     for module, attributes in imports:
         try:
             _import(module, attributes, import_module)
         except Exception as exc:  # noqa: BLE001 - every failure is reported, none is fatal here
-            failures.append(classify_failure(module, exc, windows=windows, probe=probe))
+            failure = classify_failure(module, exc, windows=windows, probe=probe)
+            if windows and failure["code"] == APPLICATION_CONTROL_BLOCKED:
+                waited_before = budget[0]
+                loaded, last, last_error = _import_with_retries(
+                    module, attributes, import_module, failure, windows=windows, probe=probe,
+                    sleep=sleep, delays=retry_delays, budget=budget,
+                )
+                waited = round(waited_before - budget[0], 1)
+                if loaded:
+                    retried.append({**failure, "loaded_on_retry": True, "waited_seconds": waited})
+                    continue
+                if waited:
+                    last = {**last, "retried_seconds": waited}
+                failure, exc = last, last_error or exc
+            failures.append(failure)
             if first_error is None:
                 first_error = exc
     checks["modules_checked"] = len(imports)
+    if retried:
+        checks["retried"] = retried
 
     if failures and first_error is not None:
         primary = next(
