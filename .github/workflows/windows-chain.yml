@@ -249,6 +249,11 @@ jobs:
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 100
+    # The tracked released-runtime-tag leg tests a PUBLISHED runtime, which this commit cannot
+    # change: on a push or PR (and a dispatch without runtimeTag) its failure is reported by
+    # chain-claims as a warning instead of failing the run. A runtimeTag dispatch (the release
+    # validation) has no such leg: every leg runs the tag and gates.
+    continue-on-error: ${{ matrix.key == 'released' }}
     # Per-leg keys (each leg sets only its own; an empty output is not set), read by chain-claims.
     outputs:
       custom_claim: ${{ matrix.key == 'custom' && steps.verdict.outputs.claim || '' }}
@@ -260,6 +265,9 @@ jobs:
       released_claim: ${{ matrix.key == 'released' && steps.verdict.outputs.claim || '' }}
       released_real_sac: ${{ matrix.key == 'released' && steps.verdict.outputs.real_sac || '' }}
       released_cloud: ${{ matrix.key == 'released' && steps.verdict.outputs.cloud || '' }}
+      custom_passed: ${{ matrix.key == 'custom' && steps.verdict.outputs.passed || '' }}
+      sac_passed: ${{ matrix.key == 'sac' && steps.verdict.outputs.passed || '' }}
+      released_passed: ${{ matrix.key == 'released' && steps.verdict.outputs.passed || '' }}
     defaults:
       run:
         shell: pwsh
@@ -471,7 +479,7 @@ jobs:
         if: ${{ env.CHAIN_SAC == 'true' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_SAC_SINCE%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\sac\events.json"
+        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_SAC_SINCE%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --recovered-from "%CHAIN_REPORT%\sac\prepare.json" --out "%CHAIN_REPORT%\sac\events.json"
       - name: "SAC: negative controls again after the chat (still blocked with 4551)"
         id: sac-confirm
         if: ${{ env.CHAIN_SAC == 'true' }}
@@ -538,7 +546,7 @@ jobs:
         shell: cmd
         env:
           REP_STRICTNESS: ${{ steps.defender.outputs.cloud == 'true' && '--strict' || '--informational' }}
-        run: python code4me2-server\e2e\chain\controls.py events %REP_STRICTNESS% --since "%C4M_APPCONTROL_STARTED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\reputation\events.json"
+        run: python code4me2-server\e2e\chain\controls.py events %REP_STRICTNESS% --since "%C4M_APPCONTROL_STARTED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --recovered-from "%CHAIN_REPORT%\reputation\prepare.json" --out "%CHAIN_REPORT%\reputation\events.json"
       - name: "Reputation: never-imported shipped natives (informational)"
         id: rep-unused
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.rep-enable.outcome == 'success' }}
@@ -584,7 +592,7 @@ jobs:
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_APPCONTROL_PINNED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --out "%CHAIN_REPORT%\pinned\events.json"
+        run: python code4me2-server\e2e\chain\controls.py events --since "%C4M_APPCONTROL_PINNED%" --root "%CHAIN_RUNTIME_ROOT%" --root "%CHAIN_PROXY_ROOT%" --controls "%CHAIN_WORK%" --provenance "%CHAIN_REPORT%\provenance\pe-provenance.json" --recovered-from "%CHAIN_REPORT%\pinned\prepare.json" --out "%CHAIN_REPORT%\pinned\events.json"
       - name: "Pinned wheels: never-imported shipped natives (informational)"
         id: pin-unused
         if: ${{ env.CHAIN_CUSTOM == 'true' && steps.pin.outcome == 'success' }}

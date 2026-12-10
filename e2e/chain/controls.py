@@ -701,6 +701,9 @@ def prepare_lines(result: Dict[str, Any], informational: bool = False) -> List[s
             lines.append(f"    runtime_version {step.get('runtime_version')!r}, the release's {step['expected_version']!r}")
         if step.get("application_control"):
             lines.append("    the self-check reported an Application Control block")
+        for entry in ((step.get("document") or {}).get("retried") or []) if key == "self_check" else []:
+            lines.append(f"    refused once, loaded on the self-check's retry after {entry.get('waited_seconds')} s: "
+                         f"{entry.get('module')} ({entry.get('file')}, winerror {entry.get('winerror')})")
         if not step["ok"]:
             if step.get("over_bound"):
                 reason = (f"took {step.get('seconds')} s, over the plugin's {step['bound_seconds']:.0f} s bound: "
@@ -1124,10 +1127,40 @@ def event_policy(event: Dict[str, Any]) -> str:
     return ""
 
 
+RECOVERED = "shipped-recovered"
+
+
+def recovered_files(prepare_documents: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Shipped files the Prepare self-check saw refused once and then loaded on its retry.
+
+    ``volume_relative(path) -> retry entry``. Smart App Control's first evaluation of a
+    file can refuse it (run 48436407464); the runtime's self-check retries such a module
+    (``APPLICATION_CONTROL_RETRY_DELAYS``) and lists it under ``retried`` when it loaded.
+    """
+    found: Dict[str, Dict[str, Any]] = {}
+    for document in prepare_documents:
+        self_check_document = ((document or {}).get("self_check") or {}).get("document") or {}
+        for entry in self_check_document.get("retried") or []:
+            if isinstance(entry, dict) and entry.get("loaded_on_retry") is True and entry.get("file"):
+                found[ci_events.volume_relative(str(entry["file"]))] = entry
+    return found
+
+
 def judge_events(records: List[Dict[str, Any]], roots: Sequence[str], controls_dir: Optional[str],
-                 provenance_document: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+                 provenance_document: Optional[Dict[str, Any]],
+                 recovered: Optional[Dict[str, Dict[str, Any]]] = None) -> Tuple[List[Dict[str, Any]], List[str]]:
     events = ci_events.classify_all(records, roots, controls_dir)
-    lines = ci_events.summary_lines(events, roots)
+    recovered_lines = []
+    for event in events:
+        entry = (recovered or {}).get(ci_events.volume_relative(event["file"] or ""))
+        if event["id"] == 3077 and event["class"] == ci_events.SHIPPED and entry is not None:
+            # Not a lasting block: the same file loaded on the self-check's retry.
+            event["class"] = RECOVERED
+            event["recovered"] = {"module": entry.get("module"), "waited_seconds": entry.get("waited_seconds")}
+            recovered_lines.append(f"  3077 on a shipped file that the self-check's retry then loaded "
+                                   f"({entry.get('waited_seconds')} s later, module {entry.get('module')}): "
+                                   f"{event['file']}")
+    lines = ci_events.summary_lines(events, roots) + recovered_lines
     for event in events:
         if event["id"] in (3077, 3076):
             policy = event_policy(event)
@@ -1138,13 +1171,13 @@ def judge_events(records: List[Dict[str, Any]], roots: Sequence[str], controls_d
     by_volume = {}
     for entry in (provenance_document or {}).get("files", []):
         by_volume[ci_events.volume_relative(entry["path"])] = entry
-    for event in ci_events.offending(events):
+    for event in ci_events.offending(events) + [event for event in events if event["class"] == RECOVERED]:
         entry = by_volume.get(ci_events.volume_relative(event["file"] or ""))
         if entry:
             event["shipped"] = {"relative": entry["relative"], "sha256": entry["sha256"], "wheel": entry.get("wheel"),
                                 "signature": entry.get("signature_status")}
-            lines.append(f"  3077 shipped {entry['root']}:{entry['relative']} sha256={entry['sha256']} "
-                         f"wheel={entry.get('wheel')}")
+            lines.append(f"  3077 {'(recovered on retry) ' if event['class'] == RECOVERED else ''}shipped "
+                         f"{entry['root']}:{entry['relative']} sha256={entry['sha256']} wheel={entry.get('wheel')}")
     return events, lines
 
 
@@ -1225,6 +1258,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     events.add_argument("--controls", help="directory holding the negative controls (expected blocks)")
     events.add_argument("--provenance", type=Path)
     events.add_argument("--out", type=Path, required=True)
+    events.add_argument("--recovered-from", type=Path, action="append", default=[],
+                        help="a Prepare report (prepare.json): its self-check's recovered retries are not lasting blocks")
     event_strictness = events.add_mutually_exclusive_group()
     event_strictness.add_argument("--informational", action="store_true", help="record, never fail")
     event_strictness.add_argument("--strict", action="store_true", help="fail on a shipped 3077 (the default)")
@@ -1326,8 +1361,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if args.informational else 2
         write_json(args.out.with_name(args.out.stem + ".raw.json"), records)
         roots = [root for root in args.root if root]
-        classified, lines = judge_events(records, roots, args.controls, provenance_document)
-        write_json(args.out, {"since": args.since, "events": classified, "offending": ci_events.offending(classified)})
+        prepare_documents = [json.loads(path.read_text(encoding="utf-8")) for path in args.recovered_from
+                             if path.is_file()]
+        classified, lines = judge_events(records, roots, args.controls, provenance_document,
+                                         recovered_files(prepare_documents))
+        write_json(args.out, {"since": args.since, "events": classified, "offending": ci_events.offending(classified),
+                              "recovered": [event for event in classified if event["class"] == RECOVERED]})
         for line in lines:
             if args.informational:
                 line = line.replace("::error::", "(informational) ")

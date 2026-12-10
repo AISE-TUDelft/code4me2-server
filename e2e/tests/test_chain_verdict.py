@@ -286,6 +286,26 @@ RELEASED_LEG = {"key": "released", "variant": "windows-arm64-sac-released", "os"
                 "runtime_tag": "runtime-v0.0.8-rc.1"}
 
 
+class RecoveredRefusalLinesTest(unittest.TestCase):
+    def test_a_recovered_refusal_is_named_in_prepare_and_event_lines(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            prepare = Path(temporary) / "prepare.json"
+            prepare.write_text(json.dumps({"self_check": {"ok": True, "seconds": 15.1, "bound_seconds": 60.0,
+                                                          "document": {"retried": [
+                                                              {"module": "win32job", "file": r"C:\rt\win32job.pyd",
+                                                               "waited_seconds": 2.0}]}},
+                                           "proxy_preflight": {"ok": True}}), encoding="utf-8")
+            events = Path(temporary) / "events.json"
+            events.write_text(json.dumps({"since": "t", "events": [{"id": 3077}], "offending": [], "recovered": [
+                {"file": "x", "shipped": {"relative": "lib/win32/win32job.pyd", "sha256": "4e5b", "wheel": "pywin32-312"},
+                 "recovered": {"waited_seconds": 2.0}}]}), encoding="utf-8")
+            text = "\n".join(verdict.prepare_lines("real SAC", prepare) + verdict.event_lines("real SAC", events))
+        self.assertIn("refused once at the first evaluation, loaded on the self-check's retry after 2.0 s: `win32job`",
+                      text)
+        self.assertIn("3077 on shipped `lib/win32/win32job.pyd` sha256 `4e5b` wheel `pywin32-312`, refused at its first "
+                      "evaluation and loaded on the self-check's retry 2.0 s later (not a lasting block)", text)
+
+
 class SwitchLinesTest(unittest.TestCase):
     def test_the_switch_summary_shows_engagement_and_diagnostics(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -357,6 +377,20 @@ class ClaimsTest(unittest.TestCase):
         # A dispatch without runtimeTag validates nothing in particular: the fallback only warns.
         self.assertTrue(verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG], fallback),
                                               "workflow_dispatch", "")[0])
+
+    def test_a_failed_released_leg_warns_outside_a_release_validation(self):
+        took_hold = {"custom_claim": "signers-isg-cloud", "custom_passed": "true", "sac_claim": "real-sac",
+                     "sac_real_sac": "true", "sac_passed": "true", "released_claim": "none",
+                     "released_real_sac": "true", "released_passed": "false"}
+        ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG, RELEASED_LEG], took_hold), "push")
+        text = "\n".join(lines)
+        self.assertTrue(ok)
+        self.assertIn("| windows-arm64-sac-released | windows-11-arm | published `runtime-v0.0.8-rc.1` | true | unreported | "
+                      "`none` | false |", text)
+        self.assertIn("(the switch took hold, but a gate of the leg failed: see its summary)", text)
+        self.assertIn("::warning title=Windows chain claims::the published runtime runtime-v0.0.8-rc.1 failed its own "
+                      "gates on windows-arm64-sac-released", text)
+        self.assertNotIn("did not take hold on windows-arm64-sac-released", text)
 
     def test_no_real_sac_on_a_push_is_still_green_with_cloud_reputation(self):
         ok, lines = verdict.claims_report(needs([CUSTOM_LEG, SAC_LEG], {
@@ -481,10 +515,12 @@ class WorkflowWiringTest(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8").replace("\r\n", "\n")
         self.assertEqual(self.steps[self.index("verdict")].get("if"), "${{ always() }}")
         for leg in list(stage.BASE_LEGS) + [stage.RELEASED_LEG]:
-            for output in ("claim", "real_sac", "cloud"):
+            for output in ("claim", "real_sac", "cloud", "passed"):
                 with self.subTest(leg=leg["key"], output=output):
                     self.assertIn(f"      {leg['key']}_{output}: ${{{{ matrix.key == '{leg['key']}' && "
                                   f"steps.verdict.outputs.{output} || '' }}}}", text)
+        # Only the tracked released-runtime leg (a published artifact) may fail without failing the run.
+        self.assertIn("    continue-on-error: ${{ matrix.key == 'released' }}", text)
         claims = text[text.index("\n  chain-claims:\n"):]
         self.assertIn("needs: [resolve, chain-windows, chain-posix]", claims)
         # Runs after failed legs too, but not on a cancelled (superseded) run, where it would only

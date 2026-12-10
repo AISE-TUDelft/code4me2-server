@@ -421,7 +421,12 @@ enforced), or else validly signed. Then:
   registry tree, the policies, the last 10 minutes of CodeIntegrity events) and probes
   with fresh unsigned launcher copies for up to 3 minutes until one is blocked,
   re-applying the switch once and refreshing once more. Those probes never count. Then
-  up to four fresh rounds run (all recorded) until one bites. Real SAC counts only when all three hold: the
+  up to four fresh rounds run (all recorded) until one bites. With the AppID plumbing
+  running, Smart App Control's first evaluation of a shipped file can still refuse it
+  once (run 48436407464: `pywintypes313.dll`, `win32job.pyd`; seconds later both loaded).
+  The runtime's self-check therefore retries a refused module within 14 s and lists it
+  under `retried`; `controls.py events --recovered-from` reports such a 3077 by name,
+  sha256 and wheel but fails only on a file that stayed refused. Real SAC counts only when all three hold: the
   baseline before the switch blocked nothing, the switch was seen active (the 3099
   event or the policy enforced afterwards), and a post-switch round blocked every
   control (`verdict.py decide`, the same rule as the gate). Then the Prepare-time
@@ -495,7 +500,10 @@ or cloud protection stayed off, so a green leg says what it did not prove. The f
 did. Real SAC itself is required only on a release validation, a `workflow_dispatch`
 with `runtimeTag`, for that tag. On a push or pull request a leg whose in-place switch
 did not take hold (including the `released-runtime-tag` leg) is a `::warning::` and a
-summary line, not a failure.
+summary line, not a failure. The `released-runtime-tag` leg tests a published runtime
+this commit cannot change, so outside a release validation it may fail
+(`continue-on-error`); `chain-claims` then warns and its table shows each leg's own
+gate result.
 
 `controls.py sac on|off` and `appcontrol.ps1 enable|pin|disable|defender` change the
 machine's Smart App Control, App Control or Defender state, and refuse to run unless

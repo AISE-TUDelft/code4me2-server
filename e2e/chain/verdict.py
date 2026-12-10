@@ -268,6 +268,10 @@ def prepare_lines(label: str, path: Path) -> List[str]:
         if step.get("failure"):
             line += f"; {step['failure']}"
         lines.append(line)
+        if key == "self_check":
+            for entry in (step.get("document") or {}).get("retried") or []:
+                lines.append(f"    - refused once at the first evaluation, loaded on the self-check's retry after "
+                             f"{entry.get('waited_seconds')} s: `{entry.get('module')}` (`{entry.get('file')}`)")
     return lines
 
 
@@ -335,6 +339,13 @@ def event_lines(label: str, path: Path) -> List[str]:
         shipped = event.get("shipped") or {}
         lines.append(f"  - 3077 on shipped `{shipped.get('relative') or event.get('file')}` sha256 "
                      f"`{shipped.get('sha256')}` wheel `{shipped.get('wheel')}`")
+    for event in document.get("recovered") or []:
+        shipped = event.get("shipped") or {}
+        recovered = event.get("recovered") or {}
+        lines.append(f"  - 3077 on shipped `{shipped.get('relative') or event.get('file')}` sha256 "
+                     f"`{shipped.get('sha256')}` wheel `{shipped.get('wheel')}`, refused at its first evaluation "
+                     f"and loaded on the self-check's retry {recovered.get('waited_seconds')} s later (not a lasting "
+                     "block)")
     return lines
 
 
@@ -534,6 +545,7 @@ def claims_report(needs: Dict[str, Any], event_name: str = "", dispatch_tag: str
             "claim": outputs.get(f"{key}_claim") or "unreported",
             "real_sac": outputs.get(f"{key}_real_sac") or "unreported",
             "cloud": outputs.get(f"{key}_cloud") or "unreported",
+            "passed": outputs.get(f"{key}_passed") or "unreported",
         })
     failures = []
     if not rows:
@@ -543,25 +555,32 @@ def claims_report(needs: Dict[str, Any], event_name: str = "", dispatch_tag: str
                         "with cloud protection on")
     warnings = []
     for tag in sorted({row["runtime_tag"] for row in rows if row["runtime_tag"]}):
-        if not any(row["runtime_tag"] == tag and row["mode"] == "sac" and row["claim"] == REAL_SAC for row in rows):
+        tagged = [row for row in rows if row["runtime_tag"] == tag and row["mode"] == "sac"]
+        if not any(row["claim"] == REAL_SAC for row in tagged):
+            took_hold = any(row["real_sac"] == "true" for row in tagged)
             problem = (f"the published runtime {tag} was tested, but real Smart App Control did not prove it "
-                       "(no real-SAC leg that ran it proved real-sac)")
+                       + ("(the switch took hold, but a gate of the leg failed: see its summary)" if took_hold
+                          else "(the in-place switch did not take hold on the runner)"))
             if validation and tag == dispatch_tag:
                 failures.append(problem + "; a runtimeTag dispatch is a release validation and needs real SAC")
             else:
-                warnings.append(problem + "; the in-place switch did not take hold on the runner, so this "
-                                "push/PR run proves no real-SAC claim for it (dispatch with runtimeTag to validate)")
+                warnings.append(problem + "; this run is not a release validation (dispatch with runtimeTag to "
+                                "validate the release)")
+    for row in rows:
+        if row["key"] == "released" and row["passed"] == "false" and not validation:
+            warnings.append(f"the published runtime {row['runtime_tag']} failed its own gates on {row['variant']} "
+                            "(allowed to fail outside a release validation; see the leg's summary)")
     fell_back = [row["variant"] for row in rows if row["mode"] == "sac" and row["real_sac"] != "true"]
     results = ", ".join(f"{job}={entry.get('result', 'unknown')}" for job, entry in sorted(needs.items())
                         if job != "resolve" and isinstance(entry, dict))
     lines = ["## Windows chain: reputation claims", "",
              f"Job results: {results or 'none'} (each leg gates its own stages).", "",
-             "| leg | runner | runtime | real SAC bit | cloud protection | claim proven |",
-             "| --- | --- | --- | --- | --- | --- |"]
+             "| leg | runner | runtime | real SAC bit | cloud protection | claim proven | leg gates passed |",
+             "| --- | --- | --- | --- | --- | --- | --- |"]
     for row in rows:
         runtime = f"published `{row['runtime_tag']}`" if row["runtime_tag"] else "built from this commit"
         lines.append(f"| {row['variant']} | {row['os']} | {runtime} | {row['real_sac']} | {row['cloud']} | "
-                     f"`{row['claim']}` |")
+                     f"`{row['claim']}` | {row['passed']} |")
     lines.append("")
     for row in rows:
         if row["claim"] in CLAIM_TEXT:

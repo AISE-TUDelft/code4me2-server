@@ -302,6 +302,29 @@ class EventJudgementTest(unittest.TestCase):
         self.assertIn("blocked by policy VerifiedAndReputableDesktop", text)
         self.assertEqual(events[0]["shipped"]["wheel"], "jiter-0.13.0-cp313-cp313-win_amd64.whl")
 
+    def test_a_block_the_self_check_retry_recovered_is_listed_but_not_offending(self):
+        # Run 48436407464: real SAC refused pywintypes313.dll at the first self-check; the next
+        # process loaded it. The runtime's self-check now retries and lists it under ``retried``.
+        dll = RUNTIME + r"\pywintypes313.dll"
+        prepare = {"self_check": {"document": {"status": "ok", "retried": [
+            {"module": "pywintypes", "file": dll, "winerror": 4551, "loaded_on_retry": True, "waited_seconds": 2.0}]}}}
+        records = self.records(
+            rendered_event(3077, "2026-12-10T00:10:57Z", device(dll), device(RUNTIME + r"\code4me2-agent.exe"),
+                           "VerifiedAndReputableDesktop"),
+            rendered_event(3077, "2026-12-10T00:10:58Z", device(RUNTIME + r"\lib\jiter\jiter.cp313-win_amd64.pyd"),
+                           device(RUNTIME + r"\code4me2-agent.exe"), "VerifiedAndReputableDesktop"))
+        recovered = controls.recovered_files([prepare])
+        events, lines = controls.judge_events(records, [RUNTIME, PROXY], r"C:\c4m-appcontrol", self.provenance,
+                                              recovered)
+        self.assertEqual([event["class"] for event in events], [controls.RECOVERED, "shipped"])
+        self.assertEqual([event["file"] for event in controls.ci_events.offending(events)], [device(
+            RUNTIME + r"\lib\jiter\jiter.cp313-win_amd64.pyd")])  # a lasting block still offends
+        text = "\n".join(lines)
+        self.assertIn("the self-check's retry then loaded (2.0 s later, module pywintypes)", text)
+        # Only a retry that loaded counts; a lasting refusal under ``failures`` does not.
+        lasting = {"self_check": {"document": {"retried": [{"file": dll, "loaded_on_retry": False}]}}}
+        self.assertEqual(controls.recovered_files([lasting, {}, None]), {})
+
     def test_controls_only_is_clean(self):
         records = self.records(rendered_event(3077, "2026-12-09T18:00:01Z", device(r"C:\c4m-appcontrol\sac\neg.exe"),
                                               device(r"C:\Windows\System32\cmd.exe")))
