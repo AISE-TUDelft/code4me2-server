@@ -2919,6 +2919,9 @@ class _TurnState:
     pending_continuation_flag: bool = False
     verify_runs: int = 0
     verification_note: str | None = None
+    # The latest answer kept from the user while a runtime check asks the
+    # model to go on; it becomes the final answer if the model then says nothing.
+    held_answer: str | None = None
     reviewed: bool = False
     compaction_failed: bool = False
     # Changes made through IDE tools (MCP refactorings) have no file diff.
@@ -2972,7 +2975,8 @@ _CONTINUE_NOTE = (
 _VERIFY_NUDGE = (
     "[Runtime check, not a message from the user] You changed {files} but ran no command since "
     "your last change. If a test, build or lint command applies, run it now and fix what fails; "
-    "otherwise give your final answer and name the command the user should run."
+    "otherwise give your final answer and name the command the user should run. Your previous "
+    "message was not shown to the user, so the final answer must be complete on its own."
 )
 _VERIFY_FAILED_NOTE = (
     "[Runtime check, not a message from the user] The runtime ran the configured verification "
@@ -3417,6 +3421,22 @@ class OpenAICompatibleReactAdapter:
                 state.empty_retries = 1
                 state.pending_nudge = True
                 continue
+            if state.held_answer:
+                # The model answered, a runtime check asked it to go on, and it
+                # then said nothing: the answer it gave stands.
+                text = state.held_answer
+                if state.verification_note:
+                    text = f"{text}\n\n{state.verification_note}"
+                return self._finish(
+                    memory,
+                    state,
+                    run_id=run_id,
+                    request_id=request_id,
+                    text=text,
+                    stop_reason="end_turn",
+                    iteration=iteration,
+                    emit=True,
+                )
             return self._fail(
                 memory,
                 state,
@@ -3654,6 +3674,9 @@ class OpenAICompatibleReactAdapter:
                     run_id=run_id,
                     request_id=request_id,
                     iteration=state.budget_used,
+                    # The answer after the nudge restates this one: shown, the
+                    # user read the same closing sentence twice.
+                    emit_answer=False,
                     state=state,
                 )
                 return "continue"
@@ -3724,6 +3747,8 @@ class OpenAICompatibleReactAdapter:
             # The model sees its provisional answer; the user never did, so a
             # reopened chat must not replay it.
             provisional["code4me_runtime"] = "provisional"
+            if state is not None:
+                state.held_answer = answer
         memory.append(provisional)
         memory.append({"role": "user", "content": note, "code4me_runtime": kind})
 
