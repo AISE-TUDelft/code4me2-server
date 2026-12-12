@@ -255,6 +255,9 @@ def resolve_open_context_session(
     if policy is None:
         return row
     model = row_to_session(row)
+    # The plugin's quarantine restore after a re-sign-in relies on closed_at being this lazy close
+    # time (not the last heartbeat) plus the late grace; pinned by
+    # test_session_tail_after_relogin_http.py.
     idle = expire_if_idle(model, now, policy=policy, kill_switch_check=kill_switch_check)
     if not idle.accepted or idle.transition is None:
         return row
