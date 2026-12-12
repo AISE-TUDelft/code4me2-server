@@ -56,8 +56,10 @@ _WINDOWS_BATCH_SUFFIXES = (".bat", ".cmd")
 
 # Blocked-command matching (the study's ``commands_denylist``). Mirrors
 # ``blocked_command_in`` in the backend's ``agents/tools.py``, which validates
-# profiles with the same rule; keep the two in step.
-_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+# profiles with the same rule; keep the two in step. A suffix is ignored when names are
+# compared: ``git.exe`` is ``git``, and so is a PowerShell script shim (``npm.ps1`` is
+# ``npm``, which PowerShell runs before ``npm.cmd``).
+_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat", ".com", ".ps1")
 # Shells, launchers and package managers: every word of their arguments is
 # checked too, so ``bash -c "git push"``, ``env git push`` or ``npm x git`` cannot
 # start a blocked ``git``. A package manager's subcommands and aliases that run
@@ -549,16 +551,22 @@ class WorkspaceCommandTools:
                     request_id=request_id,
                     started_at=started_at,
                 )
-        self._check_batch_arguments_or_record_denial(
-            program=executable or shutil.which(command_name) or command_name,
-            command_name=command_name,
-            argv=normalized_argv,
-            cwd=resolved_cwd,
-            tool_call_id=tool_call_id,
-            run_id=run_id,
-            request_id=request_id,
-            started_at=started_at,
-        )
+        # The batch rule sees the file the blocked-command check saw (for the IDE's
+        # terminal, the PATH match of a bare name) and what ``shutil.which`` finds,
+        # which on Windows searches the agent's current directory first: the IDE's
+        # shell may start either, and a refusal never runs anything.
+        candidates = [executable] if executable else [program_file, shutil.which(command_name)]
+        for program in dict.fromkeys(filter(None, candidates)) or [command_name]:
+            self._check_batch_arguments_or_record_denial(
+                program=program,
+                command_name=command_name,
+                argv=normalized_argv,
+                cwd=resolved_cwd,
+                tool_call_id=tool_call_id,
+                run_id=run_id,
+                request_id=request_id,
+                started_at=started_at,
+            )
         if resolve_on_path and executable is None:
             raise CommandNotFoundError(_command_not_found_message(normalized_argv[0]))
         effective_timeout = self._effective_timeout(timeout_seconds)
@@ -706,8 +714,8 @@ class WorkspaceCommandTools:
                 raise
             raise _windows_start_error(argv[0], exc) from None
 
-        stdout_collector = _PipeCollector(process.stdout, self._max_output_bytes)
-        stderr_collector = _PipeCollector(process.stderr, self._max_output_bytes)
+        stdout_collector = _PipeCollector(process.stdout, self._max_output_bytes, program=argv[0])
+        stderr_collector = _PipeCollector(process.stderr, self._max_output_bytes, program=argv[0])
         stdout_collector.start()
         stderr_collector.start()
 
@@ -743,8 +751,15 @@ class WorkspaceCommandTools:
                 break
         stdout_collector.join(timeout=_KILL_GRACE_SECONDS)
         stderr_collector.join(timeout=_KILL_GRACE_SECONDS)
-        stdout_text, stdout_truncated = stdout_collector.render()
-        stderr_text, stderr_truncated = stderr_collector.render()
+        # Output read to its end ends at a character; a killed program's (or one whose
+        # pipe a child still holds open) may stop inside one.
+        ended = not (timed_out or cancelled)
+        stdout_text, stdout_truncated = stdout_collector.render(
+            complete=ended and not stdout_collector.is_alive()
+        )
+        stderr_text, stderr_truncated = stderr_collector.render(
+            complete=ended and not stderr_collector.is_alive()
+        )
         return _LocalExecution(
             stdout=clean_terminal_output(stdout_text),
             stderr=clean_terminal_output(stderr_text),
@@ -1086,10 +1101,14 @@ class _LocalExecution:
 
 
 class _PipeCollector(Thread):
-    """Drain a pipe keeping the first and last bytes within a fixed memory budget."""
+    """Drain a pipe keeping the first and last bytes within a fixed memory budget.
 
-    def __init__(self, pipe: IO[bytes] | None, max_bytes: int) -> None:
+    ``program`` is the argv[0] that writes to the pipe (see ``decode_command_output``).
+    """
+
+    def __init__(self, pipe: IO[bytes] | None, max_bytes: int, *, program: str | None = None) -> None:
         super().__init__(daemon=True)
+        self.program = program
         self._pipe = pipe
         self._max_bytes = max(1, int(max_bytes))
         self._head_limit = max(1, self._max_bytes // 3)
@@ -1141,39 +1160,87 @@ class _PipeCollector(Thread):
             except OSError:
                 pass
 
-    def render(self) -> tuple[str, bool]:
-        with self._lock:
-            return self._render_locked()
+    def render(self, *, complete: bool = True) -> tuple[str, bool]:
+        """The output as text, and whether it was truncated.
 
-    def _render_locked(self) -> tuple[str, bool]:
+        ``complete``: the program ended and its output was read to the end, so the
+        output ends at a character; a killed program's output may end inside one.
+        """
+        with self._lock:
+            return self._render_locked(complete)
+
+    def _render_locked(self, complete: bool) -> tuple[str, bool]:
         tail = bytes(self._tail[-self._tail_limit :]) if self._tail else b""
         if self._total <= self._max_bytes:
-            return decode_command_output(bytes(self._head) + tail), False
+            whole = bytes(self._head) + tail
+            return decode_command_output(whole, cut_end=not complete, program=self.program), False
         dropped = self._total - len(self._head) - len(tail)
         text = (
-            decode_command_output(bytes(self._head))
+            decode_command_output(bytes(self._head), cut_end=True, program=self.program)
             + f"\n[... {dropped} bytes truncated ...]\n"
-            + decode_command_output(tail, cut_start=True)
+            + decode_command_output(
+                tail, cut_start=True, cut_end=not complete, program=self.program
+            )
         )
         return text, True
 
 
-def _is_utf8(data: bytes, *, cut_start: bool = False) -> bool:
-    """Whether ``data`` is UTF-8, allowing a character cut off at its end.
+def _is_utf8(data: bytes, *, cut_start: bool = False, cut_end: bool = False) -> bool:
+    """Whether ``data`` is UTF-8.
 
-    ``cut_start``: ``data`` may also begin inside a character (the tail of
-    truncated output, a streaming window), so up to three leading continuation
-    bytes are skipped. Whole output begins at a character, and there bytes
-    0x80-0xBF are console code-page letters (0x82 is ``é`` in code page 850).
+    ``cut_start``: ``data`` may begin inside a character (the tail of truncated
+    output, a streaming window), so up to three leading continuation bytes are
+    skipped. Whole output begins at a character, and there bytes 0x80-0xBF are
+    console code-page letters (0x82 is ``é`` in code page 850).
+    ``cut_end``: ``data`` may end inside a character (the head of truncated output,
+    a streaming window, a killed program's output), so an unfinished last character
+    is allowed. Output that ended is checked to its end: a last byte 0xC0-0xF4 is an
+    ANSI or OEM letter there (``é`` is 0xE9 in code page 1252), not a cut.
     """
     start = 0
     while cut_start and start < min(len(data), 3) and 0x80 <= data[start] <= 0xBF:
         start += 1
     try:
-        codecs.getincrementaldecoder("utf-8")("strict").decode(data[start:], final=False)
+        codecs.getincrementaldecoder("utf-8")("strict").decode(data[start:], final=not cut_end)
     except UnicodeDecodeError:
         return False
     return True
+
+
+def _code_page_codec(code_page: int, fallback: str) -> str:
+    """Python's codec for a Windows code page number, else ``fallback``."""
+    if code_page:
+        try:
+            return codecs.lookup(f"cp{code_page}").name
+        except LookupError:
+            pass
+    return fallback
+
+
+_LOCALE_IDEFAULTANSICODEPAGE = 0x1004
+_LOCALE_RETURN_NUMBER = 0x20000000
+
+
+def _windows_code_page(which: str) -> int:
+    """A code page number of this Windows host, 0 when unknown (and off Windows).
+
+    ``console``: the console's output code page (``GetConsoleOutputCP``); ``ansi``: the
+    system locale's ANSI code page (``GetACP``); ``user_ansi``: the ANSI code page of the
+    user's regional format (``GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, ...)``).
+    """
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        if which == "user_ansi":
+            # With LOCALE_RETURN_NUMBER the value is a DWORD; the size counts two WCHARs.
+            value = ctypes.c_uint32()
+            flags = _LOCALE_IDEFAULTANSICODEPAGE | _LOCALE_RETURN_NUMBER
+            written = kernel32.GetLocaleInfoEx(None, flags, ctypes.byref(value), 2)
+            return int(value.value) if written else 0
+        return int(kernel32.GetConsoleOutputCP() if which == "console" else kernel32.GetACP())
+    except Exception:  # noqa: BLE001 - unknown: the caller falls back
+        return 0
 
 
 @lru_cache(maxsize=1)
@@ -1184,38 +1251,72 @@ def _windows_console_codec() -> str:
     code page (commands inherit the agent's console), the OEM code page when
     there is no console.
     """
-    try:
-        import ctypes
+    return _code_page_codec(_windows_code_page("console"), "oem")
 
-        code_page = int(ctypes.windll.kernel32.GetConsoleOutputCP())  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001 - fall back to the OEM code page
-        code_page = 0
-    if code_page:
-        try:
-            return codecs.lookup(f"cp{code_page}").name
-        except LookupError:
-            pass
-    return "oem"
+
+@lru_cache(maxsize=1)
+def _windows_ansi_codec() -> str:
+    """The code page a JVM writes piped output in: its ``native.encoding``.
+
+    The JDK (8 to 25) takes it from the user's regional format (the user default
+    locale's LOCALE_IDEFAULTANSICODEPAGE), not from the system locale (``GetACP``,
+    which only ``sun.jnu.encoding`` follows): with an English system locale and a
+    Turkish format it writes Cp1254. A format without an ANSI code page makes the
+    JDK write UTF-8; then, or when the format cannot be read, ``GetACP`` is used.
+    """
+    code_page = _windows_code_page("user_ansi") or _windows_code_page("ansi")
+    return _code_page_codec(code_page, "mbcs")
+
+
+# Windows: launchers of a JVM. Piped, a JVM writes System.out/err in ``stdout.encoding``,
+# which is ``native.encoding`` (an ANSI code page: Cp1252, not the console's 850) unless
+# a console is attached or the build sets it (JDK 19+; JDK 8 to 17 use ``file.encoding``,
+# whose default is the same code page); so do Gradle, Maven, javac and their tests.
+# Compared by ``command_key`` (``gradlew.bat`` is ``gradlew``). Known limit: the batch
+# launchers (gradlew.bat, mvn.cmd, ...) are cmd.exe scripts, whose own messages (``ERROR:
+# JAVA_HOME is set to an invalid directory: C:\Users\Çağrı\...``) are in the console
+# code page; one stream can hold both, and its bytes cannot tell them apart, so such a
+# message's non-ASCII letters may read wrong. The JVM's output is far more common.
+_ANSI_CODE_PAGE_PROGRAMS = frozenset(
+    {
+        "java", "javac", "javaw", "jar", "javadoc", "javap", "jshell", "jdeps", "jlink",
+        "jpackage", "jarsigner", "keytool", "jcmd",
+        "gradle", "gradlew", "mvn", "mvnw", "ant", "sbt", "mill", "jbang",
+        "kotlin", "kotlinc", "kotlinc-jvm", "scala", "scalac", "groovy", "groovyc",
+        "lein", "clj", "clojure",
+    }
+)
 
 
 def decode_command_output(
-    data: bytes, *, windows: bool | None = None, cut_start: bool = False
+    data: bytes,
+    *,
+    windows: bool | None = None,
+    cut_start: bool = False,
+    cut_end: bool = False,
+    program: str | None = None,
 ) -> str:
-    """Text of a command's output: UTF-8, else (Windows) the console code page.
+    """Text of a command's output: UTF-8, else (Windows) the program's code page.
 
     Python children write UTF-8 (``PYTHONIOENCODING``), as do most tools; cmd.exe
     and Windows PowerShell write the console code page (``dir`` of a ``Résumé``
-    folder writes byte 0x82 for each ``é`` in code page 850). Off Windows, and for
-    output that is UTF-8, this is ``data.decode("utf-8", errors="replace")``.
-    ``cut_start`` marks a slice that may begin inside a UTF-8 character.
+    folder writes byte 0x82 for each ``é`` in code page 850), and a JVM program
+    (``program``, the argv[0] that ran, is one of ``_ANSI_CODE_PAGE_PROGRAMS``)
+    the ANSI code page (Gradle's ``ş`` is byte 0xFE in code page 1254). Off Windows,
+    and for output that is UTF-8, this is ``data.decode("utf-8", errors="replace")``.
+    ``cut_start`` and ``cut_end`` mark a slice that may begin or end inside a UTF-8
+    character (see ``_is_utf8``).
     """
     if (
         (os.name == "nt" if windows is None else windows)
         and data
-        and not _is_utf8(data, cut_start=cut_start)
+        and not _is_utf8(data, cut_start=cut_start, cut_end=cut_end)
     ):
+        jvm = program is not None and command_key(program) in _ANSI_CODE_PAGE_PROGRAMS
         try:
-            return data.decode(_windows_console_codec(), errors="replace")
+            return data.decode(
+                _windows_ansi_codec() if jvm else _windows_console_codec(), errors="replace"
+            )
         except LookupError:
             pass
     return data.decode("utf-8", errors="replace")
@@ -1297,7 +1398,8 @@ def _windows_start_error(program: str, error: OSError) -> ToolError:
     return ToolError(
         f"Command could not start: {program} ({error}). On Windows only .exe, .com, .bat "
         "and .cmd files start directly; run other scripts through their interpreter "
-        '(e.g. ["python", "script.py"] or ["powershell", "-File", "script.ps1"]).',
+        '(e.g. ["python", "script.py"] or ["powershell", "-File", "script.ps1"]; Windows '
+        "may have PowerShell scripts disabled).",
         code="command_not_executable",
     )
 
@@ -1322,7 +1424,10 @@ def _deliver_stream(
     for collector in (stdout_collector, stderr_collector):
         recent, cut_start = collector.recent(_STREAM_TAIL_BYTES)
         if recent:
-            parts.append(clean_terminal_output(decode_command_output(recent, cut_start=cut_start)))
+            text = decode_command_output(
+                recent, cut_start=cut_start, cut_end=True, program=collector.program
+            )
+            parts.append(clean_terminal_output(text))
     text = _last_lines("\n".join(part.rstrip("\n") for part in parts), _STREAM_TAIL_LINES)
     if not text.strip():
         return

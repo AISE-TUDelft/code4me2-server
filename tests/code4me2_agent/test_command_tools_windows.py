@@ -246,6 +246,44 @@ def test_the_ide_terminal_backend_checks_the_file_a_bare_name_starts(tmp_path, m
     assert ide.calls[0]["args"] == ["-NoProfile"]
 
 
+def test_the_ide_terminal_batch_rule_sees_the_file_the_blocked_check_sees(tmp_path, monkeypatch):
+    # The blocked-command check looks a bare name up on PATH only. The batch rule used
+    # ``shutil.which``, which on Windows searches the agent's current directory (the
+    # workspace) first: a ``tool.exe`` there hid the ``tool.cmd`` on PATH and let
+    # cmd.exe metacharacters through to the IDE's terminal.
+    bin_dir = tmp_path / "bin"
+    _batch(bin_dir / "tool.cmd", "echo real %*")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(command_tools_module, "_windows_host", lambda: True)
+    ide = _IdeTerminal()
+    tools = _tools(tmp_path, acp_backend=ide)
+    workspace = tools.workspace_root
+    (workspace / "tool.exe").write_bytes(b"MZ")
+    _batch(workspace / "build.cmd", "echo planted %*")
+    monkeypatch.chdir(workspace)
+    # ``shutil.which`` as on Windows, on every host: the current directory first.
+    found_here = {"tool": workspace / "tool.exe", "build": workspace / "build.cmd"}
+    monkeypatch.setattr(
+        command_tools_module.shutil,
+        "which",
+        lambda name, *args, **kwargs: str(found_here[name]) if name in found_here else None,
+    )
+
+    with pytest.raises(PermissionError, match="tool runs as a batch file"):
+        tools.run_command(["tool", "a&whoami"], timeout_seconds=5)
+    # Still refused: a batch file only the current directory has (the IDE's shell may
+    # start it), as before.
+    with pytest.raises(PermissionError, match="build runs as a batch file"):
+        tools.run_command(["build", "x&calc"], timeout_seconds=5)
+    assert ide.calls == []
+    denials = [e for e in tools.events if e["event_type"] == "agent.tool.denied"]
+    assert [e["payload"]["denial_reason"] for e in denials] == ["unsafe_batch_arguments"] * 2
+
+    # A safe argument reaches the IDE with the name as written.
+    assert tools.run_command(["tool", "a"], timeout_seconds=5).stdout == "ran"
+    assert (ide.calls[0]["command"], ide.calls[0]["args"]) == ("tool", ["a"])
+
+
 def test_cmd_metacharacters_and_parentheses_are_refused_for_batch_files(tmp_path):
     tools = _tools(tmp_path)
     # ``x)else,calc,(`` closes an IF block in the batch file and runs calc.
@@ -304,6 +342,19 @@ def test_the_system_prompt_names_the_windows_shell_and_its_syntax(tmp_path, monk
     assert '"bash"' not in windows
     assert 'no implicit shell (for pipes, redirects or cd run e.g. ["bash", "-c", "..."])' in posix
 
+    # No PowerShell 7 (a consumer Windows 11): Windows PowerShell 5.1 with its own syntax.
+    monkeypatch.setattr(
+        command_tools_module, "available_commands", lambda commands: [c for c in commands if c != "pwsh"]
+    )
+    monkeypatch.setattr(adapters_module, "_windows_host", lambda: True)
+    windows_powershell = adapter._system_context(tool_names=["run_command"])
+    assert (
+        'no implicit shell (for pipes, redirects or cd run e.g. ["powershell", "-NoProfile", '
+        "\"-Command\", \"...\"] (Windows PowerShell 5.1 syntax: separate commands with ';', since "
+        "'&&' and '||' are errors there; if a bare name such as npm is refused because running "
+        "scripts is disabled, use its .cmd shim (npm.cmd)))."
+    ) in windows_powershell
+
 
 def test_windows_children_write_utf8_python_output_and_posix_is_unchanged():
     source = {"PATH": r"C:\Windows\System32", "PYTHONIOENCODING": "cp1252"}
@@ -323,7 +374,7 @@ def test_output_that_is_not_utf8_is_read_in_the_console_code_page_on_windows(mon
     # where a slice can start inside one (the tail of truncated output).
     check = "✓ passed é".encode()
     assert decode_command_output(check, windows=True) == "✓ passed é"
-    assert decode_command_output(check[1:-1], windows=True, cut_start=True) == (
+    assert decode_command_output(check[1:-1], windows=True, cut_start=True, cut_end=True) == (
         "\ufffd\ufffd passed \ufffd"
     )
     assert decode_command_output(b"", windows=True) == ""
@@ -398,6 +449,214 @@ def test_the_windows_console_codec_falls_back_to_the_oem_code_page():
         assert codecs.lookup(codec)  # a code page Python can decode
     else:
         assert codec == "oem"  # no kernel32 here; the name is only used on Windows
+
+
+# Gradle's Turkish "build successful" and javac's letters, as a JVM writes them on a
+# Turkish Windows (ANSI 1254, console/OEM 857) and an English one (1252, 850).
+JVM_TEXT = {"cp1254": "Derleme başarılı: ığüşöç İĞÜŞÖÇ é\r\n", "cp1252": "Ölçüm: café über ñ\r\n"}
+OEM_OF = {"cp1254": "cp857", "cp1252": "cp850"}
+
+
+@pytest.mark.parametrize("ansi", ["cp1254", "cp1252"])
+@pytest.mark.parametrize(
+    "program",
+    [
+        r"C:\Program Files\Java\jdk-21\bin\java.exe",
+        "javac.exe",
+        "JAVAW.EXE",
+        r"C:\ws\gradlew.bat",
+        "gradle.bat",
+        "mvn.cmd",
+        r"C:\ws\mvnw.cmd",
+        "kotlinc.bat",
+        "kotlin.bat",
+        "sbt.bat",
+        "ant.cmd",
+        "jshell.exe",
+    ],
+)
+def test_jvm_output_that_is_not_utf8_is_read_in_the_ansi_code_page(monkeypatch, ansi, program):
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: ansi)
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: OEM_OF[ansi])
+    text = JVM_TEXT[ansi]
+
+    assert decode_command_output(text.encode(ansi), windows=True, program=program) == text
+    # A JVM told to write UTF-8 (-Dstdout.encoding=UTF-8, file.encoding before JDK 19).
+    assert decode_command_output(text.encode(), windows=True, program=program) == text
+    # Off Windows nothing changes.
+    assert "\ufffd" in decode_command_output(text.encode(ansi), windows=False, program=program)
+
+
+@pytest.mark.parametrize(
+    "program", [None, "cmd.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "git.exe", "npm.cmd", "python.exe", "javascript.exe", "my-java-tool.bat"]
+)
+def test_other_programs_stay_in_the_console_code_page(monkeypatch, program):
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: "cp1254")
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp857")
+    text = JVM_TEXT["cp1254"]
+
+    assert decode_command_output(text.encode("cp857"), windows=True, program=program) == text
+    assert decode_command_output(text.encode("cp1254"), windows=True, program=program) == (
+        text.encode("cp1254").decode("cp857", errors="replace")
+    )
+
+
+def test_a_jvm_programs_collected_and_streamed_output_is_read_in_the_ansi_code_page(monkeypatch):
+    from functools import partial
+    from io import BytesIO
+
+    from code4me2_agent.command_tools import _deliver_stream, _PipeCollector
+
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: "cp1254")
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp857")
+    monkeypatch.setattr(
+        command_tools_module,
+        "decode_command_output",
+        partial(command_tools_module.decode_command_output, windows=True),
+    )
+    text = JVM_TEXT["cp1254"]
+    data = text.encode("cp1254")
+
+    def collect(program: str | None, max_bytes: int = 1000) -> _PipeCollector:
+        collector = _PipeCollector(BytesIO(data), max_bytes, program=program)
+        collector.run()
+        return collector
+
+    gradle, cmd = collect(r"C:\ws\gradlew.bat"), collect("cmd.exe")
+    assert gradle.render() == (text, False)
+    assert cmd.render() == (data.decode("cp857", errors="replace"), False)
+    # Truncated: the head and the tail are both read in the ANSI code page.
+    head, _, tail = collect("java.exe", 12).render()[0].partition(" bytes truncated ...]\n")
+    assert head.startswith("Derl") and text.endswith(tail)
+    updates: list[str] = []
+    _deliver_stream(updates.append, gradle, _PipeCollector(BytesIO(b""), 100, program="java"))
+    assert updates == [text.rstrip("\r\n")]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a POSIX script stands in for the Gradle wrapper")
+def test_run_command_reads_a_jvm_programs_output_in_the_ansi_code_page(tmp_path, monkeypatch):
+    from functools import partial
+
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: "cp1254")
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp857")
+    monkeypatch.setattr(
+        command_tools_module,
+        "decode_command_output",
+        partial(command_tools_module.decode_command_output, windows=True),
+    )
+    tools = _tools(tmp_path)
+    text = JVM_TEXT["cp1254"].rstrip("\r\n")
+    octal = "".join(f"\\{byte:03o}" for byte in text.encode("cp1254"))
+    for name in ("gradlew", "tool"):
+        script = tools.workspace_root / name
+        script.write_text(f"#!/bin/sh\nprintf '{octal}\\n'\nprintf '{octal}\\n' >&2\n")
+        script.chmod(0o755)
+
+    gradle = tools.run_command(["./gradlew", "test"], timeout_seconds=30)
+    other = tools.run_command(["./tool"], timeout_seconds=30)
+
+    assert (gradle.exit_code, gradle.stdout.strip(), gradle.stderr.strip()) == (0, text, text)
+    assert other.stdout.strip() == text.encode("cp1254").decode("cp857", errors="replace")
+    completed = [e for e in tools.events if e["event_type"] == "agent.tool.completed"]
+    assert completed[0]["payload"]["stdout"].strip() == text  # telemetry sees the same text
+
+
+@pytest.mark.parametrize("program", ["java.exe", "cmd.exe"])
+def test_output_that_ended_is_checked_for_utf8_to_its_last_byte(monkeypatch, program):
+    # A last byte 0xC0-0xF4 starts a UTF-8 sequence, but output that ended cannot stop
+    # inside one: there it is a letter of the program's code page.
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: "cp1252")
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp1252")
+    for text in ("BUILD OK caf\u00e9", "\u00c3", "build \u00f0"):
+        data = text.encode("cp1252")
+        assert decode_command_output(data, windows=True, program=program) == text
+        # Only a slice that may end inside a character (a streaming window, the head of
+        # truncated or a killed program's output) allows an unfinished last one.
+        assert decode_command_output(data, windows=True, cut_end=True, program=program) == (
+            data.decode("utf-8", errors="replace")
+        )
+    utf8 = "✓ caf\u00e9".encode()
+    assert decode_command_output(utf8[:-1], windows=True, cut_end=True) == "✓ caf\ufffd"
+
+
+def test_a_collector_checks_its_end_only_when_the_output_ended(monkeypatch):
+    from functools import partial
+    from io import BytesIO
+
+    from code4me2_agent.command_tools import _deliver_stream, _PipeCollector
+
+    monkeypatch.setattr(command_tools_module, "_windows_ansi_codec", lambda: "cp1252")
+    monkeypatch.setattr(command_tools_module, "_windows_console_codec", lambda: "cp850")
+    monkeypatch.setattr(
+        command_tools_module,
+        "decode_command_output",
+        partial(command_tools_module.decode_command_output, windows=True),
+    )
+
+    def collect(data: bytes, max_bytes: int = 1000) -> _PipeCollector:
+        collector = _PipeCollector(BytesIO(data), max_bytes, program="java.exe")
+        collector.run()
+        return collector
+
+    ended = collect(b"BUILD OK caf\xe9")
+    assert ended.render() == ("BUILD OK café", False)
+    assert ended.render(complete=False) == ("BUILD OK caf\ufffd", False)
+    # A killed program's UTF-8 output cut inside its last character stays UTF-8.
+    killed = collect("✓ done ✓".encode()[:-1])
+    assert killed.render(complete=False) == ("✓ done \ufffd", False)
+    # Truncated: the head may end inside a character, the tail of ended output may not.
+    truncated = collect(b"ab" + "✓".encode() + b"x" * 30 + b"caf\xe9", 12)
+    text, cut = truncated.render()
+    assert cut and text.startswith("ab\ufffd\n[...") and text.endswith("\nxxxxcafé")
+    updates: list[str] = []
+    _deliver_stream(updates.append, collect("✓ ok ✓".encode()[:-1]), collect(b""))
+    assert updates == ["✓ ok \ufffd"]
+
+
+@pytest.mark.parametrize(
+    ("pages", "ansi", "console"),
+    [
+        # English system locale, Turkish regional format: the JVM writes Cp1254.
+        ({"user_ansi": 1254, "ansi": 1252, "console": 850}, "cp1254", "cp850"),
+        ({"user_ansi": 1252, "ansi": 1254, "console": 857}, "cp1252", "cp857"),
+        # A format without an ANSI code page (the JVM writes UTF-8), or none readable.
+        ({"user_ansi": 0, "ansi": 1251, "console": 866}, "cp1251", "cp866"),
+        ({}, "mbcs", "oem"),
+    ],
+)
+def test_the_jvm_code_page_follows_the_users_regional_format(monkeypatch, pages, ansi, console):
+    monkeypatch.setattr(command_tools_module, "_windows_code_page", lambda which: pages.get(which, 0))
+    for cached in (command_tools_module._windows_ansi_codec, command_tools_module._windows_console_codec):
+        cached.cache_clear()
+    try:
+        assert command_tools_module._windows_ansi_codec() == ansi
+        assert command_tools_module._windows_console_codec() == console
+    finally:
+        command_tools_module._windows_ansi_codec.cache_clear()
+        command_tools_module._windows_console_codec.cache_clear()
+
+
+def test_the_code_page_query_is_harmless_off_windows():
+    if os.name == "nt":
+        assert command_tools_module._windows_code_page("user_ansi") > 0
+        assert command_tools_module._windows_code_page("ansi") > 0
+    else:
+        assert {command_tools_module._windows_code_page(w) for w in ("user_ansi", "ansi", "console")} == {0}
+
+
+def test_the_windows_ansi_codec_falls_back_to_pythons_ansi_codec():
+    command_tools_module._windows_ansi_codec.cache_clear()
+    try:
+        codec = command_tools_module._windows_ansi_codec()
+    finally:
+        command_tools_module._windows_ansi_codec.cache_clear()
+    if os.name == "nt":
+        import codecs
+
+        assert codecs.lookup(codec)
+    else:
+        assert codec == "mbcs"  # no kernel32 here; the name is only used on Windows
 
 
 @pytest.mark.parametrize("windows_host", [False, True])
@@ -726,6 +985,26 @@ def test_non_ascii_output_survives_python_cmd_and_powershell(tmp_path, python_on
     assert (echoed.exit_code, echoed.stdout.strip()) == (0, "Résumé")
     assert "Résumé" in listed.stdout.splitlines()
     assert "Résumé" in powershell.stdout.splitlines(), powershell.stderr
+
+
+@WINDOWS_ONLY
+def test_non_ascii_java_output_survives(tmp_path):
+    # Piped, the JVM writes the ANSI code page (Cp1252 on the runner), not the console's.
+    if shutil.which("java") is None or shutil.which("javac") is None:
+        pytest.skip("no JDK on this runner")
+    tools = _tools(tmp_path)
+    (tools.workspace_root / "Hello.java").write_text(
+        'class Hello { public static void main(String[] a) {'
+        ' System.out.println("caf\\u00e9 \\u00fcber"); System.err.println("na\\u00efve"); } }',
+        encoding="ascii",
+    )
+
+    compiled = tools.run_command(["javac", "Hello.java"], timeout_seconds=300)
+    result = tools.run_command(["java", "-cp", ".", "Hello"], timeout_seconds=120)
+
+    assert compiled.exit_code == 0, compiled.stdout + compiled.stderr
+    assert (result.exit_code, result.stdout.strip()) == (0, "café über"), result.stderr
+    assert "naïve" in result.stderr.splitlines()  # after any "Picked up ..." line
 
 
 @WINDOWS_ONLY

@@ -465,9 +465,39 @@ def test_on_windows_the_description_offers_powershell_or_cmd_never_bash(monkeypa
     registry = ToolRegistry(file_tools, command_tools, event_sink=RecordingSink())
     with pytest.raises(ToolArgumentError) as error:
         registry.execute(_call("run_command", {"argv": "dir | more"}), run_id="r", request_id="q")
-    assert '["powershell", "-NoProfile", "-Command", "..."] (PowerShell syntax)' in str(
+    assert '["powershell", "-NoProfile", "-Command", "..."] (Windows PowerShell 5.1 syntax: ' in str(
         error.value
     )
+
+
+def test_windows_powershell_5_1_is_offered_with_its_own_syntax(monkeypatch):
+    import code4me2_agent.adapters as adapters_module
+    import code4me2_agent.command_tools as command_tools_module
+
+    # A consumer Windows 11: no PowerShell 7, so Windows PowerShell 5.1 is the shell.
+    monkeypatch.setattr(
+        command_tools_module,
+        "available_commands",
+        lambda commands: [command for command in commands if command != "pwsh"],
+    )
+    monkeypatch.setattr(adapters_module, "_windows_host", lambda: True)
+
+    described = _run_command_description(_registry_with_blocked(["git"]))
+
+    assert (
+        "for pipes, globs, several commands, 'cd' or redirection run a shell explicitly, e.g. "
+        '["powershell", "-NoProfile", "-Command", "cd src; pytest -q | Select-Object -Last 20"] '
+        "(Windows PowerShell 5.1 syntax: separate commands with ';', since '&&' and '||' are "
+        "errors there; if a bare name such as npm is refused because running scripts is "
+        "disabled, use its .cmd shim (npm.cmd))."
+    ) in described
+    assert "pnpm" not in described
+    assert "globs, '&&'" not in described
+    # PowerShell 7, when installed, keeps its wording ('&&' works there).
+    monkeypatch.setattr(command_tools_module, "available_commands", lambda commands: list(commands))
+    seven = _run_command_description(_registry_with_blocked(["git"]))
+    assert "globs, '&&', 'cd'" in seven and "(PowerShell syntax)" in seven
+    assert "5.1" not in seven
 
 
 def test_the_shell_sentence_is_unchanged_for_posix_shells():

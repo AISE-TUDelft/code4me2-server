@@ -38,6 +38,7 @@ from code4me2_agent.events import (
 from code4me2_agent.file_tools import TextEdit, apply_text_edits, describe_strategy
 from code4me2_agent.hunks import Hunk, RevisionOffer, apply_hunks
 from code4me2_agent.patching import PatchError, parse_patch
+from code4me2_agent.runtime_auth import error_reason, reason_text
 from code4me2_agent.session_state import SessionToolState, normalize_workspace_path
 from code4me2_agent.tls import USER_AGENT
 from code4me2_agent.tool_catalog import (
@@ -158,11 +159,14 @@ class ProviderRequestFailed(RuntimeError):
         status_code: int | None = None,
         attempts: int = 1,
         retryable: bool = False,
+        reason_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.attempts = attempts
         self.retryable = retryable
+        # The error body's short code (``ENROLLMENT_NOT_ACTIVE``, ``quota_exhausted``).
+        self.reason_code = reason_code
 
 
 # Backwards-compatible alias.
@@ -328,6 +332,7 @@ class _ErrorClass:
     status_code: int | None = None
     retry_after: float | None = None
     message: str = ""
+    reason_code: str | None = None
 
 
 def _sleep_interruptible(
@@ -376,6 +381,7 @@ def _call_with_retries(
                     status_code=classified.status_code,
                     attempts=attempt,
                     retryable=classified.retryable,
+                    reason_code=classified.reason_code,
                 ) from exc
             if classified.retry_after is not None:
                 delay = min(max(0.0, classified.retry_after), policy.retry_after_cap)
@@ -388,6 +394,7 @@ def _call_with_retries(
                     status_code=classified.status_code,
                     attempts=attempt,
                     retryable=True,
+                    reason_code=classified.reason_code,
                 ) from exc
             logging.info(
                 "Model request failed (attempt %s/%s, status=%s); retrying in %.2fs",
@@ -422,7 +429,12 @@ def _parse_retry_after(value: object) -> float | None:
     return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
 
 
-def _classify_sdk_error(policy: RetryPolicy) -> Callable[[BaseException], _ErrorClass]:
+def _classify_sdk_error(
+    policy: RetryPolicy, *, secrets: Sequence[str] = ()
+) -> Callable[[BaseException], _ErrorClass]:
+    """Classify an SDK failure; ``secrets`` (the provider key, the backend token) are
+    redacted from the error body's reason, which replaces the raw body in the text."""
+
     def classify(exc: BaseException) -> _ErrorClass:
         if isinstance(exc, APIStatusError):
             status = int(getattr(exc, "status_code", 0) or 0)
@@ -437,14 +449,19 @@ def _classify_sdk_error(policy: RetryPolicy) -> Callable[[BaseException], _Error
             response = getattr(exc, "response", None)
             if response is not None:
                 try:
-                    body = str(response.text)[:500]
+                    body = str(response.text)[:8192]
                 except Exception:  # noqa: BLE001
                     body = ""
+            reason_code, message = error_reason(
+                body.encode("utf-8", errors="replace"), secrets=secrets, text_fallback=True
+            )
+            reason = reason_text(reason_code, message)
             return _ErrorClass(
                 retryable=status in policy.retry_statuses,
                 status_code=status,
                 retry_after=retry_after,
-                message=f"The model request failed with HTTP {status}: {body}".rstrip(": "),
+                message=f"The model request failed with HTTP {status}" + (f": {reason}" if reason else ""),
+                reason_code=reason_code,
             )
         if isinstance(exc, APIConnectionError):
             return _ErrorClass(
@@ -461,14 +478,21 @@ def _classify_managed_error(policy: RetryPolicy) -> Callable[[BaseException], _E
         status = getattr(exc, "status_code", None)
         transient = bool(getattr(exc, "transient", False))
         retryable = transient or (isinstance(status, int) and status in policy.retry_statuses)
+        # The error body's code, already checked (runtime_auth.error_reason); its free text
+        # is only logged. A failure without a status (a refused re-authentication) keeps
+        # the text and classification it had.
+        reason_code = getattr(exc, "reason_code", None)
+        reason_code = reason_code if isinstance(reason_code, str) and status is not None else None
         if status is not None:
-            message = f"The managed model request failed with HTTP {status}."
+            because = f" ({reason_code})" if reason_code else ""
+            message = f"The managed model request failed with HTTP {status}{because}."
         else:
             message = f"The managed model request failed: {exc}"
         return _ErrorClass(
             retryable=retryable,
             status_code=status if isinstance(status, int) else None,
             message=message,
+            reason_code=reason_code,
         )
 
     return classify
@@ -1914,6 +1938,15 @@ _NO_SHELL_SENTENCE = (
     "There is no shell: pipes, globs, '&&', 'cd' and redirection are not available; pass "
     "arguments as separate argv items."
 )
+# ``powershell`` is always Windows PowerShell 5.1 (PowerShell 7 is ``pwsh``): '&&' and '||'
+# are syntax errors there, and its default execution policy on Windows clients
+# (Restricted) refuses a .ps1 shim (npm.ps1), which PowerShell runs before npm.cmd. The
+# blocked-command rule treats both shims as the program (``npm``).
+_WINDOWS_POWERSHELL_SYNTAX = (
+    "Windows PowerShell 5.1 syntax: separate commands with ';', since '&&' and '||' are "
+    "errors there; if a bare name such as npm is refused because running scripts is "
+    "disabled, use its .cmd shim (npm.cmd)"
+)
 
 
 def _windows_host() -> bool:
@@ -1941,7 +1974,8 @@ def _shell_argv_example(shell: str, script: str) -> str:
 
     key = command_key(shell)
     if key in _POWERSHELL_PROGRAMS:
-        return f'["{shell}", "-NoProfile", "-Command", "{script}"] (PowerShell syntax)'
+        syntax = _WINDOWS_POWERSHELL_SYNTAX if key == "powershell" else "PowerShell syntax"
+        return f'["{shell}", "-NoProfile", "-Command", "{script}"] ({syntax})'
     if key == "cmd":
         return f'["{shell}", "/d", "/c", "{script}"] (cmd.exe syntax)'
     return f'["{shell}", "-c", "{script}"]'
@@ -1951,6 +1985,7 @@ def _shell_sentence(shell: str) -> str:
     from code4me2_agent.command_tools import command_key
 
     key = command_key(shell)
+    chaining = "several commands" if key == "powershell" else "'&&'"
     if key in _POWERSHELL_PROGRAMS:
         script = "cd src; pytest -q | Select-Object -Last 20"
     elif key == "cmd":
@@ -1958,8 +1993,8 @@ def _shell_sentence(shell: str) -> str:
     else:
         script = "cd src && pytest -q | tail -20"
     return (
-        "argv is not passed through a shell; for pipes, globs, '&&', 'cd' or redirection run a "
-        f"shell explicitly, e.g. {_shell_argv_example(shell, script)}."
+        f"argv is not passed through a shell; for pipes, globs, {chaining}, 'cd' or redirection "
+        f"run a shell explicitly, e.g. {_shell_argv_example(shell, script)}."
     )
 
 
@@ -2271,7 +2306,7 @@ class OpenAICompatibleProvider:
                 return _call_with_retries(
                     lambda: self._sdk_call(request_payload, cancellation_event),
                     policy=self._retry_policy,
-                    classify=_classify_sdk_error(self._retry_policy),
+                    classify=_classify_sdk_error(self._retry_policy, secrets=self._secrets()),
                     cancellation_event=cancellation_event,
                     before_attempt=_rate_limit_provider_request_from_env,
                 )
@@ -2374,6 +2409,19 @@ class OpenAICompatibleProvider:
                 max_retries=0,
             )
         return self._client_instance
+
+    def _secrets(self) -> list[str]:
+        """The credentials this provider sends: header values and their bearer tokens.
+
+        Never raises: an unsupported ``kind`` fails in the call itself, as it always did.
+        """
+        try:
+            headers = self._headers()
+        except Exception:  # noqa: BLE001 - reported by the call (ProviderRequestFailed)
+            return []
+        values = [value for key, value in headers.items() if key.lower() != "user-agent"]
+        values += [value.split(None, 1)[1] for value in values if len(value.split(None, 1)) == 2]
+        return [value for value in values if len(value) >= 8]
 
     def _headers(self) -> dict[str, str]:
         headers = {"User-Agent": USER_AGENT}
@@ -5062,7 +5110,20 @@ def _model_failure_details(
     return payload, metrics
 
 
+_REFUSED_STATUSES = frozenset({401, 402, 403})
+
+
 def _provider_error_text(exc: ProviderRequestFailed) -> str:
+    status = exc.status_code
+    if status in _REFUSED_STATUSES:
+        # Not authorized, no budget, forbidden: sending it again will not help. Every
+        # other status keeps the wording below (a 400 or 404 may well pass next time).
+        code = getattr(exc, "reason_code", None)
+        return (
+            f"The model service refused this request (HTTP {status}{f': {code}' if code else ''}). "
+            "Nothing further was changed. Sending the message again is unlikely to help; "
+            "please let the research team know."
+        )
     if exc.status_code:
         return (
             f"I couldn't reach the model service (HTTP {exc.status_code} after {exc.attempts} "
@@ -5774,10 +5835,18 @@ def _apply_reasoning_policy(messages: list[dict[str, Any]], *, echo: bool, fill:
 
 
 def _reasoning_rejection(exc: "ProviderRequestFailed") -> str | None:
-    """How a 400 treats reasoning: ``rejected`` (unknown field) or ``required``."""
+    """How a 400 treats reasoning: ``rejected`` (unknown field) or ``required``.
+
+    Read from the provider's raw error body (the SDK error this failure was raised
+    from), which is never logged; the failure's own text carries only a short reason.
+    """
     if exc.status_code != 400:
         return None
     text = str(exc).lower()
+    try:
+        text += " " + str(exc.__cause__.response.text)[:8192].lower()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - no SDK error behind it
+        pass
     if "reasoning" not in text:
         return None
     if "passed back" in text:

@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 # Standard library only at module level: ``--version`` and ``--self-check`` must
@@ -188,10 +189,63 @@ def main(argv: list[str] | None = None) -> None:
 
     import asyncio
 
+    if _windows_host():
+        _load_native_modules()
+
     from code4me2_agent.acp_runtime import run_acp_stdio
 
     config = _managed_config() if args.managed else AgentConfig.from_file(args.config)
     asyncio.run(run_acp_stdio(config))
+
+
+def _windows_host() -> bool:
+    """Whether the agent runs on Windows (a seam for the tests)."""
+    return os.name == "nt"
+
+
+def _load_native_modules() -> None:
+    """Windows: load the native leaves the self-check checks, retrying a refused one.
+
+    Smart App Control may refuse an unsigned ``.pyd`` the first time it sees it and
+    allow it seconds later. The self-check waits for that; a chat start gets the same
+    retries here (``self_check.import_modules``), before the ACP runtime imports these
+    modules. A module still refused then fails the runtime import, as before.
+    """
+    from code4me2_agent.self_check import SLOW_IMPORT_SECONDS, import_modules, native_leaves
+
+    leaves = [(module, ()) for module in native_leaves(windows=True)]
+    started = time.monotonic()
+    outcome = import_modules(leaves, windows=True)
+    elapsed = time.monotonic() - started
+    logger = logging.getLogger(__name__)
+    if elapsed >= SLOW_IMPORT_SECONDS:
+        # Before the ACP ``initialize`` answer: the IDE waits this long for the agent.
+        slow = ", ".join(f"{entry['module']} {entry['seconds']} s" for entry in outcome.slow())
+        logger.info(
+            "Loading the native modules took %.1f s%s.", elapsed, f" ({slow})" if slow else ""
+        )
+    for entry in outcome.retried:
+        logger.warning(
+            "Windows Application Control refused %s at first; it loaded %s s later.",
+            entry["module"],
+            entry["waited_seconds"],
+        )
+    for entry in outcome.reimported:
+        logger.warning(
+            "Loading %s failed at first (%s: %s); it loaded when imported again.",
+            entry["module"],
+            entry["code"],
+            entry["error"],
+        )
+    for failure, _ in outcome.failures:
+        logger.warning(
+            "Could not load %s (%s): %s", failure["module"], failure["code"], failure["error"]
+        )
+    if outcome.not_checked:
+        logger.warning(
+            "Stopped retrying Windows Application Control refusals; not loaded first: %s.",
+            ", ".join(outcome.not_checked),
+        )
 
 
 def _runtime_version() -> str:

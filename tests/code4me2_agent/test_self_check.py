@@ -85,6 +85,17 @@ def _fake_imports(failures: dict[str, BaseException]):
     return import_module
 
 
+def _counting(import_module):
+    """``import_module`` that also counts the imports of each name."""
+    counts: dict[str, int] = {}
+
+    def counted(name):
+        counts[name] = counts.get(name, 0) + 1
+        return import_module(name)
+
+    return counted, counts
+
+
 # ------------------------------------------------------------- real runtime
 
 
@@ -233,6 +244,91 @@ def test_a_localized_dll_load_failure_is_recognised_by_its_win32_code():
     )
     assert probed == [r"C:\rt\lib\pydantic_core\_pydantic_core.pyd"]
     assert dutch in checks["error"]
+
+
+LOCALIZED_REFUSAL = (
+    "DLL load failed while importing jiter: Een toepassingsbeheerbeleid heeft dit bestand geblokkeerd."
+)
+JITER_PYD = r"C:\rt\lib\jiter\jiter.pyd"
+
+
+def _localized_refusals(times: int):
+    """``jiter.jiter`` fails ``times`` times with a localized DLL load error, then loads."""
+    left = [times]
+
+    def import_module(name):
+        if name == "jiter.jiter" and left[0] > 0:
+            left[0] -= 1
+            raise ImportError(LOCALIZED_REFUSAL, name="jiter", path=JITER_PYD)
+        return _Anything()
+
+    return import_module
+
+
+def test_a_localized_refusal_lifted_before_the_probe_is_imported_again():
+    # The text names no code and the probe then loads the file: Smart App Control may
+    # just have allowed it, so the import is tried once more instead of failing for good.
+    flaky, counts = _counting(_localized_refusals(1))
+    probed, pauses = [], []
+
+    def probe(path):
+        probed.append(path)
+        return None  # the file loads now
+
+    checks, exit_code = _run(
+        flaky, windows=True, probe=probe, retry_budget_seconds=14.0, sleep=pauses.append
+    )
+
+    assert (exit_code, checks["status"], checks["code"]) == (0, "ok", "ok")
+    assert counts["jiter.jiter"] == 2 and probed == [JITER_PYD] and pauses == []
+    # Not named as an Application Control refusal, so not under ``retried`` (which the
+    # plugin and the e2e chain read as such), but under ``reimported`` with its own code.
+    assert "retried" not in checks and "failures" not in checks
+    [entry] = checks["reimported"]
+    assert (entry["module"], entry["file"], entry["code"]) == ("jiter.jiter", JITER_PYD, "dependency_failed")
+    assert LOCALIZED_REFUSAL in entry["error"]
+
+
+def test_a_refusal_lifted_before_the_probe_on_a_retry_counts_as_a_refusal():
+    # Refused (English text) at first; on the retry the text is localized and the file
+    # loads when probed: the module loaded after an Application Control refusal.
+    attempts = []
+
+    def import_module(name):
+        if name == "jiter.jiter":
+            attempts.append(name)
+            if len(attempts) == 1:
+                raise _blocked(name, JITER_PYD)
+            if len(attempts) == 2:
+                raise ImportError(LOCALIZED_REFUSAL, name="jiter", path=JITER_PYD)
+        return _Anything()
+
+    pauses = []
+    checks, exit_code = _run(
+        import_module, windows=True, probe=lambda path: None, retry_budget_seconds=14.0, sleep=pauses.append
+    )
+
+    assert (exit_code, pauses, len(attempts)) == (0, [2.0], 3)
+    [retry] = checks["retried"]
+    assert (retry["code"], retry["waited_seconds"]) == (APPLICATION_CONTROL_BLOCKED, 2.0)
+    assert "reimported" not in checks
+
+
+def test_a_localized_failure_is_imported_again_only_once():
+    flaky, counts = _counting(_localized_refusals(99))
+    pauses = []
+
+    checks, exit_code = _run(
+        flaky, windows=True, probe=lambda path: None, retry_budget_seconds=14.0, sleep=pauses.append
+    )
+
+    assert (exit_code, checks["code"], checks["module"]) == (1, "dependency_failed", "jiter.jiter")
+    assert counts["jiter.jiter"] == 2 and pauses == []
+    assert LOCALIZED_REFUSAL in checks["error"]
+    # Off Windows nothing is probed, so nothing is imported again.
+    flaky, counts = _counting(_localized_refusals(1))
+    checks, exit_code = _run(flaky, windows=False, probe=lambda path: None)
+    assert (exit_code, counts["jiter.jiter"]) == (1, 1)
 
 
 def test_the_probe_runs_only_for_windows_dll_load_failures():
@@ -406,9 +502,337 @@ def test_the_retries_share_one_budget():
     )
 
     assert exit_code == 1
-    assert sum(pauses) == 10.0  # 2 + 4 + 4 (clipped), then nothing left for jiter
+    assert pauses == [2.0, 4.0, 4.0]  # 2 + 4 + 4 (clipped) for both modules together
     assert [f["module"] for f in checks["failures"]] == ["_cffi_backend", "jiter.jiter"]
-    assert "retried_seconds" not in checks["failures"][1]
+    assert [f["retried_seconds"] for f in checks["failures"]] == [10.0, 10.0]
+
+
+def test_a_module_refused_after_a_lasting_block_still_gets_its_retries():
+    # One module refused for good must not use up the retries of the next one.
+    flaky, counts = _counting(_flaky({"_cffi_backend": 99, "win32job": 2}))
+    pauses = []
+    checks, exit_code = _run(flaky, windows=True, retry_budget_seconds=14.0, sleep=pauses.append)
+
+    assert (exit_code, checks["code"], checks["module"]) == (1, APPLICATION_CONTROL_BLOCKED, "_cffi_backend")
+    assert pauses == [2.0, 4.0, 8.0]
+    [retry] = checks["retried"]
+    assert (retry["module"], retry["loaded_on_retry"], retry["waited_seconds"]) == ("win32job", True, 6.0)
+    [failure] = checks["failures"]
+    assert (failure["module"], failure["retried_seconds"]) == ("_cffi_backend", 14.0)
+    assert (counts["_cffi_backend"], counts["win32job"]) == (4, 3)
+
+
+def test_a_lasting_block_of_every_native_module_waits_as_long_as_a_block_of_one():
+    # A real machine refused all eight unsigned native files with no cloud verdict:
+    # the self-check must still fail after one round of pauses, not one per module.
+    unsigned = [*THIRD_PARTY_NATIVE_MODULES, "pywintypes", "win32api", "win32job"]
+    flaky, counts = _counting(_flaky({module: 99 for module in unsigned}))
+    pauses = []
+    checks, exit_code = _run(flaky, windows=True, retry_budget_seconds=14.0, sleep=pauses.append)
+
+    assert (exit_code, checks["status"], checks["code"]) == (1, "failed", APPLICATION_CONTROL_BLOCKED)
+    assert pauses == [2.0, 4.0, 8.0]
+    assert checks["module"] == "_cffi_backend" and checks["dependencies"] == "blocked: _cffi_backend"
+    assert [f["module"] for f in checks["failures"]] == unsigned
+    assert {f["retried_seconds"] for f in checks["failures"]} == {14.0}
+    assert {counts[module] for module in unsigned} == {4}
+    assert "retried" not in checks
+    json.dumps(checks)
+
+
+def test_no_retry_round_starts_past_the_deadline():
+    # A refused load that is itself slow (here 12 s each) must not push the check
+    # towards the plugin's 60-second bound.
+    now = [0.0]
+    pauses = []
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        now[0] += seconds
+
+    def import_module(name):
+        if name == "win32job":
+            now[0] += 12.0
+            raise _blocked(name)
+        return _Anything()
+
+    checks, exit_code = run_self_check(
+        runtime_version="9.9.9",
+        supported_platforms={"win32"},
+        import_module=import_module,
+        probe=lambda path: None,
+        windows=True,
+        sleep=sleep,
+        clock=lambda: now[0],
+        retry_budget_seconds=14.0,
+    )
+
+    # Rounds start at 12 s (2 s pause) and 26 s (4 s); at 42 s the third (8 s) would
+    # start past the 40-second deadline, and so would the dependent imports.
+    assert self_check.APPLICATION_CONTROL_RETRY_DEADLINE_SECONDS == 40.0
+    assert pauses == [2.0, 4.0]
+    assert exit_code == 1 and checks["failures"][0]["retried_seconds"] == 6.0
+    assert checks["code"] == APPLICATION_CONTROL_BLOCKED
+    assert checks["not_checked"] == ["mcp.os.win32.utilities"] + [m for m, _ in CORE_IMPORTS]
+
+
+UNSIGNED = [*THIRD_PARTY_NATIVE_MODULES, "pywintypes", "win32api", "win32job"]
+
+
+def _slow_lasting_block(seconds_per_load: float):
+    """Every unsigned file is refused for good; each refused load and each probe takes time."""
+    now = [0.0]
+    pauses: list[float] = []
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        now[0] += seconds
+
+    def import_module(name):
+        if name in UNSIGNED:
+            now[0] += seconds_per_load
+            raise _blocked(name, rf"C:\rt\{name}.pyd")
+        return _Anything()
+
+    def probe(path):
+        now[0] += seconds_per_load
+        return 4551
+
+    checks, exit_code = run_self_check(
+        runtime_version="9.9.9",
+        supported_platforms={"win32"},
+        import_module=import_module,
+        probe=probe,
+        windows=True,
+        sleep=sleep,
+        clock=lambda: now[0],
+        retry_budget_seconds=14.0,
+    )
+    return checks, exit_code, now[0], pauses
+
+
+@pytest.mark.parametrize("seconds_per_load", [0.5, 1.5, 2.5, 4.0, 9.0])
+def test_slow_refused_loads_cannot_push_a_lasting_block_past_the_bound(seconds_per_load):
+    # Each refused import costs a load plus the probe's load. Every import after a refusal
+    # starts before the deadline, so the check ends by the deadline plus one such attempt
+    # (40 s + 2 loads), under the plugin's 60 s even at 9 s per refused load.
+    checks, exit_code, elapsed, pauses = _slow_lasting_block(seconds_per_load)
+    deadline = self_check.APPLICATION_CONTROL_RETRY_DEADLINE_SECONDS
+
+    assert elapsed <= deadline + 2 * seconds_per_load < 60.0
+    assert sum(pauses) <= 14.0
+    assert (exit_code, checks["status"], checks["code"]) == (1, "failed", APPLICATION_CONTROL_BLOCKED)
+    assert checks["module"] == "_cffi_backend"
+    failed = [failure["module"] for failure in checks["failures"]]
+    not_checked = checks.get("not_checked", [])
+    # Every module is accounted for: loaded, failed, or (the rest, in order) not checked.
+    order = [
+        *self_check.native_leaves(windows=True),
+        *self_check.WINDOWS_DEPENDENT_MODULES,
+        *[module for module, _ in CORE_IMPORTS],
+    ]
+    assert not_checked == order[len(order) - len(not_checked) :]
+    assert set(failed) <= set(UNSIGNED) <= set(failed) | set(not_checked)
+    if 8 * 2 * seconds_per_load <= deadline:  # the first pass fits: every refusal is named
+        assert failed == UNSIGNED
+
+
+def test_a_lasting_block_with_slow_loads_still_gets_every_round_that_fits():
+    # 0.25 s per load: 4 s for the first pass and for each round, 30 s in all.
+    checks, exit_code, elapsed, pauses = _slow_lasting_block(0.25)
+
+    assert (pauses, elapsed) == ([2.0, 4.0, 8.0], 30.0)
+    assert [failure["module"] for failure in checks["failures"]] == UNSIGNED
+    assert {failure["retried_seconds"] for failure in checks["failures"]} == {14.0}
+    assert "not_checked" not in checks  # the dependents ran before the deadline
+
+
+def test_a_round_cut_by_the_deadline_keeps_each_last_failure():
+    # 1 s per load, 2 s per refused import: the first pass ends at 16 s, the 2 s round
+    # at 34 s; the 4 s round retries only _cffi_backend (38 to 40 s) and the 8 s round
+    # never starts.
+    checks, exit_code, elapsed, pauses = _slow_lasting_block(1.0)
+
+    assert (pauses, elapsed, exit_code) == ([2.0, 4.0], 40.0, 1)
+    seconds = {failure["module"]: failure["retried_seconds"] for failure in checks["failures"]}
+    assert seconds == {module: 6.0 if module == "_cffi_backend" else 2.0 for module in UNSIGNED}
+    assert checks["not_checked"] == ["mcp.os.win32.utilities"] + [m for m, _ in CORE_IMPORTS]
+
+
+def _timed(seconds: dict[str, float], refusals: dict[str, int] | None = None):
+    """A fake clock, ``import_module`` (each import of a name takes ``seconds[name]``) and ``sleep``."""
+    now = [0.0]
+    left = dict(refusals or {})
+    counts: dict[str, int] = {}
+
+    def import_module(name):
+        counts[name] = counts.get(name, 0) + 1
+        now[0] += seconds.get(name, 0.01)
+        if left.get(name, 0) > 0:
+            left[name] -= 1
+            raise _blocked(name)
+        return _Anything()
+
+    def sleep(pause):
+        now[0] += pause
+
+    return import_module, sleep, (lambda: now[0]), counts
+
+
+def test_a_slow_but_successful_check_passes_and_reports_its_times():
+    # Under Smart App Control a never-seen unsigned file loaded after 10.1 s (the cloud
+    # lookup ran to its limit, then allowed it): a slow success, not a failure.
+    import_module, sleep, clock, counts = _timed(
+        {"cryptography.hazmat.bindings._rust": 10.1, "win32job": 1.0, "openai": 0.9}
+    )
+    checks, exit_code = run_self_check(
+        runtime_version="9.9.9",
+        supported_platforms={sys.platform},
+        import_module=import_module,
+        windows=True,
+        sleep=sleep,
+        clock=clock,
+        retry_budget_seconds=14.0,
+    )
+
+    assert (exit_code, checks["status"], checks["code"], checks["dependencies"]) == (0, "ok", "ok", "ok")
+    assert checks["slow_modules"] == [
+        {"module": "cryptography.hazmat.bindings._rust", "seconds": 10.1},
+        {"module": "win32job", "seconds": 1.0},
+    ]
+    modules = len(native_modules(windows=True)) + len(CORE_IMPORTS)
+    assert checks["elapsed_seconds"] == round(10.1 + 1.0 + 0.9 + (modules - 3) * 0.01, 1)
+    # Nothing is imported twice, and nothing the runtime does not ship is imported.
+    assert set(counts.values()) == {1} and len(counts) == checks["modules_checked"] == modules
+    assert LEGACY_FIELDS <= set(checks) and "failures" not in checks and "retried" not in checks
+    json.dumps(checks)
+
+
+def test_a_retried_modules_time_adds_up_its_attempts_without_the_pauses():
+    import_module, sleep, clock, _ = _timed({"win32job": 0.6}, refusals={"win32job": 2})
+    checks, exit_code = run_self_check(
+        runtime_version="9.9.9",
+        supported_platforms={sys.platform},
+        import_module=import_module,
+        probe=lambda path: 4551,
+        windows=True,
+        sleep=sleep,
+        clock=clock,
+        retry_budget_seconds=14.0,
+    )
+
+    assert exit_code == 0 and checks["retried"][0]["waited_seconds"] == 6.0
+    assert checks["slow_modules"] == [{"module": "win32job", "seconds": 1.8}]  # 3 loads
+    assert checks["elapsed_seconds"] >= 6.0 + 1.8
+
+
+def test_a_quick_check_has_no_slow_modules_but_its_elapsed_time():
+    checks, exit_code = _run(_fake_imports({}))
+
+    assert exit_code == 0 and "slow_modules" not in checks
+    assert isinstance(checks["elapsed_seconds"], float) and 0 <= checks["elapsed_seconds"] < 60
+
+
+def test_dependents_are_imported_once_after_the_leaves_and_never_retried():
+    # A package imported while a native file it needs is refused is left half-initialised,
+    # so mcp.os.win32.utilities and the core imports come after every leaf's retries.
+    seen = []
+    left = {"win32job": 1, "acp": 99}
+
+    def import_module(name):
+        seen.append(name)
+        if left.get(name, 0) > 0:
+            left[name] -= 1
+            raise _blocked(name)
+        return _Anything()
+
+    pauses = []
+    checks, exit_code = _run(import_module, windows=True, retry_budget_seconds=14.0, sleep=pauses.append)
+
+    dependents = [*self_check.WINDOWS_DEPENDENT_MODULES, *[m for m, _ in CORE_IMPORTS]]
+    assert seen == [*self_check.native_leaves(windows=True), "win32job", *dependents]
+    assert pauses == [2.0]
+    assert (exit_code, checks["code"], [f["module"] for f in checks["failures"]]) == (
+        1,
+        APPLICATION_CONTROL_BLOCKED,
+        ["acp"],
+    )
+    assert "retried_seconds" not in checks["failures"][0]
+    assert checks["modules_checked"] == len(native_modules(windows=True)) + len(CORE_IMPORTS)
+
+
+def test_a_failed_import_leaves_no_half_imported_package_behind(tmp_path, monkeypatch):
+    # The package's __init__ imports a submodule, then fails on its native file: without
+    # cleanup the submodule stays in sys.modules and a later import of the package gets
+    # no ``helper`` attribute.
+    package = tmp_path / "c4m_orphans"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "import c4m_orphans.helper\nfrom . import native\n", encoding="utf-8"
+    )
+    (package / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (package / "native.py").write_text(
+        "raise ImportError('DLL load failed while importing native: refused')\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("c4m_orphans", "c4m_orphans.helper", "c4m_orphans.native"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    outcome = self_check.import_modules([("c4m_orphans.native", ())], windows=False)
+
+    assert [failure["module"] for failure, _ in outcome.failures] == ["c4m_orphans.native"]
+    assert not {"c4m_orphans", "c4m_orphans.helper"} & set(sys.modules)
+    (package / "native.py").write_text("VALUE = 2\n", encoding="utf-8")
+    importlib.invalidate_caches()
+    assert self_check.import_modules([("c4m_orphans.native", ())], windows=False).failures == []
+    assert sys.modules["c4m_orphans"].helper.VALUE == 1
+    for name in ("c4m_orphans", "c4m_orphans.helper", "c4m_orphans.native"):
+        sys.modules.pop(name, None)
+
+
+REFUSE_EACH_LEAF = textwrap.dedent(
+    """
+    import importlib.abc, json, sys
+    from code4me2_agent import self_check
+
+    class Block(importlib.abc.MetaPathFinder):
+        name = None
+
+        def find_spec(self, name, path=None, target=None):
+            if name == self.name:
+                raise ImportError("DLL load failed while importing " + name + ": refused", name=name)
+            return None
+
+    block = Block()
+    sys.meta_path.insert(0, block)
+    report = {}
+    for leaf in sys.argv[1:]:
+        block.name = leaf
+        before = set(sys.modules)
+        outcome = self_check.import_modules([(leaf, ())], windows=False)
+        orphans = [
+            name for name in set(sys.modules) - before
+            if any(".".join(name.split(".")[:end]) not in sys.modules for end in range(1, name.count(".") + 1))
+        ]
+        report[leaf] = {"failed": bool(outcome.failures), "orphans": sorted(orphans)}
+    print(json.dumps(report))
+    """
+)
+
+
+def test_a_refused_native_leaf_leaves_no_half_imported_package_behind():
+    # The shipped packages, each refused at its native file in a fresh process.
+    result = subprocess.run(
+        [sys.executable, "-c", REFUSE_EACH_LEAF, *THIRD_PARTY_NATIVE_MODULES],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=_subprocess_env(),
+    )
+
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout.strip().splitlines()[-1])
+    assert report == {leaf: {"failed": True, "orphans": []} for leaf in THIRD_PARTY_NATIVE_MODULES}
 
 
 def test_no_retry_off_windows_or_for_other_failures():

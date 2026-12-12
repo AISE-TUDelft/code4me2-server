@@ -21,6 +21,7 @@ import platform
 import re
 import sys
 import time
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Sequence
 
 #: Win32 errors of a code-integrity refusal: ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION
@@ -80,22 +81,37 @@ WINDOWS_MODULES = (
     "mcp.os.win32.utilities",
     "_overlapped",
 )
+#: The module of ``WINDOWS_MODULES`` that is no native leaf: it imports ``mcp`` (and
+#: through it pydantic). Imported while a native file it needs is refused, such a
+#: package is left half-initialised, so it is imported once, after the leaves.
+WINDOWS_DEPENDENT_MODULES = ("mcp.os.win32.utilities",)
 
 ImportModule = Callable[[str], Any]
 LoadProbe = Callable[[str], "int | None"]
 Sleep = Callable[[float], None]
+Clock = Callable[[], float]
 
 #: Smart App Control asks Microsoft's cloud about a file the first time it loads. On a
 #: Windows 11 runner with Smart App Control on, that first evaluation refused one pywin32
 #: file per run (CodeIntegrity 3092 with PassesSmartlocker=false, then 3077) that a new
-#: process loaded a few seconds later (Windows chain run 48436407464). So a module refused
-#: by Application Control is imported again after these pauses before the refusal counts.
+#: process loaded a few seconds later (Windows chain run 48436407464). So every module
+#: refused by Application Control is imported again after each of these pauses before the
+#: refusal counts. All refused modules share the pauses (see ``import_modules``).
 APPLICATION_CONTROL_RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0, 8.0)
-#: The most the retries may wait in one self-check, so a lasting block still finishes well
-#: inside the plugin's 60-second Prepare bound on Windows. ``CODE4ME_SELF_CHECK_RETRY_SECONDS``
-#: overrides it (``0`` turns the retry off; the test suite uses that for simulated blocks).
+#: The most the retries may wait in one self-check, however many modules are refused, so
+#: a lasting block still finishes well inside the plugin's 60-second Prepare bound on
+#: Windows. ``CODE4ME_SELF_CHECK_RETRY_SECONDS`` overrides it (``0`` turns the retry off;
+#: the test suite uses that for simulated blocks).
 APPLICATION_CONTROL_RETRY_BUDGET_SECONDS = 14.0
 RETRY_BUDGET_ENV_VAR = "CODE4ME_SELF_CHECK_RETRY_SECONDS"
+#: Once this long has passed since the first import while a refusal stands (so the
+#: check fails anyway), no further import starts, and no retry pause may end later.
+#: However slow a refused load is, a self-check with a refusal then ends at most one
+#: import attempt (a refused load and its probe, twice on a re-import) after it.
+APPLICATION_CONTROL_RETRY_DEADLINE_SECONDS = 40.0
+#: An import this slow is reported (``slow_modules``), never failed: Smart App Control's
+#: cloud lookup of a file Windows has not seen ran 10.1 s before it allowed the file.
+SLOW_IMPORT_SECONDS = 1.0
 
 
 def retry_budget(environ: "dict[str, str] | os._Environ[str]" = os.environ) -> float:
@@ -114,6 +130,12 @@ def native_modules(*, windows: bool) -> tuple[str, ...]:
     """Every native (and Windows-only) module the self-check imports."""
     modules = THIRD_PARTY_NATIVE_MODULES + STDLIB_NATIVE_MODULES
     return modules + WINDOWS_MODULES if windows else modules
+
+
+def native_leaves(*, windows: bool) -> tuple[str, ...]:
+    """``native_modules`` without ``WINDOWS_DEPENDENT_MODULES``: the ones retried."""
+    modules = native_modules(windows=windows)
+    return tuple(module for module in modules if module not in WINDOWS_DEPENDENT_MODULES)
 
 
 def load_error_code(path: str) -> int | None:
@@ -184,6 +206,13 @@ def classify_failure(
     module: str, exc: BaseException, *, windows: bool, probe: LoadProbe = load_error_code
 ) -> dict[str, Any]:
     """One failed import: the module, the full error text, the file and a stable code."""
+    return _classify(module, exc, windows=windows, probe=probe)[0]
+
+
+def _classify(
+    module: str, exc: BaseException, *, windows: bool, probe: LoadProbe
+) -> tuple[dict[str, Any], bool]:
+    """``classify_failure``, and whether the file the import failed to load loaded when probed."""
     failure: dict[str, Any] = {"module": module, "error": describe(exc)}
     path = getattr(exc, "path", None) if isinstance(exc, ImportError) else None
     reprobe = bool(path) and "DLL load failed" in str(exc)
@@ -196,8 +225,10 @@ def classify_failure(
         (code for item in _chain(exc) if isinstance(code := getattr(item, "winerror", None), int)),
         None,
     )
+    loadable = False
     if winerror is None and windows and reprobe:
         winerror = probe(str(path))
+        loadable = winerror is None
     if winerror is not None:
         failure["winerror"] = winerror
     if is_application_control_block(exc, winerror):
@@ -206,13 +237,171 @@ def classify_failure(
         failure["code"] = "dependency_missing"
     else:
         failure["code"] = "dependency_failed"
-    return failure
+    return failure, loadable
 
 
 def _import(module: str, attributes: tuple[str, ...], import_module: ImportModule) -> None:
     loaded = import_module(module)
     for attribute in attributes:
         getattr(loaded, attribute)
+
+
+def _forget_orphans(before: "set[str]") -> None:
+    """Drop the modules a failed import added whose package did not survive it.
+
+    A package whose ``__init__`` fails leaves ``sys.modules``, but the submodules it had
+    already imported stay; a later import would build a new package object without them.
+    """
+    for name in set(sys.modules) - before:
+        parts = name.split(".")
+        if any(".".join(parts[:end]) not in sys.modules for end in range(1, len(parts))):
+            sys.modules.pop(name, None)
+
+
+def _attempt(
+    module: str,
+    attributes: tuple[str, ...],
+    import_module: ImportModule,
+    *,
+    windows: bool,
+    probe: LoadProbe,
+) -> "tuple[bool, dict[str, Any] | None, BaseException | None]":
+    """Import ``module`` once: ``(loaded, failure, error)``.
+
+    A DLL load failure the error text does not name as an Application Control refusal,
+    whose file then loads when probed, is imported once more before it counts: on a
+    non-English Windows only the probe recognises a refusal (the system text is
+    localized), and Smart App Control may have allowed the file in between. A module
+    that then loads comes back as ``(True, <its first failure>, None)``.
+    """
+    before = set(sys.modules)
+    try:
+        _import(module, attributes, import_module)
+        return True, None, None
+    except Exception as exc:  # noqa: BLE001 - every failure is reported, none is fatal here
+        _forget_orphans(before)
+        failure, loadable = _classify(module, exc, windows=windows, probe=probe)
+        error: BaseException = exc
+    if loadable and failure["code"] != APPLICATION_CONTROL_BLOCKED:
+        before = set(sys.modules)
+        try:
+            _import(module, attributes, import_module)
+            return True, failure, None
+        except Exception as again:  # noqa: BLE001 - reported like the first failure
+            _forget_orphans(before)
+            failure = classify_failure(module, again, windows=windows, probe=probe)
+            error = again
+    return False, failure, error
+
+
+@dataclass
+class ImportOutcome:
+    """What ``import_modules`` found."""
+
+    #: Each lasting failure with its exception, in import order.
+    failures: list[tuple[dict[str, Any], BaseException]] = field(default_factory=list)
+    #: Modules Application Control refused at first that loaded on a retry: the first
+    #: failure plus ``loaded_on_retry`` and ``waited_seconds``.
+    retried: list[dict[str, Any]] = field(default_factory=list)
+    #: Modules whose first failure was no recognised refusal and that loaded when imported
+    #: again at once (see ``_attempt``): the first failure, with its own ``code``.
+    reimported: list[dict[str, Any]] = field(default_factory=list)
+    #: Modules never tried: the deadline passed while a refusal stood.
+    not_checked: list[str] = field(default_factory=list)
+    #: Seconds spent importing each module tried, over all its attempts (probes included,
+    #: retry pauses not).
+    seconds: dict[str, float] = field(default_factory=dict)
+
+    def slow(self) -> list[dict[str, Any]]:
+        """``{"module", "seconds"}`` of each module that took ``SLOW_IMPORT_SECONDS`` or more."""
+        return [
+            {"module": module, "seconds": round(spent, 1)}
+            for module, spent in self.seconds.items()
+            if spent >= SLOW_IMPORT_SECONDS
+        ]
+
+
+def import_modules(
+    leaves: Sequence[tuple[str, tuple[str, ...]]],
+    *,
+    windows: bool,
+    then: Sequence[tuple[str, tuple[str, ...]]] = (),
+    import_module: ImportModule = importlib.import_module,
+    probe: LoadProbe = load_error_code,
+    sleep: Sleep = time.sleep,
+    clock: Clock = time.monotonic,
+    delays: Sequence[float] = APPLICATION_CONTROL_RETRY_DELAYS,
+    budget_seconds: float | None = None,
+) -> ImportOutcome:
+    """Import the ``(module, attributes)`` of ``leaves``, retrying refusals; then ``then``, once.
+
+    Every leaf is tried once first, so Windows sees each refused file (and asks the
+    cloud about it) at about the same time. On Windows, after each pause of ``delays``
+    (at most ``budget_seconds`` in all, by default ``retry_budget()``), every leaf
+    Application Control still refuses is imported again, in order. The pauses are
+    shared: a leaf refused late gets the same retries as the first, and a lasting block
+    of many leaves waits no longer than a block of one. The modules of ``then`` import
+    leaves (packages such as ``mcp``): each is imported once, after the leaves, so none
+    is half-initialised while a leaf it needs is refused.
+
+    Once ``APPLICATION_CONTROL_RETRY_DEADLINE_SECONDS`` have passed while a refusal
+    stands, nothing more is imported (see ``ImportOutcome.not_checked``).
+    """
+    budget = retry_budget() if budget_seconds is None else max(budget_seconds, 0.0)
+    deadline = clock() + APPLICATION_CONTROL_RETRY_DEADLINE_SECONDS
+    imports = [*leaves, *then]
+    outcome = ImportOutcome()
+    failed: dict[int, tuple[dict[str, Any], BaseException]] = {}
+    first: dict[int, dict[str, Any]] = {}
+    tried: set[int] = set()
+
+    def refused() -> list[int]:
+        blocked = APPLICATION_CONTROL_BLOCKED
+        return [index for index, (failure, _) in failed.items() if failure["code"] == blocked]
+
+    def attempt(index: int, waited: float) -> None:
+        tried.add(index)
+        module, attributes = imports[index]
+        started = clock()
+        loaded, failure, error = _attempt(
+            module, attributes, import_module, windows=windows, probe=probe
+        )
+        outcome.seconds[module] = outcome.seconds.get(module, 0.0) + clock() - started
+        if not loaded:
+            first.setdefault(index, failure)
+            if waited:
+                failure = {**failure, "retried_seconds": round(waited, 1)}
+            failed[index] = (failure, error)
+        elif index in first:
+            del failed[index]
+            outcome.retried.append(
+                {**first[index], "loaded_on_retry": True, "waited_seconds": round(waited, 1)}
+            )
+        elif failure is not None:
+            outcome.reimported.append(failure)
+
+    def run_once(indices: range) -> None:
+        for index in indices:
+            if clock() >= deadline and refused():
+                return
+            attempt(index, 0.0)
+
+    run_once(range(len(leaves)))
+    waited = 0.0
+    for delay in delays:
+        pause = min(delay, budget - waited)
+        if not windows or not refused() or pause <= 0 or clock() + pause > deadline:
+            break
+        sleep(pause)
+        waited += pause
+        for index in refused():
+            if clock() >= deadline:
+                break  # the refusal stands with its last failure
+            attempt(index, waited)
+    run_once(range(len(leaves), len(imports)))
+    outcome.failures = [failed[index] for index in sorted(failed)]
+    outcome.not_checked = [imports[i][0] for i in range(len(imports)) if i not in tried]
+    return outcome
 
 
 def _dependencies_text(failure: dict[str, Any], exc: BaseException) -> str:
@@ -224,40 +413,6 @@ def _dependencies_text(failure: dict[str, Any], exc: BaseException) -> str:
     return f"failed: {failure['module']}"
 
 
-def _import_with_retries(
-    module: str,
-    attributes: tuple[str, ...],
-    import_module: ImportModule,
-    first: dict[str, Any],
-    *,
-    windows: bool,
-    probe: LoadProbe,
-    sleep: Sleep,
-    delays: Sequence[float],
-    budget: list[float],
-) -> "tuple[bool, dict[str, Any], BaseException | None]":
-    """Retry a module Application Control refused, within ``budget[0]`` seconds of pauses.
-
-    Returns ``(loaded, last_failure, last_error)``; ``budget[0]`` is decremented in place.
-    """
-    failure, error = first, None
-    for delay in delays:
-        if budget[0] <= 0:
-            break
-        pause = min(delay, budget[0])
-        sleep(pause)
-        budget[0] -= pause
-        try:
-            _import(module, attributes, import_module)
-        except Exception as exc:  # noqa: BLE001 - a retry failure is reported like the first
-            failure, error = classify_failure(module, exc, windows=windows, probe=probe), exc
-            if failure["code"] != APPLICATION_CONTROL_BLOCKED:
-                break
-            continue
-        return True, failure, None
-    return False, failure, error
-
-
 def run_self_check(
     *,
     runtime_version: str,
@@ -266,17 +421,23 @@ def run_self_check(
     probe: LoadProbe = load_error_code,
     windows: bool | None = None,
     sleep: Sleep = time.sleep,
+    clock: Clock = time.monotonic,
     retry_delays: Sequence[float] = APPLICATION_CONTROL_RETRY_DELAYS,
     retry_budget_seconds: float | None = None,
 ) -> tuple[dict[str, Any], int]:
     """The self-check document and the process exit code (0 only when it passed).
 
-    On Windows a module that Application Control refused is imported again (see
-    ``APPLICATION_CONTROL_RETRY_DELAYS``); one that then loads is listed under
-    ``retried`` and does not fail the check, one that stays refused does.
+    On Windows every native module that Application Control refused is imported again
+    (see ``import_modules``); one that then loads is listed under ``retried`` and does
+    not fail the check, one that stays refused does. Optional lists: ``reimported``
+    (a load failure not named as a refusal that loaded when imported again at once),
+    ``not_checked`` (modules not tried because the deadline passed during a block) and
+    ``slow_modules`` (``{"module", "seconds"}`` of each import that took at least
+    ``SLOW_IMPORT_SECONDS``). ``elapsed_seconds`` is the whole check, without the
+    interpreter's own start.
     """
+    started = clock()
     windows = os.name == "nt" if windows is None else windows
-    budget = [retry_budget() if retry_budget_seconds is None else max(retry_budget_seconds, 0.0)]
     checks: dict[str, Any] = {
         "runtime_version": runtime_version,
         "platform": sys.platform,
@@ -288,40 +449,33 @@ def run_self_check(
     }
     # Native leaves first, so a blocked file is named by its own module rather
     # than by the first package that happens to import it.
-    imports = [(module, ()) for module in native_modules(windows=windows)] + list(CORE_IMPORTS)
-    failures: list[dict[str, Any]] = []
-    retried: list[dict[str, Any]] = []
-    first_error: BaseException | None = None
-    for module, attributes in imports:
-        try:
-            _import(module, attributes, import_module)
-        except Exception as exc:  # noqa: BLE001 - every failure is reported, none is fatal here
-            failure = classify_failure(module, exc, windows=windows, probe=probe)
-            if windows and failure["code"] == APPLICATION_CONTROL_BLOCKED:
-                waited_before = budget[0]
-                loaded, last, last_error = _import_with_retries(
-                    module, attributes, import_module, failure, windows=windows, probe=probe,
-                    sleep=sleep, delays=retry_delays, budget=budget,
-                )
-                waited = round(waited_before - budget[0], 1)
-                if loaded:
-                    retried.append({**failure, "loaded_on_retry": True, "waited_seconds": waited})
-                    continue
-                if waited:
-                    last = {**last, "retried_seconds": waited}
-                failure, exc = last, last_error or exc
-            failures.append(failure)
-            if first_error is None:
-                first_error = exc
-    checks["modules_checked"] = len(imports)
-    if retried:
-        checks["retried"] = retried
+    leaves = native_leaves(windows=windows)
+    dependents = [m for m in native_modules(windows=windows) if m not in leaves]
+    outcome = import_modules(
+        [(module, ()) for module in leaves],
+        windows=windows,
+        then=[(module, ()) for module in dependents] + list(CORE_IMPORTS),
+        import_module=import_module,
+        probe=probe,
+        sleep=sleep,
+        clock=clock,
+        delays=retry_delays,
+        budget_seconds=retry_budget_seconds,
+    )
+    failed = outcome.failures
+    failures = [failure for failure, _ in failed]
+    checks["modules_checked"] = len(leaves) + len(dependents) + len(CORE_IMPORTS)
+    for key in ("retried", "reimported", "not_checked"):
+        if getattr(outcome, key):
+            checks[key] = getattr(outcome, key)
+    if slow := outcome.slow():
+        checks["slow_modules"] = slow
 
-    if failures and first_error is not None:
+    if failed:
         primary = next(
             (item for item in failures if item["code"] == APPLICATION_CONTROL_BLOCKED), failures[0]
         )
-        checks["dependencies"] = _dependencies_text(failures[0], first_error)
+        checks["dependencies"] = _dependencies_text(*failed[0])
         checks["code"] = primary["code"]
         checks.update(
             {
@@ -336,4 +490,5 @@ def run_self_check(
         checks["code"] = "ok" if checks["platform_supported"] else "platform_unsupported"
     ok = checks["platform_supported"] and not failures
     checks["status"] = "ok" if ok else "failed"
+    checks["elapsed_seconds"] = round(clock() - started, 1)
     return checks, 0 if ok else 1
