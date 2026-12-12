@@ -639,7 +639,10 @@ def test_the_jvm_code_page_follows_the_users_regional_format(monkeypatch, pages,
 
 def test_the_code_page_query_is_harmless_off_windows():
     if os.name == "nt":
-        assert command_tools_module._windows_code_page("user_ansi") > 0
+        # 0 is a real answer here: a regional format Windows has no ANSI code page for
+        # (a custom one such as en-NL) reports 0 without an error, and the codec then
+        # falls back to GetACP.
+        assert command_tools_module._windows_code_page("user_ansi") >= 0
         assert command_tools_module._windows_code_page("ansi") > 0
     else:
         assert {command_tools_module._windows_code_page(w) for w in ("user_ansi", "ansi", "console")} == {0}

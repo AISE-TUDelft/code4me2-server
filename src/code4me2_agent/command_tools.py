@@ -1261,8 +1261,10 @@ def _windows_ansi_codec() -> str:
     The JDK (8 to 25) takes it from the user's regional format (the user default
     locale's LOCALE_IDEFAULTANSICODEPAGE), not from the system locale (``GetACP``,
     which only ``sun.jnu.encoding`` follows): with an English system locale and a
-    Turkish format it writes Cp1254. A format without an ANSI code page makes the
-    JDK write UTF-8; then, or when the format cannot be read, ``GetACP`` is used.
+    Turkish format it writes Cp1254. A format Windows reports no ANSI code page for
+    (the query answers 0: a custom format such as en-NL) was seen to leave a JDK 25 on
+    the system's ANSI code page; then, or when the format cannot be read, ``GetACP``
+    is used.
     """
     code_page = _windows_code_page("user_ansi") or _windows_code_page("ansi")
     return _code_page_codec(code_page, "mbcs")
