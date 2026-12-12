@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date
 from email.utils import parsedate_to_datetime
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 from threading import Event, Thread
 from time import perf_counter, sleep, time
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, TypeVar
@@ -38,7 +38,9 @@ from code4me2_agent.events import (
 from code4me2_agent.file_tools import TextEdit, apply_text_edits, describe_strategy
 from code4me2_agent.hunks import Hunk, RevisionOffer, apply_hunks
 from code4me2_agent.patching import PatchError, parse_patch
+from code4me2_agent.runtime_auth import error_reason, reason_text
 from code4me2_agent.session_state import SessionToolState, normalize_workspace_path
+from code4me2_agent.tls import USER_AGENT
 from code4me2_agent.tool_catalog import (
     approval_kind,
     requires_manual_approval,
@@ -49,7 +51,6 @@ from code4me2_agent.tool_errors import (
     ToolError,
     ToolFileNotFoundError,
 )
-from code4me2_agent.tls import USER_AGENT
 
 try:
     import fcntl
@@ -158,11 +159,14 @@ class ProviderRequestFailed(RuntimeError):
         status_code: int | None = None,
         attempts: int = 1,
         retryable: bool = False,
+        reason_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.attempts = attempts
         self.retryable = retryable
+        # The error body's short code (``ENROLLMENT_NOT_ACTIVE``, ``quota_exhausted``).
+        self.reason_code = reason_code
 
 
 # Backwards-compatible alias.
@@ -328,6 +332,7 @@ class _ErrorClass:
     status_code: int | None = None
     retry_after: float | None = None
     message: str = ""
+    reason_code: str | None = None
 
 
 def _sleep_interruptible(
@@ -376,6 +381,7 @@ def _call_with_retries(
                     status_code=classified.status_code,
                     attempts=attempt,
                     retryable=classified.retryable,
+                    reason_code=classified.reason_code,
                 ) from exc
             if classified.retry_after is not None:
                 delay = min(max(0.0, classified.retry_after), policy.retry_after_cap)
@@ -388,6 +394,7 @@ def _call_with_retries(
                     status_code=classified.status_code,
                     attempts=attempt,
                     retryable=True,
+                    reason_code=classified.reason_code,
                 ) from exc
             logging.info(
                 "Model request failed (attempt %s/%s, status=%s); retrying in %.2fs",
@@ -422,7 +429,12 @@ def _parse_retry_after(value: object) -> float | None:
     return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
 
 
-def _classify_sdk_error(policy: RetryPolicy) -> Callable[[BaseException], _ErrorClass]:
+def _classify_sdk_error(
+    policy: RetryPolicy, *, secrets: Sequence[str] = ()
+) -> Callable[[BaseException], _ErrorClass]:
+    """Classify an SDK failure; ``secrets`` (the provider key, the backend token) are
+    redacted from the error body's reason, which replaces the raw body in the text."""
+
     def classify(exc: BaseException) -> _ErrorClass:
         if isinstance(exc, APIStatusError):
             status = int(getattr(exc, "status_code", 0) or 0)
@@ -437,14 +449,19 @@ def _classify_sdk_error(policy: RetryPolicy) -> Callable[[BaseException], _Error
             response = getattr(exc, "response", None)
             if response is not None:
                 try:
-                    body = str(response.text)[:500]
+                    body = str(response.text)[:8192]
                 except Exception:  # noqa: BLE001
                     body = ""
+            reason_code, message = error_reason(
+                body.encode("utf-8", errors="replace"), secrets=secrets, text_fallback=True
+            )
+            reason = reason_text(reason_code, message)
             return _ErrorClass(
                 retryable=status in policy.retry_statuses,
                 status_code=status,
                 retry_after=retry_after,
-                message=f"The model request failed with HTTP {status}: {body}".rstrip(": "),
+                message=f"The model request failed with HTTP {status}" + (f": {reason}" if reason else ""),
+                reason_code=reason_code,
             )
         if isinstance(exc, APIConnectionError):
             return _ErrorClass(
@@ -461,14 +478,21 @@ def _classify_managed_error(policy: RetryPolicy) -> Callable[[BaseException], _E
         status = getattr(exc, "status_code", None)
         transient = bool(getattr(exc, "transient", False))
         retryable = transient or (isinstance(status, int) and status in policy.retry_statuses)
+        # The error body's code, already checked (runtime_auth.error_reason); its free text
+        # is only logged. A failure without a status (a refused re-authentication) keeps
+        # the text and classification it had.
+        reason_code = getattr(exc, "reason_code", None)
+        reason_code = reason_code if isinstance(reason_code, str) and status is not None else None
         if status is not None:
-            message = f"The managed model request failed with HTTP {status}."
+            because = f" ({reason_code})" if reason_code else ""
+            message = f"The managed model request failed with HTTP {status}{because}."
         else:
             message = f"The managed model request failed: {exc}"
         return _ErrorClass(
             retryable=retryable,
             status_code=status if isinstance(status, int) else None,
             message=message,
+            reason_code=reason_code,
         )
 
     return classify
@@ -1819,7 +1843,7 @@ def _require_str_list(
             f"Invalid argument '{field_name}' for {tool}: expected a list of strings, got a single "
             "string. Split the command into separate argv items; argv is not passed through a "
             "shell, so pipes, redirection and globs need a shell program as argv[0] (for example "
-            '["bash", "-c", "..."]).',
+            f"{_shell_argv_example('powershell' if _windows_host() else 'bash', '...')}).",
             field=field_name,
         )
     if not isinstance(value, (list, tuple)) or not value or not all(isinstance(item, str) for item in value):
@@ -1904,29 +1928,73 @@ def _require_plan_entries(arguments: dict[str, Any], tool: str) -> list[PlanEntr
 
 
 _SHELL_PROGRAMS = ("bash", "sh", "zsh")
+# Windows: PowerShell 7, then Windows PowerShell, then cmd.exe. Never ``bash``:
+# System32\bash.exe starts WSL, a different machine with its own files and tools.
+_WINDOWS_SHELL_PROGRAMS = ("pwsh", "powershell", "cmd")
+_POWERSHELL_PROGRAMS = frozenset({"pwsh", "powershell"})
 _SHELL_LIKE_TOOL_NAMES = frozenset({"bash", "sh", "shell", "terminal", "exec", "execute", "execute_command",
                                      "run_shell", "run_terminal_cmd", "cmd", "powershell"})
 _NO_SHELL_SENTENCE = (
     "There is no shell: pipes, globs, '&&', 'cd' and redirection are not available; pass "
     "arguments as separate argv items."
 )
+# ``powershell`` is always Windows PowerShell 5.1 (PowerShell 7 is ``pwsh``): '&&' and '||'
+# are syntax errors there, and its default execution policy on Windows clients
+# (Restricted) refuses a .ps1 shim (npm.ps1), which PowerShell runs before npm.cmd. The
+# blocked-command rule treats both shims as the program (``npm``).
+_WINDOWS_POWERSHELL_SYNTAX = (
+    "Windows PowerShell 5.1 syntax: separate commands with ';', since '&&' and '||' are "
+    "errors there; if a bare name such as npm is refused because running scripts is "
+    "disabled, use its .cmd shim (npm.cmd)"
+)
 
 
-def _usable_shell(blocked: object) -> str | None:
+def _windows_host() -> bool:
+    """Whether commands run on Windows (a seam for tests on other hosts)."""
+    return os.name == "nt"
+
+
+def _usable_shell(blocked: object, *, windows: bool | None = None) -> str | None:
     """The first installed shell the study does not block, else None."""
     if not isinstance(blocked, (set, frozenset, list, tuple)):
         return None
     from code4me2_agent.command_tools import available_commands, command_key
 
+    if windows is None:
+        windows = _windows_host()
+    candidates = _WINDOWS_SHELL_PROGRAMS if windows else _SHELL_PROGRAMS
     keys = {command_key(str(name)) for name in blocked}
-    installed = available_commands([shell for shell in _SHELL_PROGRAMS if shell not in keys])
+    installed = available_commands([shell for shell in candidates if shell not in keys])
     return installed[0] if installed else None
 
 
+def _shell_argv_example(shell: str, script: str) -> str:
+    """``shell`` running ``script``, written as an argv list, plus the syntax it takes."""
+    from code4me2_agent.command_tools import command_key
+
+    key = command_key(shell)
+    if key in _POWERSHELL_PROGRAMS:
+        syntax = _WINDOWS_POWERSHELL_SYNTAX if key == "powershell" else "PowerShell syntax"
+        return f'["{shell}", "-NoProfile", "-Command", "{script}"] ({syntax})'
+    if key == "cmd":
+        return f'["{shell}", "/d", "/c", "{script}"] (cmd.exe syntax)'
+    return f'["{shell}", "-c", "{script}"]'
+
+
 def _shell_sentence(shell: str) -> str:
+    from code4me2_agent.command_tools import command_key
+
+    key = command_key(shell)
+    chaining = "several commands" if key == "powershell" else "'&&'"
+    if key in _POWERSHELL_PROGRAMS:
+        script = "cd src; pytest -q | Select-Object -Last 20"
+    elif key == "cmd":
+        script = "cd src && pytest -q"
+    else:
+        script = "cd src && pytest -q | tail -20"
     return (
-        "argv is not passed through a shell; for pipes, globs, '&&', 'cd' or redirection run a "
-        f'shell explicitly, e.g. ["{shell}", "-c", "cd src && pytest -q | tail -20"].'
+        f"argv is not passed through a shell; for pipes, globs, {chaining}, 'cd' or redirection "
+        f"run a shell explicitly, e.g. {_shell_argv_example(shell, script)}."
     )
 
 
@@ -2238,7 +2306,7 @@ class OpenAICompatibleProvider:
                 return _call_with_retries(
                     lambda: self._sdk_call(request_payload, cancellation_event),
                     policy=self._retry_policy,
-                    classify=_classify_sdk_error(self._retry_policy),
+                    classify=_classify_sdk_error(self._retry_policy, secrets=self._secrets()),
                     cancellation_event=cancellation_event,
                     before_attempt=_rate_limit_provider_request_from_env,
                 )
@@ -2341,6 +2409,19 @@ class OpenAICompatibleProvider:
                 max_retries=0,
             )
         return self._client_instance
+
+    def _secrets(self) -> list[str]:
+        """The credentials this provider sends: header values and their bearer tokens.
+
+        Never raises: an unsupported ``kind`` fails in the call itself, as it always did.
+        """
+        try:
+            headers = self._headers()
+        except Exception:  # noqa: BLE001 - reported by the call (ProviderRequestFailed)
+            return []
+        values = [value for key, value in headers.items() if key.lower() != "user-agent"]
+        values += [value.split(None, 1)[1] for value in values if len(value.split(None, 1)) == 2]
+        return [value for value in values if len(value) >= 8]
 
     def _headers(self) -> dict[str, str]:
         headers = {"User-Agent": USER_AGENT}
@@ -2838,6 +2919,9 @@ class _TurnState:
     pending_continuation_flag: bool = False
     verify_runs: int = 0
     verification_note: str | None = None
+    # The latest answer kept from the user while a runtime check asks the
+    # model to go on; it becomes the final answer if the model then says nothing.
+    held_answer: str | None = None
     reviewed: bool = False
     compaction_failed: bool = False
     # Changes made through IDE tools (MCP refactorings) have no file diff.
@@ -2891,7 +2975,8 @@ _CONTINUE_NOTE = (
 _VERIFY_NUDGE = (
     "[Runtime check, not a message from the user] You changed {files} but ran no command since "
     "your last change. If a test, build or lint command applies, run it now and fix what fails; "
-    "otherwise give your final answer and name the command the user should run."
+    "otherwise give your final answer and name the command the user should run. Your previous "
+    "message was not shown to the user, so the final answer must be complete on its own."
 )
 _VERIFY_FAILED_NOTE = (
     "[Runtime check, not a message from the user] The runtime ran the configured verification "
@@ -3336,6 +3421,22 @@ class OpenAICompatibleReactAdapter:
                 state.empty_retries = 1
                 state.pending_nudge = True
                 continue
+            if state.held_answer:
+                # The model answered, a runtime check asked it to go on, and it
+                # then said nothing: the answer it gave stands.
+                text = state.held_answer
+                if state.verification_note:
+                    text = f"{text}\n\n{state.verification_note}"
+                return self._finish(
+                    memory,
+                    state,
+                    run_id=run_id,
+                    request_id=request_id,
+                    text=text,
+                    stop_reason="end_turn",
+                    iteration=iteration,
+                    emit=True,
+                )
             return self._fail(
                 memory,
                 state,
@@ -3573,6 +3674,9 @@ class OpenAICompatibleReactAdapter:
                     run_id=run_id,
                     request_id=request_id,
                     iteration=state.budget_used,
+                    # The answer after the nudge restates this one: shown, the
+                    # user read the same closing sentence twice.
+                    emit_answer=False,
                     state=state,
                 )
                 return "continue"
@@ -3643,6 +3747,8 @@ class OpenAICompatibleReactAdapter:
             # The model sees its provisional answer; the user never did, so a
             # reopened chat must not replay it.
             provisional["code4me_runtime"] = "provisional"
+            if state is not None:
+                state.held_answer = answer
         memory.append(provisional)
         memory.append({"role": "user", "content": note, "code4me_runtime": kind})
 
@@ -4282,7 +4388,7 @@ class OpenAICompatibleReactAdapter:
             shell = _usable_shell(blocked)
             shell_text = (
                 f"no implicit shell (for pipes, redirects or cd run e.g. "
-                f'["{shell}", "-c", "..."])'
+                f"{_shell_argv_example(shell, '...')})"
                 if shell
                 else "no shell (no pipes, redirects or cd)"
             )
@@ -5029,7 +5135,20 @@ def _model_failure_details(
     return payload, metrics
 
 
+_REFUSED_STATUSES = frozenset({401, 402, 403})
+
+
 def _provider_error_text(exc: ProviderRequestFailed) -> str:
+    status = exc.status_code
+    if status in _REFUSED_STATUSES:
+        # Not authorized, no budget, forbidden: sending it again will not help. Every
+        # other status keeps the wording below (a 400 or 404 may well pass next time).
+        code = getattr(exc, "reason_code", None)
+        return (
+            f"The model service refused this request (HTTP {status}{f': {code}' if code else ''}). "
+            "Nothing further was changed. Sending the message again is unlikely to help; "
+            "please let the research team know."
+        )
     if exc.status_code:
         return (
             f"I couldn't reach the model service (HTTP {exc.status_code} after {exc.attempts} "
@@ -5528,6 +5647,30 @@ _NON_VERIFYING_PROGRAMS = frozenset({
     "chmod", "ln", "cd", "export", "set", "unset",
 })
 _SCRIPT_SEPARATORS = re.compile(r"&&|\|\||[;|\n]")
+# Inspection on Windows: cmd.exe built-ins and PowerShell cmdlets and aliases.
+# Checked inside pwsh/powershell/cmd scripts everywhere, and for any argv on a
+# Windows host (POSIX argv keep the list above alone).
+_WINDOWS_NON_VERIFYING_PROGRAMS = frozenset(
+    """
+    dir type echo cd chdir cls copy move del erase ren rename md mkdir rd rmdir set setlocal
+    endlocal where findstr find more sort tree ver whoami hostname attrib rem pushd popd title
+    xcopy robocopy
+    get-childitem gci ls get-content gc cat get-item gi get-location gl pwd set-location sl
+    push-location pop-location select-string sls select-object select where-object ? sort-object
+    measure-object measure format-table ft format-list fl out-string out-host out-null
+    write-output write write-host test-path resolve-path split-path join-path copy-item cpi
+    move-item mi remove-item ri rm new-item ni rename-item rni get-command gcm compare-object
+    diff get-date clear-host get-unique group-object get-filehash get-acl get-itemproperty
+    """.split()
+)
+_POWERSHELL_COMMAND_FLAG = re.compile(
+    r"^[-/]c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$", re.IGNORECASE
+)
+_CMD_SCRIPT_FLAG = re.compile(r"^/[ck]$", re.IGNORECASE)
+# PowerShell separates like a POSIX shell (``&&``/``||`` since PowerShell 7);
+# in cmd.exe a single ``&`` separates commands too.
+_POWERSHELL_SCRIPT_SEPARATORS = _SCRIPT_SEPARATORS
+_CMD_SCRIPT_SEPARATORS = re.compile(r"&&|\|\||[&|\n]")
 
 
 _INSTALL_SUBCOMMANDS = frozenset({"install", "i", "add", "ci", "uninstall", "remove", "sync", "update"})
@@ -5546,33 +5689,97 @@ def _is_install_command(program: str, args: list[str]) -> bool:
     return False
 
 
-def _is_verification_command(argv: list[object]) -> bool:
+def _is_verification_command(argv: list[object], *, windows_names: bool = False) -> bool:
     """Whether a command run counts as checking the code (verify-on-stop).
 
-    Shell scripts (``bash -c "cd src && pytest -q"``) count when any segment
+    Shell scripts (``bash -c "cd src && pytest -q"``, ``pwsh -Command "cd src;
+    pytest -q"``, ``cmd /d /c "cd src && pytest -q"``) count when any segment
     runs something other than inspection; an unparsable script counts, so the
-    gate never nudges because of our own parsing limits.
+    gate never nudges because of our own parsing limits. ``windows_names``
+    reads program names as Windows paths (words of a PowerShell/cmd script).
     """
     if not argv:
         return False
-    program = PurePath(str(argv[0])).name.lower()
+    windows_names = windows_names or _windows_host()
+    program = (PureWindowsPath if windows_names else PurePath)(str(argv[0])).name.lower()
     if program.endswith((".exe", ".bat", ".cmd")):
         program = program.rsplit(".", 1)[0]
     if program in _SHELL_PROGRAMS and len(argv) >= 3 and str(argv[1]).startswith("-") and "c" in str(argv[1]):
-        script = str(argv[2])
-        for segment in _SCRIPT_SEPARATORS.split(script):
-            try:
-                words = shlex.split(segment)
-            except ValueError:
-                return True
-            while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-                words = words[1:]  # VAR=value prefixes
-            if words and _is_verification_command(words):
-                return True
-        return False
+        return _script_verifies(str(argv[2]), _SCRIPT_SEPARATORS, windows=False)
+    if program in _WINDOWS_SHELL_PROGRAMS:
+        script = _windows_inline_script(program, [str(arg) for arg in argv[1:]])
+        if script is None:
+            return True  # -File, -EncodedCommand, an interactive shell: it runs something
+        separators = _CMD_SCRIPT_SEPARATORS if program == "cmd" else _POWERSHELL_SCRIPT_SEPARATORS
+        return _script_verifies(script, separators, windows=True)
     if _is_install_command(program, [str(arg) for arg in argv[1:]]):
         return False
+    if windows_names and program in _WINDOWS_NON_VERIFYING_PROGRAMS:
+        return False
     return program not in _NON_VERIFYING_PROGRAMS
+
+
+def _windows_inline_script(program: str, args: list[str]) -> str | None:
+    """The inline script of ``pwsh``/``powershell -Command ...`` or ``cmd /c ...``, else None.
+
+    Both shells run the rest of the command line as the script.
+    """
+    flag = _CMD_SCRIPT_FLAG if program == "cmd" else _POWERSHELL_COMMAND_FLAG
+    for index, arg in enumerate(args):
+        if flag.match(arg):
+            return " ".join(args[index + 1 :])
+    return None
+
+
+# ``$r = pytest -q`` runs pytest; ``$env:X = 1`` or ``$n = $list.Count`` only
+# assigns a value. PowerShell reads what follows ``=`` as a command unless it
+# starts like a value: a number, a string, a variable, a type, a script block,
+# a hashtable or an operator.
+_POWERSHELL_ASSIGNMENT = re.compile(r"^\s*\$\S*?\s*(?:[-+*/%]|\?\?)?=(?!=)\s*")
+_POWERSHELL_VALUE_START = re.compile(r"""^(?:[\d"'$\[{@,!-]|\.\d)""")
+
+
+def _powershell_assigned_command(segment: str) -> str | None:
+    """The command a ``$name = ...`` segment runs ('' for a plain value), else None."""
+    match = _POWERSHELL_ASSIGNMENT.match(segment)
+    if match is None:
+        return None
+    value = segment[match.end() :].strip()
+    # A (sub)expression runs what it holds: ``$r = (pytest -q)``, ``$(...)``, ``@(...)``.
+    while value.startswith(("$(", "@(", "(")):
+        value = value[value.index("(") + 1 :]
+        if ")" in value:
+            value = value[: value.rindex(")")]
+        value = value.strip()
+    return "" if _POWERSHELL_VALUE_START.match(value) else value
+
+
+def _script_verifies(script: str, separators: re.Pattern[str], *, windows: bool) -> bool:
+    """Whether any command of a shell ``script`` runs more than inspection."""
+    for segment in separators.split(script):
+        if windows:
+            assigned = _powershell_assigned_command(segment)
+            if assigned is not None:
+                segment = assigned
+        try:
+            # PowerShell and cmd.exe keep backslashes (.\gradlew.bat) literal.
+            words = shlex.split(segment, posix=not windows)
+        except ValueError:
+            return True
+        if windows:
+            words = [word.strip("\"'") for word in words]
+            words = [word for word in words if word]
+            if words and words[0].startswith("$"):
+                continue  # reads a PowerShell variable ($r, $r.Count)
+            while words and words[0].lower() in ("&", "call"):
+                words = words[1:]  # PowerShell's call operator, cmd's ``call``
+            if words and words[0].startswith("@"):
+                words[0] = words[0][1:]  # cmd's echo-off prefix (@echo)
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]  # VAR=value prefixes
+        if words and words[0] and _is_verification_command(words, windows_names=windows):
+            return True
+    return False
 
 
 _MORE_WORK_START = re.compile(
@@ -5653,10 +5860,18 @@ def _apply_reasoning_policy(messages: list[dict[str, Any]], *, echo: bool, fill:
 
 
 def _reasoning_rejection(exc: "ProviderRequestFailed") -> str | None:
-    """How a 400 treats reasoning: ``rejected`` (unknown field) or ``required``."""
+    """How a 400 treats reasoning: ``rejected`` (unknown field) or ``required``.
+
+    Read from the provider's raw error body (the SDK error this failure was raised
+    from), which is never logged; the failure's own text carries only a short reason.
+    """
     if exc.status_code != 400:
         return None
     text = str(exc).lower()
+    try:
+        text += " " + str(exc.__cause__.response.text)[:8192].lower()  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 - no SDK error behind it
+        pass
     if "reasoning" not in text:
         return None
     if "passed back" in text:

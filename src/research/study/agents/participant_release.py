@@ -61,6 +61,127 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+#: Optional file next to the runtime executable listing the arguments that go
+#: before the agent's own (the Windows runtime is a renamed signed python.exe).
+LAUNCH_DESCRIPTOR = "code4me-launch.json"
+
+
+def runtime_launch_command(executable: Path) -> list[str]:
+    """The argv prefix that starts a packaged runtime, as the plugin builds it."""
+    descriptor = executable.parent / LAUNCH_DESCRIPTOR
+    if not descriptor.is_file():
+        return [str(executable)]
+    document = json.loads(descriptor.read_text(encoding="utf-8"))
+    args = document.get("args") if isinstance(document, dict) else None
+    schema_version = document.get("schema_version") if isinstance(document, dict) else None
+    if (
+        not isinstance(document, dict)
+        # The JSON integer 1 only, as the plugin reads it: not true, 1.0 or "1".
+        or type(schema_version) is not int
+        or schema_version != 1
+        or not isinstance(args, list)
+        or not 0 < len(args) <= 16
+        or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in args)
+    ):
+        raise ValueError(f"{descriptor} must declare schema_version 1 and 1-16 non-empty string args")
+    return [str(executable), *args]
+
+
+#: The first plugin that reads :data:`LAUNCH_DESCRIPTOR`. An older plugin starts
+#: the Windows runtime's bare python.exe with ``--self-check`` and fails without
+#: telling the participant to update, so a published descriptor runtime must
+#: declare at least this minimum plugin version.
+DESCRIPTOR_MIN_PLUGIN_VERSION = "0.0.2-rc.1"
+
+
+def plugin_version_floor(value: str):
+    """``value`` as the study server compares plugin versions (a PEP 440 ``Version``).
+
+    It must be a semantic version the server can parse: one it cannot parse
+    blocks every plugin from the study.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if not re.fullmatch(SEMVER, value):
+        raise ValueError(f"--min-plugin-version {value!r} is not a semantic version")
+    try:
+        return Version(value)
+    except InvalidVersion:
+        raise ValueError(
+            f"--min-plugin-version {value!r} is not a version the study server can compare"
+        ) from None
+
+
+def runtime_executable_name(target_platform: str) -> str:
+    """The packaged runtime's executable file name for ``os-arch``."""
+    return "code4me2-agent.exe" if target_platform.startswith("windows") else "code4me2-agent"
+
+
+def windows_assembler_command(python: str, bundle: Path) -> list[str]:
+    """The Windows runtime build: the PSF-signed embeddable Python, never PyInstaller.
+
+    Smart App Control blocks an unsigned PyInstaller executable, so Windows
+    starts the agent through a renamed signed python.exe with the locked wheels
+    left byte-identical. ``build-managed-runtime.yml`` runs the same command.
+    """
+    return [
+        python,
+        "packaging/build_embedded_windows.py",
+        "--output",
+        str(bundle),
+        "--exe-name",
+        "code4me2-agent.exe",
+        "--module",
+        "code4me2_agent",
+        "--requirements",
+        "packaging/requirements-runtime.lock",
+        "--requirements",
+        "packaging/requirements-runtime-windows.txt",
+        "--install",
+        ".",
+        "--keep-on-disk",
+        "code4me2_agent",
+    ]
+
+
+def _last_json_object(text: str) -> dict | None:
+    """The last line of ``text`` that is a JSON object (warnings may come first)."""
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                value = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def run_runtime_self_check(command: Sequence[str], *, timeout: float = 120) -> dict:
+    """Run ``command + --self-check`` and return its JSON; raise with the whole verdict if it failed.
+
+    The verdict (including any ``application_control_blocked`` code and the full
+    import error) goes into the exception, so a CI log shows why, not only that.
+    """
+    import subprocess
+
+    result = subprocess.run(
+        [*command, "--self-check"], capture_output=True, text=True, timeout=timeout
+    )
+    verdict = _last_json_object(result.stdout)
+    if result.returncode != 0 or verdict is None or verdict.get("status") != "ok":
+        detail = (
+            json.dumps(verdict, indent=2) if verdict is not None else result.stdout.strip()[-4000:]
+        )
+        stderr = result.stderr.strip()[-4000:]
+        raise ValueError(
+            f"packaged self-check failed (exit {result.returncode}):\n{detail}"
+            + (f"\nstderr:\n{stderr}" if stderr else "")
+        )
+    return verdict
+
+
 def canonical_platform(value: str) -> str:
     """Normalise ``os-arch`` to the single canonical spelling (``arm64``/``x64``).
 
@@ -363,8 +484,17 @@ def main() -> None:
     merge = commands.add_parser("merge", help="verify and combine native CI artifacts")
     merge.add_argument("--directory", type=Path, required=True)
     merge.add_argument("--output", type=Path, required=True)
+    check = commands.add_parser(
+        "self-check", help="run a built bundle's self-check through its launch descriptor"
+    )
+    check.add_argument("--bundle", type=Path, default=Path("dist/code4me2-agent"))
     args = parser.parse_args()
 
+    if args.command == "self-check":
+        host = canonical_platform(f"{platform.system()}-{platform.machine()}")
+        command = runtime_launch_command((args.bundle / runtime_executable_name(host)).resolve())
+        print(json.dumps(run_runtime_self_check(command), sort_keys=True))
+        return
     if args.command == "merge":
         documents = [json.loads(path.read_text()) for path in sorted(args.directory.glob("native-*.json"))]
         if not documents:
@@ -388,12 +518,41 @@ def main() -> None:
             raise ValueError(f"native tests require {target}, current host is {host}")
         if not re.fullmatch(SEMVER, args.version) or not re.fullmatch(r"[0-9a-f]{40}", args.server_commit):
             raise ValueError("explicit semantic version and full server commit are required")
+        minimum = (
+            plugin_version_floor(args.min_plugin_version) if args.min_plugin_version else None
+        )
         if args.output.exists():
             raise ValueError("use a new output directory for an immutable release")
         if not args.skip_build:
             subprocess.run([sys.executable, "packaging/stamp_runtime_version.py", "--version", args.version], check=True, stdout=sys.stderr)
             subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/code4me2_agent"], check=True, stdout=sys.stderr)
-            subprocess.run([sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "packaging/code4me2-agent.spec"], check=True, stdout=sys.stderr)
+            if target.startswith("windows"):
+                subprocess.run(
+                    windows_assembler_command(sys.executable, args.bundle),
+                    check=True,
+                    stdout=sys.stderr,
+                )
+            else:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "PyInstaller",
+                        "--clean",
+                        "--noconfirm",
+                        "packaging/code4me2-agent.spec",
+                    ],
+                    check=True,
+                    stdout=sys.stderr,
+                )
+        if args.release_base_url and (args.bundle / LAUNCH_DESCRIPTOR).is_file():
+            # Publishing only: CI and chain builds of the same bundle need no minimum.
+            if minimum is None or minimum < plugin_version_floor(DESCRIPTOR_MIN_PLUGIN_VERSION):
+                raise ValueError(
+                    f"a published runtime started through {LAUNCH_DESCRIPTOR} needs "
+                    f"--min-plugin-version {DESCRIPTOR_MIN_PLUGIN_VERSION} or later; "
+                    "older plugins cannot start it"
+                )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="code4me-native-", dir=args.output.parent) as temporary:
             stage = Path(temporary)
@@ -402,17 +561,17 @@ def main() -> None:
             extracted = stage / "runtime"
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(extracted)
-            executable = "code4me2-agent.exe" if target.startswith("windows") else "code4me2-agent"
+            executable = runtime_executable_name(target)
             binary = (extracted / executable).resolve()
             binary.chmod(0o755)
-            version = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            command = runtime_launch_command(binary)
+            version = subprocess.run([*command, "--version"], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
             if version != args.version:
                 raise ValueError("packaged executable version does not match the release")
-            checked = subprocess.run([str(binary), "--self-check"], check=True, capture_output=True, text=True, timeout=60)
-            if json.loads(checked.stdout).get("status") != "ok":
-                raise ValueError("packaged self-check failed")
+            verdict = run_runtime_self_check(command)
+            print(f"packaged self-check: {json.dumps(verdict, sort_keys=True)}", file=sys.stderr)
             request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "code4me-release-test", "version": "1"}}}) + "\n"
-            process = subprocess.Popen([str(binary), "--managed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=extracted)
+            process = subprocess.Popen([*command, "--managed"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=extracted)
             try:
                 stdout, stderr = process.communicate(request, timeout=60)
             except subprocess.TimeoutExpired:

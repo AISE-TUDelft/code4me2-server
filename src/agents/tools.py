@@ -203,8 +203,9 @@ def is_bare_command_name(value: Any) -> bool:
 # ``code4me2_agent/command_tools.py``, which enforces it in the runtime; keep
 # the two in step.
 
-#: Launcher suffixes ignored when names are compared (``git.exe`` is ``git``).
-_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+#: Launcher suffixes ignored when names are compared (``git.exe`` is ``git``, and the
+#: PowerShell script shim ``npm.ps1`` is ``npm``).
+_LAUNCHER_SUFFIXES = (".exe", ".cmd", ".bat", ".com", ".ps1")
 #: Shells, launchers and package managers: every word of their arguments is
 #: checked too, so ``bash -c "git push"``, ``env git push`` or ``npm x git`` cannot
 #: start a blocked ``git``. A package manager's subcommands and aliases that run

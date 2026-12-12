@@ -1,0 +1,4 @@
+# The vendored App Control template is SHA-256 pinned (appcontrol.ps1 `enable`).
+# Windows runners check out with core.autocrlf=true; never convert its line endings.
+*.xml -text
+*.sha256 -text

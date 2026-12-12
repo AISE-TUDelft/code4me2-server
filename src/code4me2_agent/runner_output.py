@@ -132,9 +132,13 @@ def _unittest(text: str) -> RunnerSummary | None:
     summary.errors = _count(r"errors=(\d+)", details) or 0
     summary.skipped = _count(r"skipped=(\d+)", details)
     summary.passed = max(0, total - summary.failed - summary.errors - (summary.skipped or 0))
-    summary.summary_line = f"Ran {total} tests: {result[-1][0] if result else 'unknown'} {details}".strip()
+    summary.summary_line = (
+        f"Ran {total} tests: {result[-1][0] if result else 'unknown'} {details}".strip()
+    )
     for _kind, method, where in _UNITTEST_FAIL_RE.findall(text):
-        _add_failure(summary, f"{where}.{method}" if where and method not in where else where or method)
+        _add_failure(
+            summary, f"{where}.{method}" if where and method not in where else where or method
+        )
     return summary
 
 
@@ -190,7 +194,11 @@ def _maven(text: str) -> RunnerSummary | None:
         errors=errors,
         skipped=skipped or None,
     )
-    section = re.search(r"^\[ERROR\] (?:Failures|Errors):\s*$(.*?)^\[(?:INFO|ERROR)\] *$", text, re.MULTILINE | re.DOTALL)
+    section = re.search(
+        r"^\[ERROR\] (?:Failures|Errors):\s*$(.*?)^\[(?:INFO|ERROR)\] *$",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
     if section:
         for name, message in _MAVEN_FAIL_RE.findall(section.group(1)):
             _add_failure(summary, name, message)
@@ -244,9 +252,7 @@ def _jest(text: str) -> RunnerSummary | None:
 _GO_FAIL_RE = re.compile(r"^\s*--- FAIL: (\S+)", re.MULTILINE)
 _GO_PASS_RE = re.compile(r"^\s*--- PASS: ", re.MULTILINE)
 # "ok  \texample.com/pkg\t0.012s" / "FAIL\texample.com/pkg\t0.3s" / "(cached)"
-_GO_PKG_RE = re.compile(
-    r"^(ok|FAIL)\s+(\S+)\s+(?:[\d.]+s|\(cached\))", re.MULTILINE
-)
+_GO_PKG_RE = re.compile(r"^(ok|FAIL)\s+(\S+)\s+(?:[\d.]+s|\(cached\))", re.MULTILINE)
 
 
 def _go(text: str) -> RunnerSummary | None:
@@ -306,7 +312,8 @@ _RUNNERS = {
 }
 _JS_LAUNCHERS = frozenset({"npm", "npx", "yarn", "pnpm", "bun", "node"})
 _PYTHON_LAUNCHERS = frozenset({"python", "python3", "py", "uv", "poetry", "hatch", "tox"})
-_SHELLS = frozenset({"bash", "sh", "zsh"})
+# PowerShell (``-Command``) and cmd.exe (``/c``) scripts as well: the Windows shells.
+_SHELLS = frozenset({"bash", "sh", "zsh", "pwsh", "powershell", "cmd"})
 # Windows launch names (python.exe, gradlew.bat, mvnw.cmd, npm.cmd) match without the suffix.
 _WINDOWS_SUFFIXES = (".exe", ".bat", ".cmd", ".com")
 

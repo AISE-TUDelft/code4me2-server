@@ -1,0 +1,2 @@
+# The repository ignores *.md (root .gitignore); the template's provenance must ship with it.
+!PROVENANCE.md

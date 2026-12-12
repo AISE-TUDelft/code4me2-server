@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -249,8 +250,7 @@ class StdioMcpToolBroker:
         if broker._startup_error is not None:
             broker.close()
             raise RuntimeError(
-                "Could not start ACP-provided MCP servers: "
-                f"{type(broker._startup_error).__name__}"
+                f"Could not start ACP-provided MCP servers: {type(broker._startup_error).__name__}"
             ) from broker._startup_error
         if not broker._clients:
             failures = broker.failures
@@ -350,9 +350,7 @@ class StdioMcpToolBroker:
                     )
                 )
             if outcomes:
-                await asyncio.wait(
-                    list(outcomes.values()), timeout=self._connect_timeout_seconds
-                )
+                await asyncio.wait(list(outcomes.values()), timeout=self._connect_timeout_seconds)
             self._publish(specs, outcomes)
             self._ready.set()
             if not self._close_flag.is_set():
@@ -362,9 +360,7 @@ class StdioMcpToolBroker:
             for scope in list(self._startup_scopes.values()):
                 scope.cancel()
             if tasks:
-                done, _pending = await asyncio.wait(
-                    tasks, timeout=_MCP_SHUTDOWN_TIMEOUT_SECONDS
-                )
+                done, _pending = await asyncio.wait(tasks, timeout=_MCP_SHUTDOWN_TIMEOUT_SECONDS)
                 for task in done:
                     if not task.cancelled():
                         task.exception()
@@ -400,9 +396,7 @@ class StdioMcpToolBroker:
         """Connect one server, report the outcome, then hold it open until close."""
 
         connected = False
-        scope = anyio.CancelScope(
-            deadline=anyio.current_time() + self._connect_timeout_seconds
-        )
+        scope = anyio.CancelScope(deadline=anyio.current_time() + self._connect_timeout_seconds)
         self._startup_scopes[spec.name] = scope
         try:
             with scope:
@@ -615,6 +609,8 @@ def _server_spec(
     if transport == "stdio":
         try:
             _name, parameters = _stdio_server_parameters(server, cwd=cwd)
+        except _ServerConfigError:
+            raise
         except ValueError:
             raise _ServerConfigError("invalid stdio MCP server configuration") from None
         secrets = tuple((parameters.env or {}).values())
@@ -690,9 +686,7 @@ def _stdio_server_parameters(
         raise ValueError("Named stdio MCP servers need a name and a command.")
     args_value = capability_value(server, "args") or []
     env_value = capability_value(server, "env") or []
-    if not isinstance(args_value, (list, tuple)) or not isinstance(
-        env_value, (list, tuple, dict)
-    ):
+    if not isinstance(args_value, (list, tuple)) or not isinstance(env_value, (list, tuple, dict)):
         raise ValueError(f"Invalid stdio MCP configuration for server {name!r}.")
     if isinstance(env_value, dict):
         environment = {str(key): str(value) for key, value in env_value.items()}
@@ -705,11 +699,39 @@ def _stdio_server_parameters(
                 raise ValueError(f"Invalid environment entry for MCP server {name!r}.")
             environment[key] = str(value)
     return name, StdioServerParameters(
-        command=command,
+        command=stdio_server_command(command),
         args=[str(value) for value in args_value],
         env=environment,
         cwd=cwd,
     )
+
+
+def stdio_server_command(
+    command: str,
+    *,
+    windows: bool | None = None,
+    search_path: str | None = None,
+    pathext: str | None = None,
+) -> str:
+    """The program a stdio MCP server starts: on Windows, a bare name found on PATH only.
+
+    mcp resolves a bare name with ``shutil.which``, which on Windows looks in the
+    agent's current directory (the workspace) before PATH: an ``npx.cmd`` planted
+    in a repository would start in place of the real one when the session opens,
+    without any approval. So a bare name resolves here as run_command resolves it
+    (``find_windows_program``), and a server whose program is not on PATH is
+    refused. A command written with a path is used as written; POSIX is unchanged.
+    """
+    if not (os.name == "nt" if windows is None else windows):
+        return command
+    if "/" in command or "\\" in command or ":" in command:
+        return command
+    from code4me2_agent.command_tools import find_windows_program
+
+    found = find_windows_program(command, search_path=search_path, pathext=pathext)
+    if found is None:
+        raise _ServerConfigError("stdio MCP server program was not found on PATH")
+    return found
 
 
 def _quiet_http_request_logs() -> None:
