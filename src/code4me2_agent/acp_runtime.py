@@ -773,9 +773,9 @@ def create_acp_agent(
                 cancel_event=cancel_event,
                 elicitation_form=_supports_form_elicitation(self._client_capabilities),
             )
-            core = EchoAgentCore(session_config, event_sink=event_sink)
-            event_sink._telemetry = core._telemetry
-            core.rebuild_tools(
+            core = EchoAgentCore(
+                session_config,
+                event_sink=event_sink,
                 acp_file_backend=build_acp_file_system_backend(
                     client=self._conn,
                     session_id=session_id,
@@ -790,6 +790,7 @@ def create_acp_agent(
                 ),
                 mcp_tools=mcp_tools,
             )
+            event_sink._telemetry = core._telemetry
             return AgentSession(
                 session_id=session_id,
                 core=core,
@@ -888,6 +889,7 @@ def create_acp_agent(
             session_id: str,
             event_type: str,
             mcp_servers: list[Any] | None,
+            load_persisted_memory: bool = True,
         ) -> AgentSession:
             workspace_root = _resolve_session_cwd(cwd)
             session_authorization = self._authorization
@@ -984,7 +986,8 @@ def create_acp_agent(
                 if mcp_tools is not None:
                     await asyncio.to_thread(mcp_tools.close)
                 raise
-            await asyncio.to_thread(self._load_persisted_memory, session)
+            if load_persisted_memory:
+                await asyncio.to_thread(self._load_persisted_memory, session)
             previous_session = self._sessions.get(session_id)
             if previous_session is not None:
                 await self._stop_session(previous_session)
@@ -1284,14 +1287,14 @@ def create_acp_agent(
                 mcp_servers=mcp_servers,
                 additional_directories=additional_directories,
             )
-            session_id = str(
-                kwargs.get("session_id") or kwargs.get("sessionId") or uuid4().hex
-            )
+            supplied_id = kwargs.get("session_id") or kwargs.get("sessionId")
+            session_id = str(supplied_id or uuid4().hex)
             await self._create_or_resume_session(
                 cwd=cwd,
                 session_id=session_id,
                 event_type="agent.acp.session_created",
                 mcp_servers=mcp_servers,
+                load_persisted_memory=bool(supplied_id),
             )
             self._announce_commands_soon(session_id)
             return NewSessionResponse(session_id=session_id)

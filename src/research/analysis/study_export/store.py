@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import String, cast, or_, select
+from sqlalchemy import String, cast, or_, select, text
 
 from database.research_schemas import ResearchEvent
 
@@ -85,5 +85,7 @@ def iter_export_events(
         ResearchEvent.emitter_sequence.asc(),
         ResearchEvent.event_id.asc(),
     )
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
     for row in session.execute(statement.execution_options(yield_per=_BATCH_SIZE)):
         yield tuple(row)

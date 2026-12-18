@@ -74,7 +74,7 @@ __all__ = [
     "build_derived_metrics",
     "build_enrollment_coverage",
     "build_participant_coverage",
-    "build_revision_summary",
+    "build_study_summary",
     "build_telemetry_coverage",
     "can_read_private_mapping",
     "can_read_study",

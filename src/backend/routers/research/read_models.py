@@ -36,8 +36,9 @@ def enrollment_coverage(
     db = app.get_db_session()
     try:
         _authorize(db, current_user, study_id)
-        model = read_service.build_enrollment_coverage(
-            read_store.list_enrollments(db, study_id), study_id=study_id
+        model = read_service.build_enrollment_coverage_from_counts(
+            read_store.load_enrollment_status_counts(db, study_id),
+            study_id=study_id,
         )
         return JsonResponseWithStatus(status_code=200, content=model.model_dump(mode="json"))
     finally:
@@ -53,8 +54,9 @@ def telemetry_coverage(
     db = app.get_db_session()
     try:
         _authorize(db, current_user, study_id)
-        model = read_service.build_telemetry_coverage(
-            read_store.list_events(db, study_id), study_id=study_id
+        model = read_service.build_telemetry_coverage_from_counts(
+            read_store.load_telemetry_coverage_counts(db, study_id),
+            study_id=study_id,
         )
         return JsonResponseWithStatus(status_code=200, content=model.model_dump(mode="json"))
     finally:
@@ -73,12 +75,11 @@ def participant_coverage(
     db = app.get_db_session()
     try:
         _authorize(db, current_user, study_id)
-        inputs = read_store.list_coverage_inputs(db, study_id)
-        model = read_service.build_participant_coverage(
-            inputs.enrollments,
-            inputs.assignments,
-            inputs.sessions,
-            inputs.events,
+        model = read_service.build_participant_coverage_from_aggregates(
+            read_store.list_enrollments(db, study_id),
+            read_store.list_assignments(db, study_id),
+            read_store.load_participant_session_aggregates(db, study_id),
+            read_store.load_participant_event_aggregates(db, study_id),
             study_id=study_id,
         )
         return JsonResponseWithStatus(status_code=200, content=model.model_dump(mode="json"))

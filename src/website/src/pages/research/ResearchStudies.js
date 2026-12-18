@@ -63,7 +63,7 @@ const scheduleText = (study) => {
   return `${start} – ${end}`;
 };
 
-const ResearchStudies = () => {
+const ResearchStudies = ({ user: initialUser = null } = {}) => {
   const params = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -141,12 +141,14 @@ const ResearchStudies = () => {
     setIsLoading(false);
   }, []);
 
-  // The account is resolved first: a participant who lands here (an old link,
-  // a typed URL) gets the forbidden page from this one request instead of a
-  // failing study list, profile list and analytics request each.
+  // Use the already-resolved user from App when provided to skip a redundant
+  // /api/user/get round-trip; fall back to getCurrentUser() when mounted solo.
   useEffect(() => {
     let cancelled = false;
-    Promise.resolve(getCurrentUser()).then((result) => {
+    const resolveUser = initialUser
+      ? Promise.resolve({ ok: true, user: initialUser })
+      : Promise.resolve(getCurrentUser());
+    resolveUser.then((result) => {
       if (cancelled) return;
       const user = result && result.ok ? result.user : null;
       if (user && !isResearcher(user)) {
@@ -169,7 +171,7 @@ const ResearchStudies = () => {
     return () => {
       cancelled = true;
     };
-  }, [loadStudies]);
+  }, [initialUser, loadStudies]);
 
   // Follow browser navigation (back/forward) between study URLs, including
   // back to the bare list, and between tabs.

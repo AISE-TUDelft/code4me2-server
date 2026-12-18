@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from threading import RLock
+from threading import Lock, RLock
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Callable, Protocol
 from urllib import request
 from uuid import uuid4
@@ -68,9 +69,12 @@ class UploadEventsCallable(Protocol):
 class JsonlTelemetrySink:
     def __init__(self, trace_path: Path) -> None:
         self._trace_path = trace_path
+        self._parent_created = False
 
     def append(self, event: dict[str, Any]) -> None:
-        self._trace_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._parent_created:
+            self._trace_path.parent.mkdir(parents=True, exist_ok=True)
+            self._parent_created = True
         with self._trace_path.open("a", encoding="utf-8") as trace_file:
             trace_file.write(json.dumps(event, sort_keys=True))
             trace_file.write("\n")
@@ -92,33 +96,58 @@ class ServerUploadTelemetrySink:
         self._auth_headers = dict(auth_headers or {})
         self._auth_headers_provider = auth_headers_provider
         self._pending_run_events: dict[str, list[dict[str, Any]]] = {}
+        self._lock = Lock()
+        self._retry_after_by_run: dict[str, float] = {}
+        self._failures_by_run: dict[str, int] = {}
 
     def set_auth_headers(self, auth_headers: dict[str, str]) -> None:
-        self._auth_headers = dict(auth_headers)
+        with self._lock:
+            self._auth_headers = dict(auth_headers)
 
     def append(self, event: dict[str, Any]) -> None:
         run_id = event["run_id"]
-        pending_events = self._pending_run_events.setdefault(run_id, [])
-        pending_events.append(event)
-        self._flush_ready_runs()
+        is_terminal = event["event_type"] == "agent.run.completed"
+        ready_batches: list[tuple[str, list[dict[str, Any]]]] = []
+        now = monotonic()
+        with self._lock:
+            pending_events = self._pending_run_events.setdefault(run_id, [])
+            pending_events.append(event)
+            for candidate_run_id in list(self._pending_run_events.keys()):
+                events = self._pending_run_events[candidate_run_id]
+                if not self._should_flush(events):
+                    continue
+                # Exponential backoff on transient failures so a backend outage
+                # does not trigger a blocking HTTP retry on every single event
+                # (terminal run.completed events always attempt one final flush).
+                if not is_terminal and now < self._retry_after_by_run.get(candidate_run_id, 0.0):
+                    continue
+                ready_batches.append((candidate_run_id, list(events)))
+                del self._pending_run_events[candidate_run_id]
 
-    def _flush_ready_runs(self) -> None:
-        for run_id in list(self._pending_run_events.keys()):
-            pending_events = self._pending_run_events[run_id]
-            if not self._should_flush(pending_events):
-                continue
-
-            run_payload = _build_run_payload(pending_events)
+        # Perform network uploads completely outside the lock so parallel tool
+        # threads never stall waiting for HTTP I/O.
+        for candidate_run_id, batch in ready_batches:
+            run_payload = _build_run_payload(batch)
             try:
-                headers = (
-                    self._auth_headers_provider()
-                    if callable(self._auth_headers_provider)
-                    else dict(self._auth_headers)
-                )
-                self._upload_events(run_payload, pending_events, dict(headers))
+                if callable(self._auth_headers_provider):
+                    headers = dict(self._auth_headers_provider())
+                else:
+                    with self._lock:
+                        headers = dict(self._auth_headers)
+                self._upload_events(run_payload, batch, headers)
             except Exception:
+                with self._lock:
+                    existing = self._pending_run_events.get(candidate_run_id, [])
+                    self._pending_run_events[candidate_run_id] = batch + existing
+                    fails = self._failures_by_run.get(candidate_run_id, 0) + 1
+                    self._failures_by_run[candidate_run_id] = fails
+                    self._retry_after_by_run[candidate_run_id] = monotonic() + min(
+                        30.0, 0.5 * (2 ** (fails - 1))
+                    )
                 continue
-            del self._pending_run_events[run_id]
+            with self._lock:
+                self._failures_by_run.pop(candidate_run_id, None)
+                self._retry_after_by_run.pop(candidate_run_id, None)
 
     def _should_flush(self, pending_events: list[dict[str, Any]]) -> bool:
         if len(pending_events) >= self._batch_size:
@@ -239,7 +268,7 @@ class AgentTelemetryRecorder:
         raw_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            return self._record_locked(
+            event = self._record_locked(
                 event_type=event_type,
                 run_id=run_id,
                 request_id=request_id,
@@ -251,6 +280,12 @@ class AgentTelemetryRecorder:
                 contains_agent_response=contains_agent_response,
                 raw_payload=raw_payload,
             )
+            sinks = list(self._sinks)
+        # Release recorder lock before dispatching to upload sinks so parallel
+        # read-only tool calls are never blocked behind network I/O.
+        for sink in sinks:
+            sink.append(event)
+        return event
 
     def _record_locked(
         self,
@@ -314,6 +349,4 @@ class AgentTelemetryRecorder:
 
         if self._jsonl is not None:
             self._jsonl.append(event)
-        for sink in self._sinks:
-            sink.append(event)
         return event

@@ -20,8 +20,33 @@ from time import perf_counter, sleep, time
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, TypeVar
 from urllib.parse import urlparse
 
-import httpx
-from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+if TYPE_CHECKING:
+    import httpx
+    from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
+
+_OPENAI_CLIENT_CLASS: Any = None
+
+
+def _openai_sdk():
+    """Lazily import openai + httpx so managed_backend runs never pay SDK import cost."""
+    import httpx as _httpx
+    import openai as _openai
+
+    return _openai, _httpx
+
+
+def _openai_client_cls():
+    global _OPENAI_CLIENT_CLASS
+    if _OPENAI_CLIENT_CLASS is None:
+        _openai, _ = _openai_sdk()
+
+        class _OpenAIClientWithoutSdkAuth(_openai.OpenAI):
+            @property
+            def auth_headers(self) -> dict[str, str]:
+                return {}
+
+        _OPENAI_CLIENT_CLASS = _OpenAIClientWithoutSdkAuth
+    return _OPENAI_CLIENT_CLASS
 
 from code4me2_agent import prompting, slash_commands, tool_catalog
 from code4me2_agent.config import HarnessOptions
@@ -436,7 +461,8 @@ def _classify_sdk_error(
     redacted from the error body's reason, which replaces the raw body in the text."""
 
     def classify(exc: BaseException) -> _ErrorClass:
-        if isinstance(exc, APIStatusError):
+        _openai, _ = _openai_sdk()
+        if isinstance(exc, _openai.APIStatusError):
             status = int(getattr(exc, "status_code", 0) or 0)
             headers = getattr(getattr(exc, "response", None), "headers", None)
             retry_after = None
@@ -463,7 +489,7 @@ def _classify_sdk_error(
                 message=f"The model request failed with HTTP {status}" + (f": {reason}" if reason else ""),
                 reason_code=reason_code,
             )
-        if isinstance(exc, APIConnectionError):
+        if isinstance(exc, _openai.APIConnectionError):
             return _ErrorClass(
                 retryable=True,
                 message=f"The model request could not reach the model service: {exc}",
@@ -2385,8 +2411,9 @@ class OpenAICompatibleProvider:
                 raise ProviderCancelled("Cancelled while waiting for the model response.")
             if deadline is not None and perf_counter() > deadline:
                 # Retryable like any timeout; the abandoned daemon thread is dropped.
-                raise APITimeoutError(
-                    request=httpx.Request("POST", f"{self._openai_base_url()}/chat/completions")
+                _openai, _httpx = _openai_sdk()
+                raise _openai.APITimeoutError(
+                    request=_httpx.Request("POST", f"{self._openai_base_url()}/chat/completions")
                 )
         if "error" in outcome:
             raise outcome["error"]
@@ -2401,7 +2428,7 @@ class OpenAICompatibleProvider:
 
     def _client(self) -> OpenAI:
         if self._client_instance is None:
-            self._client_instance = _OpenAIClientWithoutSdkAuth(
+            self._client_instance = _openai_client_cls()(
                 api_key="code4me-local-client",
                 base_url=self._openai_base_url(),
                 timeout=self._timeout_seconds,
@@ -2459,10 +2486,18 @@ def _opencode_session_headers(base_url: str, session_id: str) -> dict[str, str]:
     return {"x-opencode-session": f"c4m-{digest.hexdigest()[:32]}"}
 
 
-class _OpenAIClientWithoutSdkAuth(OpenAI):
-    @property
-    def auth_headers(self) -> dict[str, str]:
-        return {}
+# Lazy module attribute fallback so callers importing SDK symbols from
+# adapters keep working without forcing eager openai/httpx import at startup.
+def __getattr__(name: str) -> Any:
+    if name == "httpx":
+        _, _httpx = _openai_sdk()
+        return _httpx
+    if name in ("OpenAI", "APIConnectionError", "APIStatusError", "APITimeoutError"):
+        _openai, _ = _openai_sdk()
+        return getattr(_openai, name)
+    if name == "_OpenAIClientWithoutSdkAuth":
+        return _openai_client_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # ------------------------------------------------------------------- memory

@@ -52,17 +52,12 @@ logging.info(f"Using Celery result backend URL: {result_backend_url}")
 # Initialize Celery application with Redis broker and backend
 celery = Celery("Code4meV2 celery app", broker=broker_url, backend=result_backend_url)
 
-# Configure task routing to distribute tasks across specialized queues
-# Database tasks go to 'db' queue, LLM tasks go to 'llm' queue
 celery.conf.task_routes = {
     "celery_app.tasks.db_tasks.*": {"queue": "db"},
-    "celery_app.tasks.llm_tasks.*": {"queue": "llm"},
 }
 
-# Auto-discover and register tasks from specified modules
 celery.autodiscover_tasks(
     [
         "celery_app.tasks.db_tasks",
-        "celery_app.tasks.llm_tasks",
     ]
 )

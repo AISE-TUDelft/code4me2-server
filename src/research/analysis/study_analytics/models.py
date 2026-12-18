@@ -27,7 +27,7 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ArmRow:
     """One frozen study arm: ``study_agent_profile`` snapshot labels only."""
 
@@ -39,7 +39,7 @@ class ArmRow:
     max_context_tokens: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EnrollmentRow:
     """One study-local enrollment (never joined to a login account)."""
 
@@ -54,7 +54,7 @@ class EnrollmentRow:
     consent_answers: Optional[dict[str, bool]] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AssignmentRow:
     """One sticky assignment with the labels of its own frozen snapshot."""
 
@@ -70,7 +70,7 @@ class AssignmentRow:
     strategy: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SessionRow:
     """One research session's lifecycle timestamps."""
 
@@ -85,7 +85,7 @@ class SessionRow:
     created_at: Optional[datetime] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EventRow:
     """One metadata-only projection of a retained canonical event.
 
@@ -136,7 +136,7 @@ class EventRow:
     offers_revise: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DailyEventCount:
     """Per-enrollment, per-UTC-date presence over *all* retained events.
 
@@ -153,7 +153,7 @@ class DailyEventCount:
     last_at: Optional[datetime] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DateWindow:
     """An inclusive ``[start, end]`` range of UTC dates (either side open)."""
 

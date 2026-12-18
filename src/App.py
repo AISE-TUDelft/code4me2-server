@@ -12,13 +12,11 @@ import time
 from contextlib import contextmanager
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import Session, scoped_session, sessionmaker
+from sqlalchemy.orm import Session, sessionmaker
 
 from backend.celery_broker import CeleryBroker
-from backend.completion import CompletionModels
 from backend.redis_manager import RedisManager
 from Code4meV2Config import Code4meV2Config
-from database import crud
 
 
 class App:
@@ -60,11 +58,11 @@ class App:
         """
         if not hasattr(self, "_initialized"):
             # Initialize all private attributes to None with type hints
-            self.__db_session_factory: scoped_session = None  # type: ignore
+            self.__engine = None
+            self.__db_session_factory: sessionmaker = None  # type: ignore
             self.__config: Code4meV2Config = None  # type: ignore
             self.__redis_manager: RedisManager = None  # type: ignore
             self.__celery_broker: CeleryBroker = None  # type: ignore
-            self.__completion_models: CompletionModels = None  # type: ignore
 
             # Flag to ensure __init__ is only called once for singleton
             self._initialized: bool = True
@@ -93,6 +91,7 @@ class App:
         """
         # Build PostgreSQL database URL from configuration
         database_url = f"postgresql://{config.db_user}:{config.db_password}@{config.db_host}:{str(config.db_port)}/{config.db_name}"
+        safe_db_label = f"{config.db_host}:{config.db_port}/{config.db_name}"
 
         # Create SQLAlchemy engine for database connections
         engine = create_engine(
@@ -101,11 +100,14 @@ class App:
             max_overflow=config.db_max_overflow,
             pool_timeout=config.db_pool_timeout,
             pool_recycle=config.db_pool_recycle,
+            pool_pre_ping=True,
         )
+        self.__engine = engine
 
-        # Create scoped session factory for thread-safe database operations
-        self.__db_session_factory = scoped_session(
-            sessionmaker(autocommit=False, autoflush=False, bind=engine)
+        # Plain sessionmaker returns a fresh Session per call (safe for concurrent
+        # FastAPI async coroutines and avoids leaked thread-local scoped_sessions).
+        self.__db_session_factory = sessionmaker(
+            autocommit=False, autoflush=False, bind=engine
         )
 
         # Test database connectivity by executing a simple query
@@ -113,12 +115,12 @@ class App:
             with engine.connect() as connection:
                 connection.execute(text("SELECT 1"))  # Properly wrapped SQL statement
                 logging.log(
-                    logging.INFO, f"Connected to database {database_url} successfully."
+                    logging.INFO, f"Connected to database {safe_db_label} successfully."
                 )
         except Exception as e:
             logging.log(logging.ERROR, f"Failed to connect to the database: {e}")
             raise RuntimeError(
-                f"Database {database_url} is not accessible. Please check the configuration."
+                f"Database {safe_db_label} is not accessible. Please check the configuration."
             )
 
         # Store configuration for later access
@@ -136,8 +138,12 @@ class App:
             password=config.redis_password,
         )
 
-        # if os env doesn't have variable CELERY_WORKER=TRUE run the following
-        is_celery_worker = os.environ.get("CELERY_WORKER", False)
+        # Skip broker + Redis expiration listener inside Celery worker processes.
+        is_celery_worker = os.environ.get("CELERY_WORKER", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
 
         if not is_celery_worker:
             # Initialize Celery broker for background task processing
@@ -159,77 +165,6 @@ class App:
                     logging.ERROR,
                     f"Exception happened in session expiration listener: {e}",
                 )
-
-        # Initialize completion models for AI functionality
-        self.__completion_models = CompletionModels(config=config)
-
-        # Preload models if configured to do so for faster response times; switched-off
-        # classic models are never loaded
-        if config.preload_models and config.classic_models_enabled:
-            logging.log(logging.INFO, "Preloading llm models...")
-
-            db = self.get_db_session()
-            # Get all available model names from database
-            models = crud.get_all_model_names(db)
-            db.close()
-
-            # Load each model and log the time taken
-            for model in models:
-                logging.log(logging.INFO, f"Loading {model.model_name}...")
-                t0 = time.time()  # Start timing
-                self.__completion_models.load_model(
-                    str(model.model_name),
-                    model.prompt_templates,
-                    model.model_parameters,
-                )
-                loading_time = time.time() - t0  # Calculate loading time
-                logging.log(
-                    logging.INFO,
-                    f"{model.model_name} is setup in {loading_time:.2f} seconds",
-                )
-
-    # def get_db_session(self) -> Session:
-    #     """
-    #     Provides a managed database session with automatic transaction handling.
-    #
-    #     This method returns a database session that automatically commits on success
-    #     and rolls back on exceptions. The session is automatically closed after use.
-    #
-    #     Returns:
-    #         Session: SQLAlchemy database session with transaction management
-    #
-    #     Raises:
-    #         RuntimeError: If database is not initialized
-    #     """
-    #
-    #     @contextmanager
-    #     def __get_db_session_unmanaged():
-    #         """
-    #         Internal context manager for database session lifecycle.
-    #
-    #         FastAPI-compatible get_db function that yields a session with
-    #         automatic commit/rollback and cleanup handling.
-    #
-    #         Yields:
-    #             Session: Database session for operations
-    #         """
-    #         session = self.__db_session_factory()
-    #         try:
-    #             yield session
-    #             session.commit()  # Commit transaction on success
-    #         except Exception:
-    #             session.rollback()  # Rollback on any exception
-    #             raise  # Re-raise the exception
-    #         finally:
-    #             session.close()  # Always close the session
-    #
-    #     # Check if database is initialized before providing session
-    #     if self.__db_session_factory is None:
-    #         raise RuntimeError("Database is not initialized. Call `App.setup` first.")
-    #
-    #     # Use the context manager to get and return a managed session
-    #     with __get_db_session_unmanaged() as db_session:
-    #         return db_session
 
     def get_db_session(self) -> Session:
         """
@@ -271,15 +206,6 @@ class App:
             RedisManager: Redis manager for session and token operations
         """
         return self.__redis_manager
-
-    def get_completion_models(self) -> CompletionModels:
-        """
-        Get the completion models manager.
-
-        Returns:
-            CompletionModels: Manager for AI completion model operations
-        """
-        return self.__completion_models
 
     def get_celery_broker(self) -> CeleryBroker:
         """
@@ -325,8 +251,10 @@ class App:
         # Sessions still end, and persist, through their expiry hooks.
         self.__redis_manager.close()
 
-        # Clean up Celery broker connections
-        self.__celery_broker.cleanup()
+        # Clean up Celery broker connections (absent in Celery worker processes)
+        if self.__celery_broker is not None:
+            self.__celery_broker.cleanup()
 
-        # Remove all database sessions and close connections
-        self.__db_session_factory.remove()
+        # Close pooled database connections cleanly
+        if self.__engine is not None:
+            self.__engine.dispose()

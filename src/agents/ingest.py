@@ -352,14 +352,17 @@ def _extra_value(extra_json: object, key: str) -> object:
 
 
 def _fact_from_columns(columns: dict, *, content_included: bool = False) -> "LegacyFact":
-    """Build the canonical fact for one self-reported event.
-
-    Structural metadata is always included. When the study policy allowed
-    content, the mapped content columns are carried in the canonical payload
-    under content-classified keys, so the ingestion privacy gate is the final
-    authority before persistence (ISSUE-01).
-    """
+    """Build the canonical fact for one self-reported event."""
     kind = columns.get("event_type") or "observation"
+    extra_raw = columns.get("extra_json")
+    extra_dict: dict[str, Any] = {}
+    if isinstance(extra_raw, str):
+        try:
+            parsed = json.loads(extra_raw)
+            if isinstance(parsed, dict):
+                extra_dict = parsed
+        except ValueError:
+            pass
     counts: dict[str, int] = {}
     for key in ("prompt_tokens", "completion_tokens", "message_count", "step_index"):
         value = columns.get(key)
@@ -373,7 +376,7 @@ def _fact_from_columns(columns: dict, *, content_included: bool = False) -> "Leg
     if total is not None:
         counts["total_tokens"] = int(total)
     for key in _REVISE_COUNT_KEYS:
-        value = _as_int(_extra_value(columns.get("extra_json"), key))
+        value = _as_int(extra_dict.get(key))
         if value is not None:
             counts[key] = value
     payload: dict[str, Any] = {}
@@ -381,19 +384,15 @@ def _fact_from_columns(columns: dict, *, content_included: bool = False) -> "Leg
         value = columns.get(key)
         if value is not None:
             payload[key] = value
-    # Permission decision metadata (structural, never content).
     for key in ("tool_kind", "decision", "decision_scope"):
         value = columns.get(key)
         if value is not None:
             payload[key] = value
-    call_purpose = _extra_value(columns.get("extra_json"), "call_purpose")
+    call_purpose = extra_dict.get("call_purpose")
     if isinstance(call_purpose, str):
-        # BEHAVIORAL-classified ("call" token): kept or dropped by the study
-        # policy like other structural metadata, never refused as content.
         payload["call_purpose"] = call_purpose
     for key in _REVISE_TEXT_KEYS:
-        # BEHAVIORAL ("action"/"status" tokens), like the decision itself.
-        value = _extra_value(columns.get("extra_json"), key)
+        value = extra_dict.get(key)
         if isinstance(value, str):
             payload[key] = value
     if content_included:
@@ -478,19 +477,20 @@ def ingest_event_batch(
     ordered = sorted(events, key=lambda e: e.get("sequence") or 0)
 
     source_event_ids = [str(e["event_id"]) for e in ordered if e.get("event_id")]
-    already_seen = set(
-        crud.find_existing_agent_event_source_ids(
-            db,
-            task_id=task_id,
-            source=SOURCE_SELF_REPORT,
-            source_event_ids=source_event_ids,
-        )
-    )
     task = crud.get_agent_task(db, task_id)
     if task is not None and research_bound(task):
-        # Research-bound tasks are written to the canonical store only, so a
-        # retried batch must be checked there or every event is stored twice.
-        already_seen |= existing_source_event_ids(db, task, source_event_ids)
+        # Research-bound tasks write only to the canonical store; avoid querying
+        # the legacy agent_event table on every batch.
+        already_seen = set(existing_source_event_ids(db, task, source_event_ids))
+    else:
+        already_seen = set(
+            crud.find_existing_agent_event_source_ids(
+                db,
+                task_id=task_id,
+                source=SOURCE_SELF_REPORT,
+                source_event_ids=source_event_ids,
+            )
+        )
 
     by_request_id, by_tool_call_id = build_correlation_index(ordered)
     skipped: list[str] = []
@@ -506,73 +506,77 @@ def ingest_event_batch(
         seen_in_batch.add(source_event_id)
         pending.append((event, source_event_id))
 
-    first_index = (
-        crud.reserve_agent_event_indexes(db, task_id, len(pending)) if pending else 0
-    )
-    # The canonical adapter is tried first: a research-bound task's events are
-    # persisted through the one ingestion writer and never also dual-written to
-    # the legacy table. A task with no research binding keeps the legacy path.
-    if pending:
-        facts = []
-        for event, source_event_id in pending:
-            columns = map_event_to_columns(
+    if not pending:
+        return 0, skipped
+
+    mapped_columns = [
+        (
+            source_event_id,
+            map_event_to_columns(
                 event,
                 content_included=content_included,
                 by_request_id=by_request_id,
                 by_tool_call_id=by_tool_call_id,
-            )
-            facts.append(
-                _fact_from_columns(columns, content_included=content_included)
-            )
-        if task is not None:
-            result = record_legacy_facts(
-                db, task=task, facts=facts, first_sequence=first_index
-            )
-            if result is not None:
-                # Research-bound task: the canonical writer is the only
-                # authority. Never fall back to the legacy table (ISSUE-07).
-                if not result.written:
-                    # Ids and reason codes only (never payloads): why the batch
-                    # was refused is otherwise invisible in the log.
-                    logging.warning(
-                        f"[Agent/ingest] canonical ingestion refused the batch for task {task_id}: "
-                        f"reason={result.reason} ack={result.ack}"
-                    )
-                    raise CanonicalIngestionFailed(
-                        reason=result.reason,
-                        message=result.message,
-                        retryable=result.retryable,
-                        ack=result.ack,
-                    )
-                return len(facts), skipped
-    ingested = 0
-    for offset, (event, source_event_id) in enumerate(pending):
-        columns = map_event_to_columns(
-            event,
-            content_included=content_included,
-            by_request_id=by_request_id,
-            by_tool_call_id=by_tool_call_id,
+            ),
         )
-        inserted = crud.append_agent_event(
-            db,
+        for event, source_event_id in pending
+    ]
+    first_index = crud.reserve_agent_event_indexes(db, task_id, len(pending))
+    if task is not None:
+        facts = [
+            _fact_from_columns(columns, content_included=content_included)
+            for _, columns in mapped_columns
+        ]
+        result = record_legacy_facts(
+            db, task=task, facts=facts, first_sequence=first_index
+        )
+        if result is not None:
+            if not result.written:
+                logging.warning(
+                    f"[Agent/ingest] canonical ingestion refused the batch for task {task_id}: "
+                    f"reason={result.reason} ack={result.ack}"
+                )
+                raise CanonicalIngestionFailed(
+                    reason=result.reason,
+                    message=result.message,
+                    retryable=result.retryable,
+                    ack=result.ack,
+                )
+            return len(facts), skipped
+
+    bulk_rows = []
+    for offset, (source_event_id, columns) in enumerate(mapped_columns):
+        row = {
+            key: value
+            for key, value in columns.items()
+            if key not in _CANONICAL_ONLY_COLUMNS
+        }
+        row.update(
             task_id=task_id,
             event_index=first_index + offset,
             agent_profile=agent_profile,
             source_event_id=source_event_id,
-            ignore_duplicate_source=True,
-            commit=False,
-            **{
-                key: value
-                for key, value in columns.items()
-                if key not in _CANONICAL_ONLY_COLUMNS
-            },
         )
-        if inserted is None:
-            skipped.append(source_event_id)
-        else:
-            ingested += 1
-
-    db.commit()
+        bulk_rows.append(row)
+    inserted_ids = crud.append_agent_events_bulk(
+        db, bulk_rows, ignore_duplicate_source=True, commit=True
+    )
+    ingested = len(inserted_ids)
+    if ingested < len(mapped_columns):
+        existing_after = set(
+            crud.find_existing_agent_event_source_ids(
+                db,
+                task_id=task_id,
+                source=SOURCE_SELF_REPORT,
+                source_event_ids=[sid for sid, _ in mapped_columns],
+            )
+        )
+        if len(existing_after) > ingested:
+            skipped.extend(
+                [sid for sid, _ in mapped_columns if sid in existing_after][
+                    : len(mapped_columns) - ingested
+                ]
+            )
     logging.info(
         f"[Agent/ingest] task={task_id} ingested={ingested} "
         f"skipped_duplicates={len(skipped)} content={content_included}"

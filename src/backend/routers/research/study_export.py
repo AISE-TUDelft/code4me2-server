@@ -19,6 +19,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
+from starlette.background import BackgroundTask
 
 from App import App
 from backend.routers.analytics.auth_utils import AuthenticatedUser, get_current_user
@@ -35,7 +36,7 @@ from research.analysis.study_export.build import (
     FORMATS,
     PARTICIPANT_COLUMNS,
     SESSION_COLUMNS,
-    ExportWriter,
+    StreamingExportWriter,
     dictionary,
     event_csv_row,
     export_envelope,
@@ -68,14 +69,6 @@ def _unprocessable(code: str, message: str) -> HTTPException:
 def _filename(name: str, now: datetime) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name or "").strip("-")[:60] or "study"
     return f"{slug}-export-{now.strftime('%Y%m%d-%H%M')}.zip"
-
-
-def _stream(file: Any):
-    try:
-        while chunk := file.read(1024 * 1024):
-            yield chunk
-    finally:
-        file.close()
 
 
 @router.get(
@@ -150,228 +143,312 @@ def export_study_data(
             .order_by(StudyAgentProfile.selection_order.asc(), StudyAgentProfile.profile_id.asc())
         ).all()
         ordered_arms = [str(profile_id) for profile_id, _, _ in arm_rows]
-
-        writer = ExportWriter(export_format)
-        columns: dict[str, Any] = {}
-
-        analyses: dict[str, Any] = {}
-        if {"participant_metrics", "chats"} & set(selected):
-            events = (
-                analytics_store.load_events(db, study_id, enrollment_ids=scoped, window=window)
-                if scan
-                else []
-            )
-            # Presence and IDE edits come from the per-day aggregates over every
-            # retained event, exactly as the analytics summary computes them.
-            daily = (
-                analytics_store.load_daily_event_counts(db, study_id, enrollment_ids=scoped, window=window)
-                if scan
-                else []
-            )
-            events_by_enrollment: dict[str, list] = defaultdict(list)
-            for row in events:
-                events_by_enrollment[row.enrollment_id].append(row)
-            daily_by_enrollment: dict[str, list] = defaultdict(list)
-            for row in daily:
-                daily_by_enrollment[row.enrollment_id].append(row)
-            sessions_by_enrollment: dict[str, list] = defaultdict(list)
-            for row in frame.sessions:
-                sessions_by_enrollment[row.enrollment_id].append(row)
-            for enrollment in enrollments:
-                analyses[enrollment.enrollment_id] = analytics.analyze_participant(
-                    events_by_enrollment.get(enrollment.enrollment_id, ()),
-                    sessions_by_enrollment.get(enrollment.enrollment_id, ()),
-                    daily_by_enrollment.get(enrollment.enrollment_id) or None,
-                    window=window,
-                )
-
-        if "participants" in selected:
-            def randomized(enrollment_id: str) -> Optional[str]:
-                if strategy != AssignmentStrategy.DETERMINISTIC_HASH.value or not ordered_arms:
-                    return None
-                return ordered_arms[hash_arm_index(study_id, 0, enrollment_id, len(ordered_arms))]
-
-            columns["participants"] = PARTICIPANT_COLUMNS
-            writer.write_rows(
-                "participants",
-                PARTICIPANT_COLUMNS,
-                (
-                    {
-                        "enrollment_id": row.enrollment_id,
-                        "participant_code": row.participant_code,
-                        "status": row.status,
-                        "enrolled_at": row.enrolled_at,
-                        "consent_accepted_at": row.consent_accepted_at,
-                        "consent_digest": row.consent_digest,
-                        "consent_answers": row.consent_answers,
-                        "arm_profile_id": getattr(assignments.get(row.enrollment_id), "profile_id", None),
-                        "arm_name": getattr(assignments.get(row.enrollment_id), "name", None),
-                        "arm_model": getattr(assignments.get(row.enrollment_id), "model", None),
-                        "arm_runtime": getattr(assignments.get(row.enrollment_id), "framework_version", None),
-                        "assignment_strategy": getattr(assignments.get(row.enrollment_id), "strategy", None),
-                        "assigned_at": getattr(assignments.get(row.enrollment_id), "assigned_at", None),
-                        "randomized_profile_id": randomized(row.enrollment_id),
-                    }
-                    for row in enrollments
-                ),
-            )
-        if "participant_metrics" in selected:
-            metric_spec = metric_columns()
-            columns["participant_metrics"] = metric_spec
-            writer.write_rows(
-                "participant_metrics",
-                metric_spec,
-                (
-                    {
-                        "enrollment_id": row.enrollment_id,
-                        "participant_code": row.participant_code,
-                        "arm_profile_id": arm_of.get(row.enrollment_id),
-                        "has_telemetry": analyses[row.enrollment_id].has_telemetry,
-                        **analyses[row.enrollment_id].metrics(),
-                    }
-                    for row in enrollments
-                ),
-            )
-        if "sessions" in selected:
-            columns["sessions"] = SESSION_COLUMNS
-            writer.write_rows(
-                "sessions",
-                SESSION_COLUMNS,
-                (
-                    {
-                        "session_id": row.session_id,
-                        "enrollment_id": row.enrollment_id,
-                        "participant_code": codes.get(row.enrollment_id),
-                        "state": row.state,
-                        "opened_at": row.opened_at,
-                        "closed_at": row.closed_at,
-                        "last_activity_at": row.last_activity_at,
-                        "last_heartbeat_at": row.last_heartbeat_at,
-                        "close_reason": row.close_reason,
-                        "session_seconds": round(analytics.session_seconds(row, window), 1),
-                    }
-                    for row in sorted(frame.sessions, key=lambda item: (item.opened_at is None, item.opened_at or datetime.min.replace(tzinfo=timezone.utc)))
-                ),
-            )
-        if "chats" in selected:
-            columns["chats"] = CHAT_COLUMNS
-            writer.write_rows(
-                "chats",
-                CHAT_COLUMNS,
-                (
-                    {
-                        "enrollment_id": row.enrollment_id,
-                        "participant_code": row.participant_code,
-                        "arm_profile_id": arm_of.get(row.enrollment_id),
-                        **chat,
-                    }
-                    for row in enrollments
-                    for chat in analytics.chat_rows(analyses[row.enrollment_id].chats, limit=10**9)
-                ),
-            )
-        if "events" in selected:
-            event_spec = EVENT_JSONL_COLUMNS if export_format == "jsonl" else EVENT_CSV_COLUMNS
-
-            def event_rows():
-                if not scan:
-                    return
-                for (
-                    event_id,
-                    occurred_at,
-                    enrollment_id,
-                    research_session_id,
-                    event_type,
-                    source,
-                    emitter_id,
-                    emitter_sequence,
-                    envelope,
-                ) in iter_export_events(
-                    db, study_id, enrollment_ids=scoped, window=window, categories=categories or None
-                ):
-                    base = {
-                        "event_id": event_id,
-                        "occurred_at": occurred_at,
-                        "enrollment_id": enrollment_id,
-                        "participant_code": codes.get(enrollment_id),
-                        "arm_profile_id": arm_of.get(enrollment_id),
-                        "research_session_id": research_session_id,
-                        "event_type": event_type,
-                        "source": source,
-                    }
-                    envelope = envelope if isinstance(envelope, dict) else {}
-                    if export_format == "jsonl":
-                        yield {**base, "envelope": export_envelope(envelope, include_content=include_content)}
-                    else:
-                        yield {
-                            **base,
-                            "emitter_id": emitter_id,
-                            "emitter_sequence": emitter_sequence,
-                            **event_csv_row(envelope),
-                        }
-
-            columns["events"] = event_spec
-            writer.write_rows("events", event_spec, event_rows())
-
+        study_meta = {
+            "study_id": str(study_id),
+            "name": getattr(study_row, "name", None),
+            "research_status": getattr(study_row, "research_status", None),
+            "created_at": optional_iso(getattr(study_row, "created_at", None)),
+            "research_config_digest": getattr(study_row, "research_config_digest", None),
+        }
         now = datetime.now(timezone.utc)
-        writer.write_json(
-            "manifest.json",
-            {
-                "export_version": EXPORT_VERSION,
-                "generated_at": now.isoformat(),
-                "study": {
-                    "study_id": str(study_id),
-                    "name": getattr(study_row, "name", None),
-                    "research_status": getattr(study_row, "research_status", None),
-                    "created_at": optional_iso(getattr(study_row, "created_at", None)),
-                    "research_config_digest": getattr(study_row, "research_config_digest", None),
-                },
-                "telemetry_policy": {
-                    "content_capture": content_captured,
-                    "allowed_field_classes": list(policy.get("allowed_field_classes") or []),
-                },
-                "assignment": {
-                    "strategy": strategy,
-                    "manual_override": manual_override_enabled(config),
-                    "formula": ASSIGNMENT_FORMULA if strategy == AssignmentStrategy.DETERMINISTIC_HASH.value else None,
-                    "arms": [
-                        {"index": index, "profile_id": str(profile_id), "selection_order": order, "profile_digest": digest}
-                        for index, (profile_id, order, digest) in enumerate(arm_rows)
-                    ],
-                },
-                "filters": {
-                    "datasets": selected,
-                    "format": export_format,
-                    "arms": applied["arms"],
-                    "participants": applied["participants"],
-                    "start": start,
-                    "end": end,
-                    "event_categories": categories or "all",
-                    "include_content": include_content,
-                },
-                "files": writer.counts,
-                "columns": dictionary(columns),
-                "notes": [
-                    "Participants are identified only by enrollment id and study-local participant code.",
-                    "Events deleted by retention or erasure are not included.",
-                    "Metrics and chats are computed over the exported date range, like the analytics page.",
-                ],
-            },
-        )
+        filename = _filename(study_meta["name"] or "", now)
+        # Record authorized export initiation before any row is released so a
+        # mid-stream disconnect or exception cannot expose data unaudited.
         logging.info(
-            "[Research/export] user %s exported study=%s datasets=%s format=%s include_content=%s files=%s",
+            "[Research/export] user %s started study=%s datasets=%s format=%s include_content=%s",
             current_user.user_id,
             study_id,
             ",".join(selected),
             export_format,
             include_content,
-            writer.counts,
         )
-        archive = writer.finish()
-        filename = _filename(getattr(study_row, "name", ""), now)
-    finally:
+    except Exception:
         db.close()
+        raise
+
+    db_closed = False
+
+    def _close_db_once() -> None:
+        nonlocal db_closed
+        if not db_closed:
+            db_closed = True
+            db.close()
+
+    def _generate_zip():
+        writer = StreamingExportWriter(export_format)
+        columns: dict[str, Any] = {}
+        completed = False
+        try:
+            # Emit lightweight datasets immediately so byte 1 reaches the client
+            # and any reverse proxy (e.g. Cloudflare ~100s timeout) right away.
+            if "participants" in selected:
+                def randomized(enrollment_id: str) -> Optional[str]:
+                    if strategy != AssignmentStrategy.DETERMINISTIC_HASH.value or not ordered_arms:
+                        return None
+                    return ordered_arms[hash_arm_index(study_id, 0, enrollment_id, len(ordered_arms))]
+
+                columns["participants"] = PARTICIPANT_COLUMNS
+                yield from writer.iter_write_rows(
+                    "participants",
+                    PARTICIPANT_COLUMNS,
+                    (
+                        {
+                            "enrollment_id": row.enrollment_id,
+                            "participant_code": row.participant_code,
+                            "status": row.status,
+                            "enrolled_at": row.enrolled_at,
+                            "consent_accepted_at": row.consent_accepted_at,
+                            "consent_digest": row.consent_digest,
+                            "consent_answers": row.consent_answers,
+                            "arm_profile_id": getattr(assignments.get(row.enrollment_id), "profile_id", None),
+                            "arm_name": getattr(assignments.get(row.enrollment_id), "name", None),
+                            "arm_model": getattr(assignments.get(row.enrollment_id), "model", None),
+                            "arm_runtime": getattr(assignments.get(row.enrollment_id), "framework_version", None),
+                            "assignment_strategy": getattr(assignments.get(row.enrollment_id), "strategy", None),
+                            "assigned_at": getattr(assignments.get(row.enrollment_id), "assigned_at", None),
+                            "randomized_profile_id": randomized(row.enrollment_id),
+                        }
+                        for row in enrollments
+                    ),
+                )
+
+            if "sessions" in selected:
+                columns["sessions"] = SESSION_COLUMNS
+                yield from writer.iter_write_rows(
+                    "sessions",
+                    SESSION_COLUMNS,
+                    (
+                        {
+                            "session_id": row.session_id,
+                            "enrollment_id": row.enrollment_id,
+                            "participant_code": codes.get(row.enrollment_id),
+                            "state": row.state,
+                            "opened_at": row.opened_at,
+                            "closed_at": row.closed_at,
+                            "last_activity_at": row.last_activity_at,
+                            "last_heartbeat_at": row.last_heartbeat_at,
+                            "close_reason": row.close_reason,
+                            "session_seconds": round(analytics.session_seconds(row, window), 1),
+                        }
+                        for row in sorted(
+                            frame.sessions,
+                            key=lambda item: (
+                                item.opened_at is None,
+                                item.opened_at or datetime.min.replace(tzinfo=timezone.utc),
+                            ),
+                        )
+                    ),
+                )
+
+            # Stream enrollment analyses one at a time so metrics-only or
+            # chats-only exports yield compressed bytes during the scan rather
+            # than holding the connection silent until all enrollments finish.
+            need_metrics = "participant_metrics" in selected
+            need_chats = "chats" in selected
+            if need_metrics or need_chats:
+                daily = (
+                    analytics_store.load_daily_event_counts(
+                        db, study_id, enrollment_ids=scoped, window=window
+                    )
+                    if scan
+                    else []
+                )
+                daily_by_enrollment: dict[str, list] = defaultdict(list)
+                for row in daily:
+                    daily_by_enrollment[row.enrollment_id].append(row)
+                sessions_by_enrollment: dict[str, list] = defaultdict(list)
+                for row in frame.sessions:
+                    sessions_by_enrollment[row.enrollment_id].append(row)
+                enrollment_by_id = {row.enrollment_id: row for row in enrollments}
+
+                def _iter_analyzed():
+                    seen_ids: set[str] = set()
+                    if scan:
+                        for eid, enrollment_events in analytics_store.iter_events_by_enrollment(
+                            db, study_id, enrollment_ids=scoped, window=window
+                        ):
+                            row = enrollment_by_id.get(eid)
+                            if row is None:
+                                continue
+                            seen_ids.add(eid)
+                            yield row, analytics.analyze_participant(
+                                enrollment_events,
+                                sessions_by_enrollment.get(eid, ()),
+                                daily_by_enrollment.get(eid) or None,
+                                window=window,
+                            )
+                    for row in enrollments:
+                        if row.enrollment_id not in seen_ids:
+                            yield row, analytics.analyze_participant(
+                                (),
+                                sessions_by_enrollment.get(row.enrollment_id, ()),
+                                daily_by_enrollment.get(row.enrollment_id) or None,
+                                window=window,
+                            )
+
+                chat_rows_by_enrollment: dict[str, list[dict[str, Any]]] = {}
+                if need_metrics:
+                    metric_spec = metric_columns()
+                    columns["participant_metrics"] = metric_spec
+
+                    def _metric_rows():
+                        for row, analysis in _iter_analyzed():
+                            if need_chats:
+                                chat_rows_by_enrollment[row.enrollment_id] = analytics.chat_rows(
+                                    analysis.chats, limit=10**9
+                                )
+                            yield {
+                                "enrollment_id": row.enrollment_id,
+                                "participant_code": row.participant_code,
+                                "arm_profile_id": arm_of.get(row.enrollment_id),
+                                "has_telemetry": analysis.has_telemetry,
+                                **analysis.metrics(),
+                            }
+
+                    yield from writer.iter_write_rows("participant_metrics", metric_spec, _metric_rows())
+                    if need_chats:
+                        columns["chats"] = CHAT_COLUMNS
+                        yield from writer.iter_write_rows(
+                            "chats",
+                            CHAT_COLUMNS,
+                            (
+                                {
+                                    "enrollment_id": row.enrollment_id,
+                                    "participant_code": row.participant_code,
+                                    "arm_profile_id": arm_of.get(row.enrollment_id),
+                                    **chat,
+                                }
+                                for row in enrollments
+                                for chat in chat_rows_by_enrollment.get(row.enrollment_id, ())
+                            ),
+                        )
+                        chat_rows_by_enrollment.clear()
+                elif need_chats:
+                    columns["chats"] = CHAT_COLUMNS
+
+                    def _chat_rows():
+                        for row, analysis in _iter_analyzed():
+                            for chat in analytics.chat_rows(analysis.chats, limit=10**9):
+                                yield {
+                                    "enrollment_id": row.enrollment_id,
+                                    "participant_code": row.participant_code,
+                                    "arm_profile_id": arm_of.get(row.enrollment_id),
+                                    **chat,
+                                }
+
+                    yield from writer.iter_write_rows("chats", CHAT_COLUMNS, _chat_rows())
+
+            if "events" in selected:
+                event_spec = EVENT_JSONL_COLUMNS if export_format == "jsonl" else EVENT_CSV_COLUMNS
+
+                def event_rows():
+                    if not scan:
+                        return
+                    for (
+                        event_id,
+                        occurred_at,
+                        enrollment_id,
+                        research_session_id,
+                        event_type,
+                        source,
+                        emitter_id,
+                        emitter_sequence,
+                        envelope,
+                    ) in iter_export_events(
+                        db, study_id, enrollment_ids=scoped, window=window, categories=categories or None
+                    ):
+                        base = {
+                            "event_id": event_id,
+                            "occurred_at": occurred_at,
+                            "enrollment_id": enrollment_id,
+                            "participant_code": codes.get(enrollment_id),
+                            "arm_profile_id": arm_of.get(enrollment_id),
+                            "research_session_id": research_session_id,
+                            "event_type": event_type,
+                            "source": source,
+                        }
+                        envelope = envelope if isinstance(envelope, dict) else {}
+                        if export_format == "jsonl":
+                            yield {**base, "envelope": export_envelope(envelope, include_content=include_content)}
+                        else:
+                            yield {
+                                **base,
+                                "emitter_id": emitter_id,
+                                "emitter_sequence": emitter_sequence,
+                                **event_csv_row(envelope),
+                            }
+
+                columns["events"] = event_spec
+                yield from writer.iter_write_rows("events", event_spec, event_rows())
+
+            yield from writer.iter_write_json(
+                "manifest.json",
+                {
+                    "export_version": EXPORT_VERSION,
+                    "generated_at": now.isoformat(),
+                    "study": study_meta,
+                    "telemetry_policy": {
+                        "content_capture": content_captured,
+                        "allowed_field_classes": list(policy.get("allowed_field_classes") or []),
+                    },
+                    "assignment": {
+                        "strategy": strategy,
+                        "manual_override": manual_override_enabled(config),
+                        "formula": ASSIGNMENT_FORMULA if strategy == AssignmentStrategy.DETERMINISTIC_HASH.value else None,
+                        "arms": [
+                            {"index": index, "profile_id": str(profile_id), "selection_order": order, "profile_digest": digest}
+                            for index, (profile_id, order, digest) in enumerate(arm_rows)
+                        ],
+                    },
+                    "filters": {
+                        "datasets": selected,
+                        "format": export_format,
+                        "arms": applied["arms"],
+                        "participants": applied["participants"],
+                        "start": start,
+                        "end": end,
+                        "event_categories": categories or "all",
+                        "include_content": include_content,
+                    },
+                    "files": writer.counts,
+                    "columns": dictionary(columns),
+                    "notes": [
+                        "Participants are identified only by enrollment id and study-local participant code.",
+                        "Events deleted by retention or erasure are not included.",
+                        "Metrics and chats are computed over the exported date range, like the analytics page.",
+                    ],
+                },
+            )
+            yield from writer.iter_finish()
+            completed = True
+            logging.info(
+                "[Research/export] user %s exported study=%s datasets=%s format=%s include_content=%s files=%s",
+                current_user.user_id,
+                study_id,
+                ",".join(selected),
+                export_format,
+                include_content,
+                writer.counts,
+            )
+        finally:
+            if not completed:
+                logging.warning(
+                    "[Research/export] user %s interrupted study=%s datasets=%s format=%s files=%s",
+                    current_user.user_id,
+                    study_id,
+                    ",".join(selected),
+                    export_format,
+                    writer.counts,
+                )
+            _close_db_once()
+
     return StreamingResponse(
-        _stream(archive),
+        _generate_zip(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+        background=BackgroundTask(_close_db_once),
     )

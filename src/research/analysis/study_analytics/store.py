@@ -10,11 +10,12 @@ joins login identity (``research_participant``/``user``) and nothing writes.
 
 from __future__ import annotations
 
+from itertools import groupby
 import math
 import sys
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import String, and_, cast, func, literal_column, not_, or_, select, text
+from sqlalchemy import String, and_, case, cast, func, literal_column, not_, or_, select, text
 
 from database.research_schemas import (
     ResearchEnrollment,
@@ -31,6 +32,8 @@ from .metrics import (
     IDE_SOURCE,
     MAX_TIMELINE,
     PERMISSION_DECIDED_EVENT,
+    PERMISSION_REQUESTED_EVENT,
+    PLAN_EVENT,
     PROMPT_EVENT,
     RELAY_SOURCE,
     TIMELINE_EXCLUDED_EVENT_TYPES,
@@ -50,12 +53,14 @@ from .models import (
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     from sqlalchemy.orm import Session
 
 __all__ = [
     "enrollment_study_id",
+    "iter_events",
+    "iter_events_by_enrollment",
     "load_daily_event_counts",
     "load_events",
     "load_study_frame",
@@ -112,15 +117,25 @@ _EVENT_COLUMNS = (
     _metric("latency_ms"),
     _payload("plan_size"),
     # A small list of {"status", "count"} records (plan entry text is never
-    # captured); null on every other event type.
-    _ENVELOPE["payload"]["plan_status_counts"],
+    # captured); gate JSONB extraction to plan.updated events only.
+    case(
+        (ResearchEvent.event_type == PLAN_EVENT, _ENVELOPE["payload"]["plan_status_counts"]),
+        else_=None,
+    ),
     # The ACP chat and its lifecycle (research.telemetry.chat_lifecycle).
     _payload("session_id"),
     _payload("acp_method"),
     _payload("end_reason"),
     _payload("selected_option_id"),
-    func.coalesce(
-        _ENVELOPE["payload"]["options"].contains([{"option_id": REVISE_OPTION_ID}]), False
+    case(
+        (
+            ResearchEvent.event_type == PERMISSION_REQUESTED_EVENT,
+            func.coalesce(
+                _ENVELOPE["payload"]["options"].contains([{"option_id": REVISE_OPTION_ID}]),
+                False,
+            ),
+        ),
+        else_=False,
     ),
 )
 
@@ -357,24 +372,17 @@ def load_study_frame(
     ]
 
     assignment_snapshot = StudyAssignment.profile_snapshot_json
-    assignment_statement = (
-        select(
-            StudyAssignment.enrollment_id,
-            StudyAssignment.agent_profile_id,
-            StudyAssignment.status,
-            StudyAssignment.assigned_at,
-            assignment_snapshot["name"].astext,
-            assignment_snapshot["model"].astext,
-            assignment_snapshot["framework_version"].astext,
-            assignment_snapshot["max_context_tokens"].astext,
-            StudyAssignment.strategy,
-        )
-        .join(
-            ResearchEnrollment,
-            StudyAssignment.enrollment_id == ResearchEnrollment.enrollment_id,
-        )
-        .where(ResearchEnrollment.study_id == study_id)
-    )
+    assignment_statement = select(
+        StudyAssignment.enrollment_id,
+        StudyAssignment.agent_profile_id,
+        StudyAssignment.status,
+        StudyAssignment.assigned_at,
+        assignment_snapshot["name"].astext,
+        assignment_snapshot["model"].astext,
+        assignment_snapshot["framework_version"].astext,
+        assignment_snapshot["max_context_tokens"].astext,
+        StudyAssignment.strategy,
+    ).where(StudyAssignment.study_id == study_id)
     if enrollment_id is not None:
         assignment_statement = assignment_statement.where(
             StudyAssignment.enrollment_id == enrollment_id
@@ -404,24 +412,17 @@ def load_study_frame(
         ) in session.execute(assignment_statement).all()
     ]
 
-    session_statement = (
-        select(
-            ResearchSessionRow.session_id,
-            ResearchSessionRow.enrollment_id,
-            ResearchSessionRow.state,
-            ResearchSessionRow.opened_at,
-            ResearchSessionRow.closed_at,
-            ResearchSessionRow.last_activity_at,
-            ResearchSessionRow.last_heartbeat_at,
-            ResearchSessionRow.close_reason,
-            ResearchSessionRow.created_at,
-        )
-        .join(
-            ResearchEnrollment,
-            ResearchSessionRow.enrollment_id == ResearchEnrollment.enrollment_id,
-        )
-        .where(ResearchEnrollment.study_id == study_id)
-    )
+    session_statement = select(
+        ResearchSessionRow.session_id,
+        ResearchSessionRow.enrollment_id,
+        ResearchSessionRow.state,
+        ResearchSessionRow.opened_at,
+        ResearchSessionRow.closed_at,
+        ResearchSessionRow.last_activity_at,
+        ResearchSessionRow.last_heartbeat_at,
+        ResearchSessionRow.close_reason,
+        ResearchSessionRow.created_at,
+    ).where(ResearchSessionRow.study_id == study_id)
     if enrollment_id is not None:
         session_statement = session_statement.where(
             ResearchSessionRow.enrollment_id == enrollment_id
@@ -455,15 +456,15 @@ def load_study_frame(
     )
 
 
-def load_events(
+def iter_events(
     session: Session,
     study_id: uuid.UUID,
     *,
     enrollment_id: Optional[uuid.UUID] = None,
     enrollment_ids: Optional[Collection[uuid.UUID]] = None,
     window: Optional[DateWindow] = None,
-) -> list[EventRow]:
-    """The metadata-only events the metric set reads (chunks excluded)."""
+) -> Iterator[EventRow]:
+    """Stream metadata-only analytic events (chunks excluded) in chronological order."""
     statement = _scoped(
         select(*_EVENT_COLUMNS),
         study_id,
@@ -486,7 +487,63 @@ def load_events(
     # study); this query is always read to the end, so plan it as one.
     session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
     result = session.execute(statement.execution_options(yield_per=_EVENT_BATCH_SIZE))
-    return [_event_row(row) for row in result]
+    for row in result:
+        yield _event_row(row)
+
+
+def load_events(
+    session: Session,
+    study_id: uuid.UUID,
+    *,
+    enrollment_id: Optional[uuid.UUID] = None,
+    enrollment_ids: Optional[Collection[uuid.UUID]] = None,
+    window: Optional[DateWindow] = None,
+) -> list[EventRow]:
+    """The metadata-only events the metric set reads (chunks excluded)."""
+    return list(
+        iter_events(
+            session,
+            study_id,
+            enrollment_id=enrollment_id,
+            enrollment_ids=enrollment_ids,
+            window=window,
+        )
+    )
+
+
+def iter_events_by_enrollment(
+    session: Session,
+    study_id: uuid.UUID,
+    *,
+    enrollment_ids: Optional[Collection[uuid.UUID]] = None,
+    window: Optional[DateWindow] = None,
+) -> Iterator[tuple[str, list[EventRow]]]:
+    """Stream analytic events grouped by enrollment_id in one index-ordered scan.
+
+    Holds only one enrollment's events in memory at a time, aligning with
+    ``idx_research_event_study_enrollment_occurred_at`` so longitudinal studies
+    with hundreds of participants stay bounded by the largest single enrollment.
+    """
+    statement = _scoped(
+        select(*_EVENT_COLUMNS),
+        study_id,
+        enrollment_ids=enrollment_ids,
+        window=window,
+    ).where(
+        ResearchEvent.event_type.in_(sorted(ANALYTIC_EVENT_TYPES)),
+        not_(_chunk_clause()),
+    )
+    statement = statement.order_by(
+        ResearchEvent.enrollment_id.asc(),
+        ResearchEvent.occurred_at.asc(),
+        ResearchEvent.emitter_id.asc(),
+        ResearchEvent.emitter_sequence.asc(),
+    )
+    session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
+    result = session.execute(statement.execution_options(yield_per=_EVENT_BATCH_SIZE))
+    for enrollment_key, group in groupby(result, key=lambda r: r[0] or ""):
+        if enrollment_key:
+            yield enrollment_key, [_event_row(row) for row in group]
 
 
 def load_timeline(

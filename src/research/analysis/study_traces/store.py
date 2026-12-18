@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import String, and_, cast, func, literal, or_, select, tuple_
+from sqlalchemy import String, and_, cast, func, literal, or_, select, text, tuple_
 
 from database.research_schemas import ResearchEvent
 
@@ -37,7 +37,7 @@ _ORDER = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TraceRow:
     """One retained ACP event of a chat, with its stored envelope parts."""
 
@@ -118,6 +118,8 @@ def iter_chat_events(
             )
         )
     statement = statement.order_by(*(column.asc() for column in _ORDER))
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
     for row in session.execute(statement.execution_options(yield_per=_BATCH_SIZE)):
         (
             event_id,

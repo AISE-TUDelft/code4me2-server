@@ -21,6 +21,7 @@ case, handled as a normalization branch rather than the default.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -29,12 +30,46 @@ import os
 import re
 import time
 import uuid
+import weakref
 from collections import Counter
 from typing import TYPE_CHECKING, AbstractSet, Any, Optional
 
 import httpx
 from fastapi import Response
 from fastapi.responses import StreamingResponse
+
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[float, httpx.AsyncClient]]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _acquire_upstream_client(timeout_seconds: float) -> tuple[httpx.AsyncClient, bool]:
+    """Return ``(client, caller_must_close)``.
+
+    Reuses a pooled ``httpx.AsyncClient`` per event loop in production so
+    upstream LLM calls keep TCP/TLS sessions alive. Falls back to an owned
+    fresh client whenever ``httpx.AsyncClient`` is monkeypatched (e.g. unit
+    tests injecting ``MockTransport``).
+    """
+    if httpx.AsyncClient is not _ORIGINAL_ASYNC_CLIENT:
+        return httpx.AsyncClient(timeout=timeout_seconds), True
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return httpx.AsyncClient(timeout=timeout_seconds), True
+    per_loop = _LOOP_CLIENTS.get(loop)
+    if per_loop is None:
+        per_loop = {}
+        _LOOP_CLIENTS[loop] = per_loop
+    client = per_loop.get(timeout_seconds)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=timeout_seconds,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=40),
+        )
+        per_loop[timeout_seconds] = client
+    return client, False
 
 from agents import provider as provider_module
 from agents.event_writer import write_model_call_event, write_tool_call_events
@@ -335,97 +370,84 @@ async def run_inference(
             1 for m in messages if isinstance(m, dict) and m.get("role") == "assistant"
         )
 
-    context_window_size_bytes = len(
-        json.dumps(current_messages, default=str).encode("utf-8")
-    )
-
-    # Detect whether this request belongs to a new chat session within the same
-    # task, by comparing a fingerprint of the first message against the previous
-    # request's. A *changed* first message means a brand-new chat was started;
-    # the same first message with a shorter array is more likely context
-    # compaction, which is not a new session.
     message_count = len(current_messages)
-    first_message_hash: Optional[str] = (
-        hashlib.sha256(
-            json.dumps(current_messages[0], default=str, sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        if current_messages
-        else None
-    )
+    context_window_size_bytes = 0
+    first_message_hash: Optional[str] = None
     chat_session_index = 0
     new_session_detected = False
     prev_message_count = 0
     prev_call_at: Optional[datetime] = None
-    # span_id of the previous model_call — the parent of any tool calls the
-    # agent has executed since, because it was that response which requested them.
     prev_model_call_span_id: Optional[str] = None
     approval_policy: Optional[str] = None
-    meta_request = is_meta_request(current_messages)
+    meta_request = False
 
-    db_lookup = app.get_db_session()
-    try:
-        last_event = crud.get_last_agent_event_for_session(
-            db_lookup, session_uuid, event_type="model_call"
-        )
-        if last_event:
-            prev_call_at = last_event.created_at
-            prev_model_call_span_id = last_event.span_id
-            prev_first_hash = last_event.first_message_hash
-            chat_session_index = last_event.chat_session_index or 0
-            if meta_request:
-                # Auxiliary request (tool-call summary / chat-title generation):
-                # its message array is unrelated to the main chat, so pass the
-                # previous session-tracking state through unchanged rather than
-                # treating this as a new session — or letting it mask a real one
-                # on the next call.
-                first_message_hash = prev_first_hash
-                message_count = last_event.message_count or message_count
-                prev_message_count = message_count
-            elif prev_first_hash is not None and prev_first_hash != first_message_hash:
-                new_session_detected = True
-                chat_session_index += 1
-            else:
-                prev_message_count = last_event.message_count or 0
-
-        task = crud.get_agent_task(db_lookup, task_uuid)
-        if task is not None:
-            approval_policy = task.approval_policy
-            # framework_version is a per-task property. Backfill the concrete
-            # version the proxy observed (e.g. "goose 1.x") over the profile's
-            # coarse runtime name, once, rather than on every event.
-            if observed_framework and not task.framework_version:
-                crud.set_agent_task_framework_version(
-                    db_lookup, task_uuid, observed_framework
-                )
-            task_description = task.task_description
-            # task_description is the user's first message — content, so only
-            # derive and persist it when the user opted into content storage.
-            if task_description is None and content_included:
-                first_user_text = first_user_message_text(
-                    current_messages, is_responses_api=is_responses_api
-                )
-                if first_user_text:
-                    crud.set_agent_task_description(
-                        db_lookup, task_uuid, snippet(first_user_text)
-                    )
-    except Exception as e:
-        logging.warning(
-            f"[Agent/inference] session-state lookup failed for task={task_uuid} — {e}"
-        )
-    finally:
-        db_lookup.close()
-
-    # Tool calls the agent executed locally appear, fully resolved, in the
-    # messages appended since our last call. Emit one tool_call event per
-    # call/result pair so we don't need a reporting hook inside the agent.
-    if 0 <= prev_message_count <= len(current_messages):
-        new_messages = current_messages[prev_message_count:]
-    else:
-        new_messages = current_messages
-    tool_executions = extract_tool_executions(
-        new_messages, is_responses_api=is_responses_api
-    )
     if record_observation_events:
+        context_window_size_bytes = len(
+            json.dumps(current_messages, default=str).encode("utf-8")
+        )
+        first_message_hash = (
+            hashlib.sha256(
+                json.dumps(current_messages[0], default=str, sort_keys=True).encode("utf-8")
+            ).hexdigest()
+            if current_messages
+            else None
+        )
+        meta_request = is_meta_request(current_messages)
+
+        db_lookup = app.get_db_session()
+        try:
+            last_event = crud.get_last_agent_event_for_session(
+                db_lookup, session_uuid, event_type="model_call"
+            )
+            if last_event:
+                prev_call_at = last_event.created_at
+                prev_model_call_span_id = last_event.span_id
+                prev_first_hash = last_event.first_message_hash
+                chat_session_index = last_event.chat_session_index or 0
+                if meta_request:
+                    first_message_hash = prev_first_hash
+                    message_count = last_event.message_count or message_count
+                    prev_message_count = message_count
+                elif prev_first_hash is not None and prev_first_hash != first_message_hash:
+                    new_session_detected = True
+                    chat_session_index += 1
+                else:
+                    prev_message_count = last_event.message_count or 0
+
+            task = crud.get_agent_task(db_lookup, task_uuid)
+            if task is not None:
+                approval_policy = task.approval_policy
+                if (
+                    observed_framework
+                    and not task.framework_version
+                    and not task.observed_framework_version
+                ):
+                    crud.set_agent_task_framework_version(
+                        db_lookup, task_uuid, observed_framework
+                    )
+                task_description = task.task_description
+                if task_description is None and content_included:
+                    first_user_text = first_user_message_text(
+                        current_messages, is_responses_api=is_responses_api
+                    )
+                    if first_user_text:
+                        crud.set_agent_task_description(
+                            db_lookup, task_uuid, snippet(first_user_text)
+                        )
+        except Exception as e:
+            logging.warning(
+                f"[Agent/inference] session-state lookup failed for task={task_uuid} — {e}"
+            )
+        finally:
+            db_lookup.close()
+
+        if 0 <= prev_message_count <= len(current_messages):
+            new_messages = current_messages[prev_message_count:]
+        else:
+            new_messages = current_messages
+        tool_executions = extract_tool_executions(
+            new_messages, is_responses_api=is_responses_api
+        )
         write_tool_call_events(
             app,
             task_uuid,
@@ -625,7 +647,7 @@ async def run_inference(
             else None
         )
 
-        stream_client = httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT_SECONDS)
+        stream_client, owns_stream_client = _acquire_upstream_client(_UPSTREAM_TIMEOUT_SECONDS)
         stream_request = stream_client.build_request(
             "POST",
             upstream_url,
@@ -635,7 +657,8 @@ async def run_inference(
         try:
             upstream_stream = await stream_client.send(stream_request, stream=True)
         except httpx.HTTPError as error:
-            await stream_client.aclose()
+            if owns_stream_client:
+                await stream_client.aclose()
             if meter is not None:
                 await meter.resolve_transport_error(error)
             return _upstream_unreachable(error)
@@ -647,7 +670,8 @@ async def run_inference(
             error_body = await upstream_stream.aread()
             retry_after = _retry_after_seconds(upstream_stream.headers, error_body)
             await upstream_stream.aclose()
-            await stream_client.aclose()
+            if owns_stream_client:
+                await stream_client.aclose()
             if meter is not None:
                 # The provider refused before generating: nothing was billed.
                 await meter.resolve_upstream_error(upstream_stream.status_code)
@@ -707,7 +731,8 @@ async def run_inference(
                 logging.warning(f"[Agent/inference] stream aborted mid-flight — {e}")
             finally:
                 await upstream_stream.aclose()
-                await stream_client.aclose()
+                if owns_stream_client:
+                    await stream_client.aclose()
                 if tool_call_filter is not None and tool_call_filter.withheld:
                     _log_withheld_tool_calls(request_id, tool_call_filter.withheld)
                 if tool_call_filter is not None and tool_call_filter.dropped:
@@ -764,15 +789,18 @@ async def run_inference(
             headers=meter.response_headers() if meter is not None else None,
         )
 
+    client, owns_client = _acquire_upstream_client(_UPSTREAM_TIMEOUT_SECONDS)
     try:
-        async with httpx.AsyncClient(timeout=_UPSTREAM_TIMEOUT_SECONDS) as client:
-            upstream_resp = await client.post(
-                upstream_url, content=body_bytes, headers=upstream_headers
-            )
+        upstream_resp = await client.post(
+            upstream_url, content=body_bytes, headers=upstream_headers
+        )
     except httpx.HTTPError as error:
         if meter is not None:
             await meter.resolve_transport_error(error)
         return _upstream_unreachable(error)
+    finally:
+        if owns_client:
+            await client.aclose()
 
     latency_ms = int((time.monotonic() - t0) * 1000)
 

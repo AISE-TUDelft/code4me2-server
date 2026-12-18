@@ -151,36 +151,21 @@ def _verify_receipt_capability(
     )
 
 
-def _ingestion_kill_switch_check(db, payload: TelemetryBatchRequestV1):
-    """DB-backed kill-switch predicate scoped to the batch's active subject.
+def _context_kill_switch_check(db):
+    """DB-backed kill-switch predicate using the locked ingestion anchor context.
 
-    The batch is anchored by its first in-scope event (matching the ingestion
-    service's anchor rule), so the check blocks exactly the study/revision/
-    enrollment the accepted events would be attributed to.
+    Avoids duplicate pre-lock ``SELECT`` lookups on ``research_session`` and
+    ``research_enrollment`` while keeping the exact study/enrollment scoping.
     """
-    for event in payload.events:
-        if (
-            event.enrollment_id is None
-            or event.research_session_id is None
-        ):
-            continue
-        session_row = session_store.get_session(db, event.research_session_id)
-        if session_row is None:
-            continue
-        enrollment_row = identity_store.get_enrollment(db, event.enrollment_id)
-        if enrollment_row is None:
-            continue
-        study_id = session_row.study_id
-        return operations_store.db_kill_switch_check(
+
+    def check(context) -> bool:
+        return operations_store.is_kill_switch_engaged(
             db,
-            study_id=study_id,
-            enrollment_id=event.enrollment_id,
+            study_id=context.study_id,
+            enrollment_id=context.enrollment_id,
         )
 
-    def _never_engaged() -> bool:
-        return False
-
-    return _never_engaged
+    return check
 
 
 def _enrollment_resolver(db):
@@ -257,7 +242,7 @@ def submit_telemetry_batch(
             session_resolver=_session_resolver(db),
             store=store,
             now=_now(),
-            kill_switch_check=_ingestion_kill_switch_check(db, payload),
+            context_kill_switch_check=_context_kill_switch_check(db),
             privacy_policy_resolver=_privacy_policy_resolver(db),
             late_event_grace_seconds=LATE_EVENT_GRACE_SECONDS,
         )

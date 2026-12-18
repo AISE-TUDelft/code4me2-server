@@ -15,6 +15,7 @@ unknown), never fabricated zeros.
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -88,8 +89,11 @@ def _filters(
     conditions = ["t.created_at BETWEEN :start_time AND :end_time"]
     is_admin = bool(getattr(current_user, "is_admin", False))
     if is_admin and user_id:
-        params["user_id"] = user_id
-        conditions.append("CAST(t.owner_user_id AS TEXT) = :user_id")
+        try:
+            params["user_id"] = str(uuid.UUID(str(user_id)))
+            conditions.append("t.owner_user_id = CAST(:user_id AS UUID)")
+        except ValueError:
+            conditions.append("FALSE")
     elif not is_admin:
         params["user_id"] = str(current_user.user_id)
         conditions.append("t.owner_user_id = CAST(:user_id AS UUID)")
@@ -165,10 +169,11 @@ def agent_overview(
                     'system.agent.crashed', 'unknown_source_event')
                     AND {_LEGACY_KIND} IS NULL) AS observed_failures,
                 COUNT(*) FILTER (WHERE {_LEGACY_KIND} = 'model_call'
+                    AND ({_UPSTREAM}) ~ '^[0-9]+$'
                     AND ({_UPSTREAM})::int >= 200 AND ({_UPSTREAM})::int < 400)
                     AS successful_model_calls,
                 COUNT(*) FILTER (WHERE {_LEGACY_KIND} = 'model_call'
-                    AND ({_UPSTREAM})::int = 429) AS rate_limit_retries,
+                    AND ({_UPSTREAM}) = '429') AS rate_limit_retries,
                 SUM({_USAGE}) FILTER (WHERE {_LEGACY_KIND} = 'model_call') AS event_tokens,
                 SUM({_PROMPT_TOKENS}) FILTER (WHERE {_LEGACY_KIND} = 'model_call')
                     AS provider_input_tokens,
@@ -233,18 +238,28 @@ def agent_overview(
     run_rows = db.execute(
         text(
             f"""
+            WITH recent_tasks AS (
+                SELECT
+                    t.task_id, t.agent_profile, t.framework_version, t.model, t.status,
+                    t.total_steps, t.created_at, t.started_at, t.completed_at,
+                    t.external_run_id
+                FROM agent_task t
+                WHERE {where}
+                ORDER BY t.created_at DESC
+                LIMIT 25
+            )
             SELECT
                 t.task_id, t.agent_profile, t.framework_version, t.model, t.status,
                 t.total_steps, t.created_at, t.started_at, t.completed_at,
                 COUNT(e.event_id) FILTER (WHERE {_LEGACY_KIND} = 'model_call') AS model_calls,
                 COUNT(e.event_id) FILTER (WHERE {_LEGACY_KIND} = 'tool_call') AS tool_calls,
                 COUNT(e.event_id) FILTER (WHERE {_LEGACY_KIND} = 'tool_failed') AS failures
-            FROM agent_task t
+            FROM recent_tasks t
             LEFT JOIN research_event e ON e.agent_run_id = t.external_run_id
-            WHERE {where}
-            GROUP BY t.task_id
+            GROUP BY
+                t.task_id, t.agent_profile, t.framework_version, t.model, t.status,
+                t.total_steps, t.created_at, t.started_at, t.completed_at
             ORDER BY t.created_at DESC
-            LIMIT 25
             """
         ),
         params,
@@ -275,22 +290,25 @@ def agent_overview(
             f"""
             SELECT
                 CASE
-                    WHEN {_LATENCY} < 250 THEN '<250ms'
-                    WHEN {_LATENCY} < 500 THEN '250-499ms'
-                    WHEN {_LATENCY} < 1000 THEN '500-999ms'
-                    WHEN {_LATENCY} < 2000 THEN '1-2s'
+                    WHEN lat < 250 THEN '<250ms'
+                    WHEN lat < 500 THEN '250-499ms'
+                    WHEN lat < 1000 THEN '500-999ms'
+                    WHEN lat < 2000 THEN '1-2s'
                     ELSE '2s+'
                 END AS bucket,
                 CASE
-                    WHEN {_LATENCY} < 250 THEN 1
-                    WHEN {_LATENCY} < 500 THEN 2
-                    WHEN {_LATENCY} < 1000 THEN 3
-                    WHEN {_LATENCY} < 2000 THEN 4
+                    WHEN lat < 250 THEN 1
+                    WHEN lat < 500 THEN 2
+                    WHEN lat < 1000 THEN 3
+                    WHEN lat < 2000 THEN 4
                     ELSE 5
                 END AS bucket_order,
                 COUNT(*) AS calls
-            {_EVENT_JOIN}
-            WHERE {where} AND {_LEGACY_KIND} = 'model_call' AND {_LATENCY} IS NOT NULL
+            FROM (
+                SELECT {_LATENCY} AS lat
+                {_EVENT_JOIN}
+                WHERE {where} AND {_LEGACY_KIND} = 'model_call' AND {_LATENCY} IS NOT NULL
+            ) sub
             GROUP BY 1, 2
             ORDER BY bucket_order
             """
@@ -319,7 +337,7 @@ def agent_overview(
             SELECT
                 CASE
                     WHEN {_LEGACY_KIND} = 'tool_failed' THEN 'tool_failed'
-                    WHEN ({_UPSTREAM})::int >= 400 THEN 'upstream_' || ({_UPSTREAM})
+                    WHEN ({_UPSTREAM}) ~ '^[0-9]+$' AND ({_UPSTREAM})::int >= 400 THEN 'upstream_' || ({_UPSTREAM})
                     ELSE e.event_type
                 END AS reason,
                 COUNT(*) AS events
@@ -327,7 +345,7 @@ def agent_overview(
             WHERE {where}
               AND (
                 {_LEGACY_KIND} = 'tool_failed'
-                OR ({_UPSTREAM})::int >= 400
+                OR (({_UPSTREAM}) ~ '^[0-9]+$' AND ({_UPSTREAM})::int >= 400)
                 OR e.event_type IN ('agent.error', 'system.proxy.error', 'system.agent.crashed')
               )
             GROUP BY 1
@@ -474,11 +492,15 @@ def agent_run_detail(
     task_id: str,
 ) -> Optional[dict[str, Any]]:
     """Return one owner-scoped run and its canonical events, or ``None``."""
-    params: dict[str, Any] = {"task_id": task_id}
+    try:
+        canonical_task_id = str(uuid.UUID(str(task_id)))
+    except ValueError:
+        return None
+    params: dict[str, Any] = {"task_id": canonical_task_id}
     owner_filter = ""
     if not getattr(current_user, "is_admin", False):
         params["user_id"] = str(current_user.user_id)
-        owner_filter = "AND CAST(t.owner_user_id AS TEXT) = :user_id"
+        owner_filter = "AND t.owner_user_id = CAST(:user_id AS UUID)"
 
     task = db.execute(
         text(
@@ -487,7 +509,7 @@ def agent_run_detail(
                    t.status, t.total_steps, t.created_at, t.started_at, t.completed_at,
                    t.external_run_id
             FROM agent_task t
-            WHERE CAST(t.task_id AS TEXT) = :task_id {owner_filter}
+            WHERE t.task_id = CAST(:task_id AS UUID) {owner_filter}
             """
         ),
         params,

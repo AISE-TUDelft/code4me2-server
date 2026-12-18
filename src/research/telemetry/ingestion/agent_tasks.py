@@ -80,21 +80,49 @@ def ensure_agent_tasks_for_ack(
     grouped = _acknowledged_run_events(payload, ack)
     if not grouped:
         return []
+    # Fast path ONLY for already-linked runs carrying ordinary (non-completion)
+    # events. Never finalize a task from the request payload alone: receipt
+    # replays echo stored ACKs without re-validating newly submitted payloads,
+    # so both task creation and finalization must verify stored ResearchEvent
+    # rows, retention state, enrollment, and participant ownership.
+    needs_db_verify: dict[str, list] = {}
+    existing_by_run: dict[str, object] = {}
+    for run_id, events in grouped.items():
+        existing = crud.get_agent_task_by_external_run_id(db, run_id)
+        has_completion = any(
+            getattr(event, "event_type", None) == RUN_COMPLETED_EVENT_TYPE
+            for event in events
+        )
+        if existing is not None and not has_completion:
+            continue
+        if existing is not None:
+            existing_by_run[run_id] = existing
+        needs_db_verify[run_id] = events
+    if not needs_db_verify:
+        return []
     rows = db.execute(
         select(
             ResearchEvent.event_id,
             ResearchEvent.enrollment_id,
             ResearchEvent.research_session_id,
+            ResearchEvent.event_type,
+            ResearchEvent.retention_state,
+            ResearchEvent.envelope_json,
         ).where(
             ResearchEvent.event_id.in_(
-                [event.event_id for events in grouped.values() for event in events]
+                [event.event_id for events in needs_db_verify.values() for event in events]
             )
         )
     ).all()
-    stored = {row.event_id: row for row in rows}
+    stored = {
+        row.event_id: row
+        for row in rows
+        if getattr(row, "retention_state", None) != "DELETED"
+    }
     created: list = []
-    for run_id, events in grouped.items():
-        row = next((stored[e.event_id] for e in events if e.event_id in stored), None)
+    for run_id, events in needs_db_verify.items():
+        stored_events = [stored[e.event_id] for e in events if e.event_id in stored]
+        row = stored_events[0] if stored_events else None
         if row is None or row.enrollment_id is None:
             continue
         enrollment = identity_store.get_enrollment(db, row.enrollment_id)
@@ -103,9 +131,17 @@ def ensure_agent_tasks_for_ack(
         participant = identity_store.get_participant(db, enrollment.participant_id)
         if participant is None or participant.account_id is None:
             continue
-        existing = crud.get_agent_task_by_external_run_id(db, run_id)
+        existing = existing_by_run.get(run_id)
         if existing is not None:
-            _finalize_if_completed(db, existing, events)
+            # Verify ownership/enrollment association before finalizing from
+            # persisted completion events only.
+            task_enrollment = getattr(existing, "enrollment_id", None)
+            task_owner = getattr(existing, "owner_user_id", None)
+            if (task_enrollment is not None and task_enrollment != enrollment.enrollment_id) or (
+                task_owner is not None and task_owner != participant.account_id
+            ):
+                continue
+            _finalize_if_completed_stored(db, existing, stored_events)
             continue
         before_create(participant.account_id)
         if db.execute(
@@ -113,6 +149,17 @@ def ensure_agent_tasks_for_ack(
                 ResearchEnrollment.enrollment_id == enrollment.enrollment_id
             )
         ).first() is None:
+            continue
+        # Re-check after acquiring the account lock in case a concurrent batch
+        # created the task before we entered before_create.
+        existing = crud.get_agent_task_by_external_run_id(db, run_id)
+        if existing is not None:
+            task_enrollment = getattr(existing, "enrollment_id", None)
+            task_owner = getattr(existing, "owner_user_id", None)
+            if (task_enrollment is None or task_enrollment == enrollment.enrollment_id) and (
+                task_owner is None or task_owner == participant.account_id
+            ):
+                _finalize_if_completed_stored(db, existing, stored_events)
             continue
         try:
             task = crud.create_agent_task(
@@ -136,21 +183,27 @@ def ensure_agent_tasks_for_ack(
         logger.info(
             "linked ACP run %s to agent_task %s", run_id, getattr(task, "task_id", "?")
         )
-        _finalize_if_completed(db, task, events)
+        _finalize_if_completed_stored(db, task, stored_events)
     return created
 
 
-def _finalize_if_completed(db: Session, task, events: list) -> None:
-    """Finalize ``task`` once its run's completion event was acknowledged."""
+def _finalize_if_completed_stored(db: Session, task, stored_rows: list) -> None:
+    """Finalize ``task`` once a persisted non-deleted completion event is confirmed."""
     if getattr(task, "status", None) not in (None, "pending", "running"):
         return
     completed = next(
-        (event for event in events if getattr(event, "event_type", None) == RUN_COMPLETED_EVENT_TYPE),
+        (
+            row
+            for row in stored_rows
+            if getattr(row, "event_type", None) == RUN_COMPLETED_EVENT_TYPE
+        ),
         None,
     )
     if completed is None:
         return
-    payload = getattr(completed, "payload", None) or {}
+    envelope = getattr(completed, "envelope_json", None) or {}
+    payload = envelope.get("payload") if isinstance(envelope, dict) else {}
+    payload = payload if isinstance(payload, dict) else {}
     outcome = str(payload.get("outcome") or payload.get("status") or "").lower()
     status = (
         "cancelled" if "cancel" in outcome

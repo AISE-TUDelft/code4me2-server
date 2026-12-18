@@ -10,6 +10,7 @@ import {
   formatNumber,
   formatPercent,
   humanize,
+  shortDay,
 } from "../../utils/format";
 import ChatTrace from "./ChatTrace";
 import {
@@ -101,13 +102,6 @@ const eventTone = (event) => {
   if (type.startsWith("agent.message")) return "primary";
   if (type.startsWith("ide")) return "neutral";
   return "neutral";
-};
-
-const shortDay = (date) => {
-  const parsed = new Date(`${date}T00:00:00Z`);
-  return Number.isNaN(parsed.getTime())
-    ? date
-    : parsed.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 };
 
 const eventDetail = (event) =>

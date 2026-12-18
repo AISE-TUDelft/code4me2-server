@@ -13,7 +13,8 @@ import io
 import json
 import tempfile
 import zipfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Optional
@@ -37,6 +38,7 @@ __all__ = [
     "SESSION_COLUMNS",
     "Column",
     "ExportWriter",
+    "StreamingExportWriter",
     "csv_cell",
     "event_csv_row",
     "export_envelope",
@@ -319,6 +321,112 @@ class ExportWriter:
         self.zip.close()
         self.file.seek(0)
         return self.file
+
+
+class _StreamingZipSink(io.RawIOBase):
+    """Non-seekable byte sink so ``zipfile.ZipFile`` emits streaming Data Descriptors."""
+
+    def __init__(self) -> None:
+        self._chunks: deque[bytes] = deque()
+        self._buffered = 0
+        self._position = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._position
+
+    def write(self, b: Any) -> int:
+        data = bytes(b)
+        if data:
+            self._chunks.append(data)
+            self._buffered += len(data)
+            self._position += len(data)
+        return len(data)
+
+    def drain(self, min_bytes: int = 0) -> bytes:
+        if not self._chunks or self._buffered < min_bytes:
+            return b""
+        data = b"".join(self._chunks)
+        self._chunks.clear()
+        self._buffered = 0
+        return data
+
+
+class StreamingExportWriter:
+    """Writes datasets into a true streaming ZIP without buffering before byte 1.
+
+    Using a non-seekable sink causes Python's ``zipfile`` to emit ZIP Data
+    Descriptors so compressed bytes can be yielded immediately as rows stream
+    from PostgreSQL, defeating origin idle timeouts (e.g. Cloudflare ~100s) and
+    avoiding temporary-file spooling.
+    """
+
+    def __init__(self, export_format: str, *, chunk_bytes: int = 64 * 1024) -> None:
+        self.format = export_format
+        self._chunk_bytes = max(4 * 1024, int(chunk_bytes))
+        self._sink = _StreamingZipSink()
+        self.zip = zipfile.ZipFile(self._sink, "w", compression=zipfile.ZIP_DEFLATED)
+        self.counts: dict[str, int] = {}
+
+    def iter_write_rows(
+        self, name: str, columns: Sequence[Column], rows: Iterable[Mapping[str, Any]]
+    ) -> Iterator[bytes]:
+        filename = f"{name}.{self.format}"
+        count = 0
+        with self.zip.open(filename, "w", force_zip64=True) as raw:
+            stream = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            if self.format == "csv":
+                writer = csv.writer(stream)
+                writer.writerow([column.name for column in columns])
+                for row in rows:
+                    writer.writerow([csv_cell(row.get(column.name)) for column in columns])
+                    count += 1
+                    if count % 256 == 0:
+                        stream.flush()
+                        chunk = self._sink.drain(self._chunk_bytes)
+                        if chunk:
+                            yield chunk
+            else:
+                for row in rows:
+                    stream.write(
+                        json.dumps(
+                            {column.name: row.get(column.name) for column in columns},
+                            ensure_ascii=False,
+                            default=_json_default,
+                        )
+                    )
+                    stream.write("\n")
+                    count += 1
+                    if count % 256 == 0:
+                        stream.flush()
+                        chunk = self._sink.drain(self._chunk_bytes)
+                        if chunk:
+                            yield chunk
+            stream.flush()
+            stream.detach()
+        self.counts[filename] = count
+        tail = self._sink.drain(0)
+        if tail:
+            yield tail
+
+    def iter_write_json(self, name: str, document: Any) -> Iterator[bytes]:
+        self.zip.writestr(
+            name, json.dumps(document, indent=2, ensure_ascii=False, default=_json_default)
+        )
+        chunk = self._sink.drain(0)
+        if chunk:
+            yield chunk
+
+    def iter_finish(self) -> Iterator[bytes]:
+        self.zip.close()
+        tail = self._sink.drain(0)
+        if tail:
+            yield tail
 
 
 def dictionary(columns_by_dataset: Mapping[str, Sequence[Column]]) -> dict[str, dict[str, str]]:

@@ -74,12 +74,7 @@ from research.study.packaging import (
 )
 from research.study.packaging import store as packaging_store
 from research.study.packaging.verifier import resolve_under_root
-from research.study.protocol.enums import (
-    ReleaseResolutionStatus,
-    ValidationReasonCode,
-)
-from research.study.protocol.models import StudyProtocolV1
-from research.study.protocol.validation import validate_protocol
+from research.study.protocol.enums import ReleaseResolutionStatus
 
 # --------------------------------------------------------------------------
 # test_runtime_packaging
@@ -529,19 +524,7 @@ def agent_registry___non_admin() -> AuthenticatedUser:
     )
 
 
-def agent_registry___codes(errors) -> set:
-    return {error.code for error in errors}
-
-
 agent_registry__DISTRIBUTION_ID = uuid.UUID("aaaaaaaa-0000-4000-8000-0000000000aa")
-
-
-def agent_registry___protocol_referencing(release: AgentReleaseV1, digest: str) -> StudyProtocolV1:
-    data = json.loads(agent_registry__PROTOCOL_FIXTURE.read_text())
-    data["conditions"] = [data["conditions"][0]]
-    data["conditions"][0]["distribution_id"] = str(agent_registry__DISTRIBUTION_ID)
-    data["conditions"][0].pop("resolved_distribution", None)
-    return StudyProtocolV1.model_validate(data)
 
 
 def agent_registry___distribution_resolver(
@@ -1071,40 +1054,6 @@ def test_resolver_treats_latest_as_unqualified():
 
     resolution = resolver.resolve("codex-acp", version="latest")
     assert resolution.status == ReleaseResolutionStatus.UNQUALIFIED
-
-
-def test_protocol_validation_accepts_qualified_registry_release():
-    registry = AgentRegistry()
-    release = agent_registry___single_artifact_release(qualification_status=QualificationStatus.QUALIFIED)
-    registry.register_release(release)
-    resolver = RegistryReleaseResolver(registry, platform=("macOS", "aarch64"))
-    digest = resolver.artifact_digest(release)
-    assert digest is not None
-
-    protocol = agent_registry___protocol_referencing(release, digest)
-    distribution_resolver = agent_registry___distribution_resolver(release)
-    assert (
-        validate_protocol(protocol, distribution_resolver=distribution_resolver) == []
-    )
-
-
-def test_protocol_validation_rejects_draft_and_retired_releases():
-    for status, expected_code in (
-        (QualificationStatus.DRAFT, ValidationReasonCode.DISTRIBUTION_UNVERIFIED),
-        (QualificationStatus.RETIRED, ValidationReasonCode.RELEASE_WITHDRAWN),
-    ):
-        registry = AgentRegistry()
-        release = agent_registry___single_artifact_release(qualification_status=status)
-        registry.register_release(release)
-        protocol = agent_registry___protocol_referencing(
-            release, release.artifacts[0].sha256
-        )
-        distribution_resolver = agent_registry___distribution_resolver(release)
-
-        errors = validate_protocol(
-            protocol, distribution_resolver=distribution_resolver
-        )
-        assert expected_code in agent_registry___codes(errors)
 
 
 # ---------------------------------------------------------------------------

@@ -43,9 +43,15 @@ e2e/.browser-venv/
 Dockerfile*
 docker-compose*.yml
 
-# Development-only scripts (e.g. the guarded research-study seeder) must never
-# be baked into the server image.
+# Development-only scripts and non-runtime artifacts must never be baked into
+# the backend image (performance_and_analysis alone is >5 MB of old .db/.csv).
 scripts/dev/
+src/performance_and_analysis/
+tests/
+docs/
+e2e/
+openapi.json
+populate_test_data.py
 
 # OS
 .DS_Store

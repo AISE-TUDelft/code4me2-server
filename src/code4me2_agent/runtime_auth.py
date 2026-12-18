@@ -792,6 +792,76 @@ class AcpBackendAuthorization:
                     exc,
                 )
 
+    def _json_http_call(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, str] | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        label: str,
+        error_message: str,
+        redact_grant: bool = False,
+    ) -> dict:
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        http_request = request.Request(
+            f"{self._backend_url}{path}",
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
+            method=method,
+        )
+        if payload is not None:
+            logger.info(
+                "Sending %s request method=%s url=%s payload_keys=%s authorization_header=%s.",
+                label,
+                method,
+                http_request.full_url,
+                sorted(payload.keys()),
+                _secret_for_log(headers.get("Authorization") if headers else None),
+            )
+        else:
+            logger.info(
+                "Sending %s request method=%s url=%s authorization_header=%s.",
+                label,
+                method,
+                http_request.full_url,
+                _secret_for_log(headers.get("Authorization") if headers else None),
+            )
+        try:
+            with request.urlopen(http_request, timeout=10.0, context=https_context()) as response:
+                parsed = json.loads(response.read().decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {}
+        except error.HTTPError as exc:
+            secrets = (self._acp_token, self._grant) if redact_grant else (self._acp_token,)
+            code, message = _http_error_reason(exc, *secrets)
+            reason = reason_text(code, message)
+            logger.warning(
+                "%s request failed with HTTP status %s url=%s reason=%s.",
+                label,
+                exc.code,
+                http_request.full_url,
+                reason or "(none given)",
+            )
+            raise AcpAuthorizationFailure(
+                error_message,
+                reason_code=code,
+                reason=reason,
+            ) from None
+        except error.URLError as exc:
+            logger.warning(
+                "%s request failed with URL error: %s url=%s.",
+                label,
+                exc.reason,
+                http_request.full_url,
+            )
+            raise AcpAuthorizationFailure(error_message) from None
+        except TimeoutError:
+            logger.warning("%s request timed out.", label)
+            raise AcpAuthorizationFailure(error_message) from None
+        except ValueError:
+            logger.warning("%s request returned invalid JSON.", label)
+            raise AcpAuthorizationFailure(error_message) from None
+
     def _post(
         self,
         path: str,
@@ -799,56 +869,15 @@ class AcpBackendAuthorization:
         *,
         headers: dict[str, str] | None = None,
     ) -> dict:
-        http_request = request.Request(
-            f"{self._backend_url}{path}",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
-            method="POST",
+        return self._json_http_call(
+            "POST",
+            path,
+            payload,
+            headers=headers,
+            label="ACP authorization",
+            error_message="Code4Me ACP authorization request was rejected.",
+            redact_grant=True,
         )
-        logger.info(
-            "Sending ACP authorization request method=POST url=%s payload_keys=%s authorization_header=%s.",
-            http_request.full_url,
-            sorted(payload.keys()),
-            _secret_for_log(headers.get("Authorization") if headers else None),
-        )
-        try:
-            with request.urlopen(http_request, timeout=10.0, context=https_context()) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except error.HTTPError as exc:
-            code, message = _http_error_reason(exc, self._acp_token, self._grant)
-            reason = reason_text(code, message)
-            logger.warning(
-                "ACP authorization request failed with HTTP status %s url=%s reason=%s.",
-                exc.code,
-                http_request.full_url,
-                reason or "(none given)",
-            )
-            # No ``status_code``: a refused grant exchange or validation (also while
-            # re-authenticating a model call) is not retried as the model call would be.
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorization request was rejected.",
-                reason_code=code,
-                reason=reason,
-            ) from None
-        except error.URLError as exc:
-            logger.warning(
-                "ACP authorization request failed with URL error: %s url=%s.",
-                exc.reason,
-                http_request.full_url,
-            )
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorization request was rejected."
-            ) from None
-        except TimeoutError:
-            logger.warning("ACP authorization request timed out.")
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorization request was rejected."
-            ) from None
-        except ValueError:
-            logger.warning("ACP authorization request returned invalid JSON.")
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorization request was rejected."
-            ) from None
 
     def _get(
         self,
@@ -856,47 +885,14 @@ class AcpBackendAuthorization:
         *,
         headers: dict[str, str] | None = None,
     ) -> dict:
-        http_request = request.Request(
-            f"{self._backend_url}{path}",
-            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT, **(headers or {})},
-            method="GET",
+        return self._json_http_call(
+            "GET",
+            path,
+            None,
+            headers=headers,
+            label="ACP agent-config",
+            error_message="Code4Me ACP agent-config request was rejected.",
         )
-        logger.info(
-            "Sending ACP agent-config request method=GET url=%s authorization_header=%s.",
-            http_request.full_url,
-            _secret_for_log(headers.get("Authorization") if headers else None),
-        )
-        try:
-            with request.urlopen(http_request, timeout=10.0, context=https_context()) as response:
-                parsed = json.loads(response.read().decode("utf-8"))
-                return parsed if isinstance(parsed, dict) else {}
-        except error.HTTPError as exc:
-            code, message = _http_error_reason(exc, self._acp_token)
-            reason = reason_text(code, message)
-            logger.warning(
-                "ACP agent-config request failed with HTTP status %s url=%s reason=%s.",
-                exc.code,
-                http_request.full_url,
-                reason or "(none given)",
-            )
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP agent-config request was rejected.",
-                reason_code=code,
-                reason=reason,
-            ) from None
-        except error.URLError as exc:
-            logger.warning(
-                "ACP agent-config request failed with URL error: %s url=%s.",
-                exc.reason,
-                http_request.full_url,
-            )
-            raise AcpAuthorizationFailure("Code4Me ACP agent-config request was rejected.") from None
-        except TimeoutError:
-            logger.warning("ACP agent-config request timed out.")
-            raise AcpAuthorizationFailure("Code4Me ACP agent-config request was rejected.") from None
-        except ValueError:
-            logger.warning("ACP agent-config request returned invalid JSON.")
-            raise AcpAuthorizationFailure("Code4Me ACP agent-config request was rejected.") from None
 
 
 def _read_env_file(file_path: Path) -> dict[str, str]:

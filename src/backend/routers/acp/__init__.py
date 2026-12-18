@@ -220,15 +220,20 @@ async def acp_chat_completions(
     )
     if refusal is not None:
         return refusal
+    from agents.inference import _ORIGINAL_ASYNC_CLIENT, _acquire_upstream_client
+
+    if httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
+        client, owns_client = _acquire_upstream_client(120.0)
+    else:
+        client, owns_client = httpx.AsyncClient(timeout=120), True
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
-            upstream_response = await client.post(
-                upstream.endpoint(responses_api=False),
-                json=payload,
-                headers=provider_module.upstream_request_headers(
-                    upstream, session_key=scope.acp_token
-                ),
-            )
+        upstream_response = await client.post(
+            upstream.endpoint(responses_api=False),
+            json=payload,
+            headers=provider_module.upstream_request_headers(
+                upstream, session_key=scope.acp_token
+            ),
+        )
     except httpx.HTTPError as error:
         await meter.resolve_transport_error(error)
         return JSONResponse(
@@ -244,6 +249,9 @@ async def acp_chat_completions(
             },
             status_code=502,
         )
+    finally:
+        if owns_client:
+            await client.aclose()
     if upstream_response.status_code >= 400:
         await meter.resolve_upstream_error(upstream_response.status_code)
     else:
