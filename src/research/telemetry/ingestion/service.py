@@ -378,6 +378,8 @@ def _late_acceptance_deadline(
         return None
     if closed_at.tzinfo is None:
         closed_at = closed_at.replace(tzinfo=timezone.utc)
+    # The plugin's quarantine restore after a re-sign-in relies on this deadline (closed_at is
+    # the lazy close time, plus the late grace); pinned by test_session_tail_after_relogin_http.py.
     return closed_at + timedelta(seconds=grace_seconds)
 
 
