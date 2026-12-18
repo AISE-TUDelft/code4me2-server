@@ -1,0 +1,7 @@
+# Windows-only runtime dependencies, pinned for the embedded-Python runtime
+# (packaging/build_embedded_windows.py installs with --no-deps).
+# requirements-runtime.lock is compiled on macOS, so it omits these; a floating
+# version could ship a file Windows Smart App Control has no reputation for.
+# Bump only after re-running the Smart App Control smoke test.
+pywin32==312        # via mcp (sys_platform == "win32")
+colorama==0.4.6     # via tqdm (sys_platform == "win32")

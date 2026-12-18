@@ -411,8 +411,10 @@ the server is older than the runtime), so deploy the server first, then import
 the new runtime release and pin profiles to it.
 
 A name matches the program a command starts: case-insensitive, ignoring any
-directory, trailing dots and spaces, and a `.exe`/`.cmd`/`.bat`/`.com` suffix
-(`git` also blocks `/usr/bin/git` and `git.exe`). When the command is a shell
+directory, trailing dots and spaces, and a `.exe`/`.cmd`/`.bat`/`.com`/`.ps1` suffix
+(`git` also blocks `/usr/bin/git` and `git.exe`; `npm` also blocks the PowerShell shim
+`npm.ps1`, which needs a server and a runtime built after 2026-12-10: older ones ignore
+only the first four suffixes). When the command is a shell
 (for example `bash`, `sh`, `zsh`, `tcsh`, `cmd /c`, `powershell -Command`, `wsl`),
 a launcher (for example `env`, `xargs`, `sudo`, `timeout`, `script`, `npx`) or a
 package manager (for example `uv`, `poetry`, `conda`, `npm`, `pnpm`, `yarn`,

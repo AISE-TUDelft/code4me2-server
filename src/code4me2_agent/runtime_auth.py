@@ -4,17 +4,22 @@ import json
 import logging
 import os
 import platform
+import re
 import stat
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from threading import Lock, Thread
+from typing import TYPE_CHECKING, Any, Iterable
 from urllib import error, request
 from urllib.parse import urlparse
 
 from code4me2_agent.tls import USER_AGENT, https_context
 
 if TYPE_CHECKING:
+    import ssl
+
     from code4me2_agent.config import ServerAgentConfig
 
 logger = logging.getLogger(__name__)
@@ -37,7 +42,9 @@ class AcpAuthorizationFailure(Exception):
 
     ``status_code`` carries the HTTP status when one was received and
     ``transient`` marks network-level failures, so callers can decide whether
-    a retry is worthwhile without parsing messages.
+    a retry is worthwhile without parsing messages. ``reason_code`` and
+    ``reason`` are what the error body said (see ``error_reason``), when it said
+    anything readable.
     """
 
     def __init__(
@@ -46,10 +53,293 @@ class AcpAuthorizationFailure(Exception):
         *,
         status_code: int | None = None,
         transient: bool = False,
+        reason_code: str | None = None,
+        reason: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.transient = transient
+        self.reason_code = reason_code
+        self.reason = reason
+
+
+#: At most this much of an error body is read, within this many seconds, and this much
+#: of its message kept (see ``_read_error_body`` for the reader limits).
+_REASON_BODY_BYTES = 8192
+_REASON_READ_SECONDS = 2.0
+_REASON_READ_CHUNK = 1024
+_REASON_READERS_MAX = 4
+_REASON_SKIP_SECONDS = 60.0
+_REASON_MESSAGE_CHARS = 200
+_reason_readers_lock = Lock()
+_reason_readers_live = 0
+_reason_reads_skipped_until = 0.0
+#: A reason code is a short identifier (``ENROLLMENT_NOT_ACTIVE``, ``quota_exhausted``):
+#: no ``.`` or ``:``, so the chat cannot turn it into a link (``www.example.com``).
+_REASON_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,47}")
+_REDACTED = "[redacted]"
+# Third-party secret shapes (each linear-time; applied in this order):
+#: a value after an auth scheme (``Bearer x``; ``Authorization: Basic <base64>``);
+_BEARER_VALUE = re.compile(r"(?i)\b(bearer)(\s+|:)([^\s\"',;]+)")
+_BASIC_VALUE = re.compile(r"(?i)\b(basic)(\s+)([A-Za-z0-9+/]{8,}=*)")
+_SECRET_MARKER = (
+    r"(?:proxy-authorization|authorization|x-api-key|api[_-]?key|apikey|access[_-]?key"
+    r"|secret[_-]?key|private[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token"
+    r"|auth[_-]?token|token|key|password|passwd|pwd|client[_-]?secret|secret|signature|sig"
+    r"|credentials?|cookie|session[_-]?id|grant|capability)"
+)
+#: a value assigned to a secret-sounding name (``api_key=x``, ``"password": "x"``,
+#: ``{'api_key': 'x'}``, ``password = 'x'``);
+_ASSIGNED_VALUE = re.compile(rf"(?i)(?<![A-Za-z0-9])({_SECRET_MARKER})([\"']?\s*[:=]\s*[\"']?)([^\s\"',;&]+)")
+#: a long value after such a name and a space (``Invalid key abcd...``, not ``token limit``);
+_SPACED_VALUE = re.compile(rf"(?i)(?<![A-Za-z0-9])({_SECRET_MARKER})(\s+)([A-Za-z0-9_~+/=%*.-]{{16,}})")
+#: credentials in a URL (``https://user:pass@host``);
+_URL_CREDENTIALS = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,15}://)[^\s/@]+@")
+#: well-known key formats (OpenAI/Anthropic, AWS, Google, GitHub, Slack), and a JWT
+#: (a dotted run holding ``eyJ``, judged per run so the pattern stays linear);
+_KNOWN_KEY = re.compile(
+    r"\b(?:(?:sk|pk|rk)-[\w*-]{4,}|A[KS]IA[0-9A-Z]{12,}|AIza[\w-]{20,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[\w-]{6,})"
+)
+_DOTTED_RUN = re.compile(r"[\w.-]{20,}")
+#: and a long run of token characters that does not read as words (see ``_looks_random``).
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_~+/=%*-]{20,}")
+_RUN_SEPARATORS = re.compile(r"(?:%[0-9A-Fa-f]{2}|[-_~+/=%*])+")
+
+
+def _change_rate(text: str) -> float:
+    """How often the character class (lower, upper, digit) changes between neighbours."""
+    kinds = ["d" if c.isdigit() else "u" if c.isupper() else "l" for c in text]
+    return sum(a != b for a, b in zip(kinds, kinds[1:])) / max(len(kinds) - 1, 1)
+
+
+def _looks_random(run: str) -> bool:
+    """Whether a run of token characters is a key, not words or a model name.
+
+    Random text (base64, hex) changes character class (lower, upper, digit) at about
+    every second character; words, CamelCase and names like ``Mixtral-8x22B-Instruct``
+    rarely do. Judged on a 12+ character piece between separators, and on the whole
+    run without them when that is 24+ characters long; a 16+ character piece of
+    letters and digits counts as well (no word or model-name piece is that long).
+    Percent escapes (``%2B``) separate pieces.
+    """
+
+    pieces = [piece for piece in _RUN_SEPARATORS.split(run) if piece]
+    if any(len(piece) >= 12 and _change_rate(piece) >= 1 / 3 for piece in pieces):
+        return True
+    if any(
+        len(piece) >= 16 and re.search(r"\d", piece) and re.search(r"[A-Za-z]", piece)
+        for piece in pieces
+    ):
+        return True
+    joined = "".join(pieces)
+    return len(joined) >= 24 and _change_rate(joined) >= 0.45
+
+
+def _code_looks_random(code: str) -> bool:
+    """Whether a code is a key, not an identifier: ``_looks_random`` is too eager for
+    codes, where CamelCase (``BadRequestError``, ``RateLimitError``) is normal.
+
+    A code is random-looking when one of its pieces is 16+ characters changing class at
+    every second character or more (random letters and digits; CamelCase changes at
+    most every third), or when it mixes digits into letters (two or more digits,
+    changing class at every third character or more: ``HTTP_429_TOO_MANY`` does not).
+    """
+    pieces = [piece for piece in _RUN_SEPARATORS.split(code) if piece]
+    if any(len(piece) >= 16 and _change_rate(piece) >= 0.5 for piece in pieces):
+        return True
+    joined = "".join(pieces)
+    digits = sum(c.isdigit() for c in joined)
+    return digits >= 2 and digits < len(joined) and _change_rate(joined) >= 0.3
+
+
+def _base64_like(value: str) -> bool:
+    """Not a plain word: a digit, ``+``, ``/`` or ``=``, or both letter cases (``Basic`` values)."""
+    return any(c.isdigit() or c in "+/=" for c in value) or (
+        any(c.islower() for c in value) and any(c.isupper() for c in value)
+    )
+
+
+def _redact(text: str, secrets: tuple[str, ...]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, _REDACTED)
+    text = _BEARER_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _BASIC_VALUE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}" if _base64_like(m.group(3)) else m.group(0),
+        text,
+    )
+    text = _ASSIGNED_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _SPACED_VALUE.sub(lambda m: f"{m.group(1)}{m.group(2)}{_REDACTED}", text)
+    text = _URL_CREDENTIALS.sub(lambda m: f"{m.group(1)}{_REDACTED}@", text)
+    text = _KNOWN_KEY.sub(_REDACTED, text)
+    text = _DOTTED_RUN.sub(
+        lambda m: _REDACTED if "eyJ" in m.group(0) and m.group(0).count(".") >= 2 else m.group(0), text
+    )
+    return _TOKEN_RUN.sub(lambda m: _REDACTED if _looks_random(m.group(0)) else m.group(0), text)
+
+
+def _clean_reason_code(code: object, secrets: tuple[str, ...]) -> str | None:
+    """A short identifier made of words, else None: never one holding a secret or 4+
+    characters of one, a random-looking one, or one with a piece over 32 characters."""
+    if not isinstance(code, str) or not _REASON_CODE.fullmatch(code):
+        return None
+    if any(secret in code or (len(code) >= 4 and code in secret) for secret in secrets):
+        return None
+    if any(len(piece) > 32 for piece in _RUN_SEPARATORS.split(code)):
+        return None
+    return None if _code_looks_random(code) or _redact(code, ()) != code else code
+
+
+def _clean_reason_message(message: object, secrets: tuple[str, ...]) -> str | None:
+    """One printable line of at most ``_REASON_MESSAGE_CHARS``, secrets redacted."""
+    if not isinstance(message, str):
+        return None
+    # Whitespace (line breaks too) becomes one space; control, format (bidi,
+    # zero-width) and other non-printable characters go.
+    text = "".join(char for char in " ".join(message.split()) if char.isprintable())
+    text = _redact(text, secrets).strip()
+    if len(text) > _REASON_MESSAGE_CHARS:
+        text = text[: _REASON_MESSAGE_CHARS - 3].rstrip() + "..."
+    return text or None
+
+
+def error_reason(
+    body: bytes, *, secrets: Iterable[str | None] = (), text_fallback: bool = False
+) -> tuple[str | None, str | None]:
+    """``(code, message)`` an HTTP error body gives, each short, single-line and sanitized.
+
+    Read only from known fields: the backend's own refusals (``{"detail": "..."}``,
+    ``{"detail": {"code", "message"}}``, ``{"message": "..."}``), a provider error or
+    budget refusal the backend relays (``{"error": {"message", "code"|"type"}}``) and
+    the IDE bridge's (``{"error": "signed_out"}``). Never a header or a validation
+    error's input, and the raw body only with ``text_fallback`` (a body that is not
+    such JSON, as plain text). Never raises: an unreadable body gives ``(None, None)``.
+
+    Guaranteed: each of ``secrets`` (the runtime's own token, grant, capability or
+    key) is removed from the message by exact match (after line breaks, control and
+    format characters are gone), and a code holding one, or 4+ characters of one, is
+    dropped; a code is at most 48 characters of letters, digits, ``_`` and ``-``. Best
+    effort: other secrets in third-party free text, by their usual shapes (an auth
+    scheme's value, ``key=``/``token=``/``password=`` values, URL credentials, known
+    key formats, long random-looking runs); a message is one line of at most
+    ``_REASON_MESSAGE_CHARS`` characters, but its words are the server's. Not
+    covered: a secret the text disguises (percent-escaping every character, splitting
+    it with spaces), and a short third-party key that looks like a word.
+    """
+    known = tuple(secret for secret in secrets if secret)
+    try:
+        text = body.decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = None
+        code: object = None
+        message: object = None
+        if isinstance(payload, dict):
+            code, message = payload.get("code"), payload.get("message")
+            detail = payload.get("detail")
+            if isinstance(detail, str):
+                message = detail
+            elif isinstance(detail, dict):
+                code, message = detail.get("code"), detail.get("message")
+            elif isinstance(detail, list) and detail and isinstance(detail[0], dict):
+                message = detail[0].get("msg")  # a validation error: its text, never its input
+            failure = payload.get("error")
+            if isinstance(failure, dict):
+                message = failure.get("message", message)
+                code = failure.get("code") if isinstance(failure.get("code"), str) else failure.get("type")
+            elif isinstance(failure, str):
+                if _REASON_CODE.fullmatch(failure):
+                    code = failure
+                else:
+                    message = failure
+        clean_code = _clean_reason_code(code, known)
+        clean_message = _clean_reason_message(message, known)
+        if clean_code is None and clean_message is None and text_fallback:
+            clean_message = _clean_reason_message(text, known)
+        return clean_code, clean_message
+    except Exception as exc:  # noqa: BLE001 - deep nesting (RecursionError), odd types: no reason
+        logger.debug("An error body's reason could not be read (%s).", type(exc).__name__)
+        return None, None
+
+
+def reason_text(code: str | None, message: str | None) -> str | None:
+    """``code: message`` (either alone when the other is missing), else None."""
+    return ": ".join(part for part in (code, message) if part) or None
+
+
+def _read_error_body(exc: error.HTTPError) -> bytes:
+    """Up to ``_REASON_BODY_BYTES`` of a failed response, or b"" (never raises).
+
+    The body is read on a daemon thread in pieces of ``_REASON_READ_CHUNK`` (one
+    ``recv`` each), and the reader stops at the first piece after its deadline of
+    ``_REASON_READ_SECONDS``, so the caller waits at most that long and a trickling
+    server cannot keep the reader going. A fully stalled server keeps one reader
+    blocked in its ``recv`` until the request's own timeout; at most
+    ``_REASON_READERS_MAX`` readers live at once, and after a read has hit its deadline
+    (a stall or a trickle) no body is read for ``_REASON_SKIP_SECONDS``, so the retries
+    and re-authentication of a model call add nothing more. The response is never
+    closed from here, which could wait for the reader's lock. A body not complete by
+    the deadline gives b"".
+    """
+    global _reason_readers_live, _reason_reads_skipped_until
+    try:
+        started = time.monotonic()
+        with _reason_readers_lock:
+            if started < _reason_reads_skipped_until or _reason_readers_live >= _REASON_READERS_MAX:
+                return b""
+            _reason_readers_live += 1
+    except Exception:  # noqa: BLE001 - reading a reason must never fail the request's handling
+        return b""
+    deadline = started + _REASON_READ_SECONDS
+    chunks: list[bytes] = []
+    outcome = {"complete": False, "late": False}
+
+    def read() -> None:
+        global _reason_readers_live
+        try:
+            read_piece = getattr(exc, "read1", None) or exc.read
+            size = 0
+            while size < _REASON_BODY_BYTES:
+                if time.monotonic() >= deadline:
+                    outcome["late"] = True
+                    return
+                piece = read_piece(min(_REASON_READ_CHUNK, _REASON_BODY_BYTES - size))
+                if not isinstance(piece, bytes) or not piece:
+                    break
+                chunks.append(piece)
+                size += len(piece)
+            outcome["complete"] = True
+        except Exception:  # noqa: BLE001 - no body, a closed one: no reason
+            pass
+        finally:
+            with _reason_readers_lock:
+                _reason_readers_live -= 1
+
+    running = False
+    try:
+        reader = Thread(target=read, name="code4me-error-body", daemon=True)
+        reader.start()
+        running = True
+        reader.join(_REASON_READ_SECONDS)
+        if reader.is_alive() or outcome["late"]:
+            with _reason_readers_lock:
+                _reason_reads_skipped_until = time.monotonic() + _REASON_SKIP_SECONDS
+            return b""
+        return b"".join(chunks) if outcome["complete"] else b""
+    except Exception:  # noqa: BLE001 - no thread to read with, or any other failure: no reason
+        return b""
+    finally:
+        if not running:
+            with _reason_readers_lock:
+                _reason_readers_live -= 1
+
+
+def _http_error_reason(
+    exc: error.HTTPError, *secrets: str | None
+) -> tuple[str | None, str | None]:
+    """``error_reason`` of a failed response's body (the headers are never read)."""
+    return error_reason(_read_error_body(exc), secrets=secrets)
 
 
 class AcpSessionExpired(AcpAuthorizationFailure):
@@ -364,23 +654,33 @@ class AcpBackendAuthorization:
         except error.HTTPError as exc:
             if exc.code == 404 and method.upper() == "GET":
                 return {}
+            code, message = _http_error_reason(exc, self._acp_token)
+            reason = reason_text(code, message)
             logger.warning(
-                "ACP authorized request failed with HTTP status %s url=%s.",
+                "ACP authorized request failed with HTTP status %s url=%s reason=%s.",
                 exc.code,
                 http_request.full_url,
+                reason or "(none given)",
             )
             failure_type = AcpSessionExpired if exc.code == 401 else AcpAuthorizationFailure
+            # The exception's text (it may reach the IDE) names the code only; the
+            # server's free text stays in the log above and on ``reason``.
+            because = f": {code}" if code else ""
             if int(exc.code) >= 500:
                 # A provider outage behind the backend is not an authorization
                 # problem; say so instead of "was rejected".
                 raise failure_type(
-                    f"The Code4Me server or its model provider failed (HTTP {exc.code}). "
+                    f"The Code4Me server or its model provider failed (HTTP {exc.code}{because}). "
                     "Try again shortly.",
                     status_code=int(exc.code),
+                    reason_code=code,
+                    reason=reason,
                 ) from None
             raise failure_type(
-                "Code4Me ACP authorized request was rejected.",
+                f"Code4Me ACP authorized request was rejected (HTTP {exc.code}{because}).",
                 status_code=int(exc.code),
+                reason_code=code,
+                reason=reason,
             ) from None
         except error.URLError as exc:
             logger.warning(
@@ -515,13 +815,20 @@ class AcpBackendAuthorization:
             with request.urlopen(http_request, timeout=10.0, context=https_context()) as response:
                 return json.loads(response.read().decode("utf-8"))
         except error.HTTPError as exc:
+            code, message = _http_error_reason(exc, self._acp_token, self._grant)
+            reason = reason_text(code, message)
             logger.warning(
-                "ACP authorization request failed with HTTP status %s url=%s.",
+                "ACP authorization request failed with HTTP status %s url=%s reason=%s.",
                 exc.code,
                 http_request.full_url,
+                reason or "(none given)",
             )
+            # No ``status_code``: a refused grant exchange or validation (also while
+            # re-authenticating a model call) is not retried as the model call would be.
             raise AcpAuthorizationFailure(
-                "Code4Me ACP authorization request was rejected."
+                "Code4Me ACP authorization request was rejected.",
+                reason_code=code,
+                reason=reason,
             ) from None
         except error.URLError as exc:
             logger.warning(
@@ -564,12 +871,19 @@ class AcpBackendAuthorization:
                 parsed = json.loads(response.read().decode("utf-8"))
                 return parsed if isinstance(parsed, dict) else {}
         except error.HTTPError as exc:
+            code, message = _http_error_reason(exc, self._acp_token)
+            reason = reason_text(code, message)
             logger.warning(
-                "ACP agent-config request failed with HTTP status %s url=%s.",
+                "ACP agent-config request failed with HTTP status %s url=%s reason=%s.",
                 exc.code,
                 http_request.full_url,
+                reason or "(none given)",
             )
-            raise AcpAuthorizationFailure("Code4Me ACP agent-config request was rejected.") from None
+            raise AcpAuthorizationFailure(
+                "Code4Me ACP agent-config request was rejected.",
+                reason_code=code,
+                reason=reason,
+            ) from None
         except error.URLError as exc:
             logger.warning(
                 "ACP agent-config request failed with URL error: %s url=%s.",
@@ -699,6 +1013,27 @@ class PluginBridge:
     record_path: Path
 
 
+class _RefuseRedirects(request.HTTPRedirectHandler):
+    """A redirect is an ``HTTPError``, never followed (with the bridge's bearer capability)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _loopback_urlopen(http_request: request.Request, *, timeout: float, context: ssl.SSLContext):
+    """``urlopen`` for the IDE bridge, which only listens on loopback: no proxy, no redirect.
+
+    ``urlopen`` honours the system proxy settings (on Windows, the registry's manual
+    proxy), and their ``<local>`` bypass does not cover ``127.0.0.1``: through a proxy
+    the bridge is not found, and its bearer capability reaches the proxy server. The
+    plugin's bridge never redirects.
+    """
+    opener = request.build_opener(
+        request.ProxyHandler({}), _RefuseRedirects(), request.HTTPSHandler(context=context)
+    )
+    return opener.open(http_request, timeout=timeout)
+
+
 def _bridge_is_live(bridge: PluginBridge) -> bool:
     status_request = request.Request(
         f"{bridge.endpoint}/v1/status",
@@ -706,7 +1041,7 @@ def _bridge_is_live(bridge: PluginBridge) -> bool:
         method="GET",
     )
     try:
-        with request.urlopen(status_request, timeout=0.75, context=https_context()) as response:
+        with _loopback_urlopen(status_request, timeout=0.75, context=https_context()) as response:
             payload = json.loads(response.read().decode("utf-8"))
         return (
             response.status == 200
@@ -796,9 +1131,23 @@ class ManagedBridgeAuthorization(AcpBackendAuthorization):
             method="POST",
         )
         try:
-            with request.urlopen(http_request, timeout=5.0, context=https_context()) as response:
+            with _loopback_urlopen(http_request, timeout=5.0, context=https_context()) as response:
                 bridge_payload = json.loads(response.read().decode("utf-8"))
-        except (error.HTTPError, error.URLError, TimeoutError, ValueError) as exc:
+        except error.HTTPError as exc:
+            # The plugin says why: {"error": "signed_out"}, "workspace_not_open", ...
+            code, message = _http_error_reason(exc, bridge.capability)
+            reason = reason_text(code, message)
+            logger.warning(
+                "The Code4Me IDE bridge refused a runtime grant with HTTP status %s reason=%s.",
+                exc.code,
+                reason or "(none given)",
+            )
+            raise AcpAuthorizationFailure(
+                "The Code4Me IDE authentication bridge rejected this workspace.",
+                reason_code=code,
+                reason=reason,
+            ) from exc
+        except (error.URLError, TimeoutError, ValueError) as exc:
             raise AcpAuthorizationFailure(
                 "The Code4Me IDE authentication bridge rejected this workspace."
             ) from exc

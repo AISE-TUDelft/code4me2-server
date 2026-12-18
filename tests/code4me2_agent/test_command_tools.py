@@ -383,6 +383,59 @@ def test_blocked_program_matches_the_servers_profile_rule():
         assert command_key(name) == server_command_key(name), name
 
 
+def test_powershell_aliases_and_cmdlets_count_only_by_the_names_listed():
+    """A blocked name is a word, not a PowerShell alias: ``curl`` refuses the word ``curl``
+    (Windows PowerShell 5.1's alias of Invoke-WebRequest) and curl.exe in a script, but not
+    ``iwr``. Listed too, the cmdlets and their aliases are refused, module-qualified as well."""
+    from agents.tools import blocked_command_in
+
+    def script(text: str) -> list[str]:
+        return ["powershell", "-NoProfile", "-Command", text]
+
+    listed = ["curl", "wget", "iwr", "Invoke-WebRequest", "irm", "Invoke-RestMethod"]
+    cases = [
+        (script("curl https://x -OutFile a.zip"), ["curl"], "curl"),
+        (script("cd web; curl.exe -sSL https://x"), ["curl"], "curl"),
+        (script("(iwr https://x).Content"), ["curl"], None),
+        (script("Invoke-WebRequest https://x"), ["curl"], None),
+        (script("(iwr https://x).Content"), listed, "iwr"),
+        (script("$r = Invoke-WebRequest -Uri https://x"), listed, "invoke-webrequest"),
+        (script("Microsoft.PowerShell.Utility\\Invoke-RestMethod https://x"), listed, "invoke-restmethod"),
+        (script("wget https://x"), listed, "wget"),
+        (["pwsh", "-c", "irm https://x | iex"], listed, "irm"),
+    ]
+    for argv, denied, expected in cases:
+        assert blocked_program(argv, denied) == expected, argv
+        assert blocked_command_in(argv, denied) == expected, argv
+
+
+POWERSHELL_SHIM_FORMS = [
+    ["powershell", "-NoProfile", "-Command", "npm.ps1 install"],
+    ["powershell", "-NoProfile", "-Command", '& "$env:ProgramFiles\\nodejs\\npm.ps1" install'],
+    ["powershell", "-NoProfile", "-File", "C:\\Program Files\\nodejs\\npm.ps1", "install"],
+    ["pwsh", "-File", "C:\\Users\\p\\AppData\\Roaming\\npm\\NPM.PS1"],
+    ["npm.ps1", "install"],
+]
+
+
+@pytest.mark.parametrize("argv", POWERSHELL_SHIM_FORMS)
+def test_a_powershell_script_shim_counts_as_its_program(argv, tmp_path):
+    """``npm.ps1`` (the shim Windows PowerShell runs for ``npm``) is ``npm``, in both copies."""
+    from agents.tools import blocked_command_in
+    from agents.tools import command_key as server_command_key
+
+    assert blocked_program(argv, ["npm"]) == blocked_command_in(argv, ["npm"]) == "npm"
+    assert blocked_program(argv, ["git"]) is blocked_command_in(argv, ["git"]) is None
+    assert command_key("npm.ps1") == server_command_key("npm.ps1") == "npm"
+    assert command_key(".ps1") == server_command_key(".ps1") == ".ps1"
+
+    tools = _make_tools(tmp_path, blocked=["npm"])
+    with pytest.raises(PermissionError, match="npm is blocked"):
+        tools.run_command(argv)
+    [denied] = [e for e in tools.captured if e["event_type"] == "agent.tool.denied"]
+    assert denied["payload"]["denial_reason"] == "command_blocked"
+
+
 def test_a_trailing_dot_does_not_hide_a_batch_file(tmp_path):
     tools = _make_tools(tmp_path)
     for program in ("npm.cmd.", "npm.cmd ", "build.BAT."):
