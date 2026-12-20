@@ -1,0 +1,76 @@
+{
+  "id": "chain-windows-commands",
+  "description": "The Windows-only command steps of the chain's tools chat: a .cmd shim found on PATH, .\\tool.bat in the workspace, and where.exe (Microsoft-signed, so its trust never depends on a third party's cloud reputation). The chain runs them after tool-loop-basic's tool steps and before its answer (chain.fakes.ChainScenario.tool_scenario, the in-memory chain-tool-loop-windows), so every step has one definition; on its own this file runs just these three and answers.",
+  "variables": {
+    "shim_name": "c4mshim",
+    "bat_name": "tool.bat",
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "cmd_shim",
+      "tool_calls": [
+        {
+          "id": "chain-tools-6-cmd_shim",
+          "name": "run_command",
+          "arguments": {
+            "argv": [
+              "${shim_name}",
+              "alpha"
+            ],
+            "timeout_seconds": 60
+          },
+          "expect": {
+            "kind": "command",
+            "contains": "C4M-SHIM-OK alpha"
+          }
+        }
+      ]
+    },
+    {
+      "id": "bat_relative",
+      "tool_calls": [
+        {
+          "id": "chain-tools-7-bat_relative",
+          "name": "run_command",
+          "arguments": {
+            "argv": [
+              ".\\${bat_name}",
+              "beta"
+            ],
+            "timeout_seconds": 60
+          },
+          "expect": {
+            "kind": "command",
+            "contains": "C4M-BAT-OK beta"
+          }
+        }
+      ]
+    },
+    {
+      "id": "system_command",
+      "tool_calls": [
+        {
+          "id": "chain-tools-8-system_command",
+          "name": "run_command",
+          "arguments": {
+            "argv": [
+              "where",
+              "where"
+            ],
+            "timeout_seconds": 60
+          },
+          "expect": {
+            "kind": "command",
+            "contains": "where.exe",
+            "ignore_case": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "text": "The Windows commands ran. ${answer_token}"
+    }
+  ]
+}

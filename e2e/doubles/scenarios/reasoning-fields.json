@@ -1,0 +1,34 @@
+{
+  "id": "reasoning-fields",
+  "description": "Reasoning beside a tool call and beside the final answer, sent as both reasoning and reasoning_content (Chat Completions) or a reasoning item (Responses).",
+  "variables": {
+    "reasoning_text": "Thinking: list the workspace first. C4M-REASONING-SAMPLE",
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "list",
+      "reasoning": "${reasoning_text}",
+      "tool_calls": [
+        {
+          "id": "reasoning-list",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "notes.txt"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "text": "The workspace holds notes.txt. ${answer_token}",
+      "reasoning": "Thinking: the listing answers the question."
+    }
+  ]
+}

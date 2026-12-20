@@ -1,0 +1,34 @@
+{
+ "leg": "ide_steps",
+ "source": "IDE-layer steps of 2026-12-19 on 2026.2.2 (ui-test runs ide-A3, ide-C, ide-B, ide-D, ide-E; issue 21), reduced by lanes.ide_step_checks as the ide_steps leg reduces its groups; replace with a nightly ide_steps leg report",
+ "checks": [
+  {
+   "id": "ide:parallel_chats",
+   "status": "BLOCKED"
+  },
+  {
+   "id": "ide:fault_sigkill_upload",
+   "status": "PASS"
+  },
+  {
+   "id": "ide:fault_sigkill_compaction",
+   "status": "PASS"
+  },
+  {
+   "id": "ide:fault_capability_expiry",
+   "status": "NOT_ATTEMPTED"
+  },
+  {
+   "id": "ide:fault_login_expiry",
+   "status": "BLOCKED"
+  },
+  {
+   "id": "ide:fault_spool_quota",
+   "status": "PASS"
+  },
+  {
+   "id": "ide:parallel_chats.managed",
+   "status": "PASS"
+  }
+ ]
+}

@@ -1,0 +1,28 @@
+{
+  "id": "openrouter-403-moderation",
+  "status": 403,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 403,
+      "message": "e2e/sample-model requires moderation on ExampleProvider. Your input was flagged for \"harassment\".",
+      "metadata": {
+        "error_type": "content_policy_violation",
+        "reasons": [
+          "harassment"
+        ],
+        "flagged_input": "[sample flagged input]",
+        "provider_name": "ExampleProvider",
+        "model_slug": "e2e/sample-model"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 403 (moderation flag), error_type content_policy_violation and the moderation metadata fields reasons, flagged_input, provider_name and model_slug are documented. Message and values are written here (no real flagged text). Not a capture."
+  }
+}

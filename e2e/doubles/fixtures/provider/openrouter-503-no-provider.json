@@ -1,0 +1,19 @@
+{
+  "id": "openrouter-503-no-provider",
+  "status": 503,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 503,
+      "message": "There is no available model provider that meets your routing requirements"
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 503 with the documented status description as the message. Not a capture."
+  }
+}

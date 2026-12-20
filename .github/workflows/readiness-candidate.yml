@@ -1,0 +1,206 @@
+name: Readiness candidate
+
+# The evidence `python3 -m code4me_e2e readiness --level candidate --evidence <dir>`
+# reads for exactly one commit pair (README "Lanes and readiness"):
+#
+#   gh workflow run readiness-candidate.yml --ref <server branch whose head is serverCommit> \
+#     -f serverCommit=<40 hex> -f pluginCommit=<40 hex>
+#   gh run download <run id> -n readiness-candidate-evidence -D <a directory outside e2e/runs>
+#   python3 -m code4me_e2e readiness --level candidate --evidence <that directory> --json
+#
+# Order: the pair is checked; windows-chain.yml (called for the same pair) and the
+# release-train lint with --online (the runtime tag is a published release with its
+# manifest; read with the default token) run first; only when both passed does the candidate lane run (through
+# e2e.yml, both repositories checked out at exactly those commits). The lane run also
+# records both jobs' results as its gates (`--gate windows_chain=... --gate
+# release_train_online=...`, anything but success is FAIL), so the lane.json itself
+# states them and readiness reads them from it, whoever produced the record. The evidence job then uploads one bundle: lane.json (when the lane
+# ran), candidate.json (the pair, the run, each job's result) and the online lint
+# report. Hosted runners and the default token only; nothing is published, tagged
+# or deployed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      serverCommit:
+        description: Exact code4me2-server commit (40 hex); dispatch on a ref whose head is this commit
+        required: true
+      pluginCommit:
+        description: Exact code4me2 commit (40 hex)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readiness-candidate-${{ inputs.serverCommit }}-${{ inputs.pluginCommit }}
+  cancel-in-progress: false
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    outputs:
+      server_commit: ${{ steps.pair.outputs.server_commit }}
+      plugin_commit: ${{ steps.pair.outputs.plugin_commit }}
+    steps:
+      - name: Check the commit pair
+        id: pair
+        env:
+          SERVER_COMMIT: ${{ inputs.serverCommit }}
+          PLUGIN_COMMIT: ${{ inputs.pluginCommit }}
+          DISPATCHED: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for commit in "$SERVER_COMMIT" "$PLUGIN_COMMIT"; do
+            if ! [[ "$commit" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "::error::'$commit' is not a 40-hex commit"
+              exit 1
+            fi
+          done
+          # windows-chain.yml checks the server out at the commit this run was
+          # dispatched on, so that commit must be the candidate's.
+          if [ "${SERVER_COMMIT,,}" != "$DISPATCHED" ]; then
+            echo "::error::serverCommit $SERVER_COMMIT is not the head of the dispatched ref ($DISPATCHED); dispatch on a ref whose head is that commit"
+            exit 1
+          fi
+          echo "server_commit=${SERVER_COMMIT,,}" >> "$GITHUB_OUTPUT"
+          echo "plugin_commit=${PLUGIN_COMMIT,,}" >> "$GITHUB_OUTPUT"
+
+  windows-chain:
+    needs: pair
+    uses: ./.github/workflows/windows-chain.yml
+    with:
+      pluginRef: ${{ needs.pair.outputs.plugin_commit }}
+    secrets:
+      PLUGIN_CHECKOUT_TOKEN: ${{ secrets.PLUGIN_CHECKOUT_TOKEN }}
+
+  release-train-online:
+    needs: pair
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pair.outputs.server_commit }}
+          path: code4me2-server
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AISE-TUDelft/code4me2
+          ref: ${{ needs.pair.outputs.plugin_commit }}
+          path: code4me2
+          # Public repositories work with the default token; private ones need a
+          # PLUGIN_CHECKOUT_TOKEN repository secret (as in e2e.yml and windows-chain.yml).
+          token: ${{ secrets.PLUGIN_CHECKOUT_TOKEN != '' && secrets.PLUGIN_CHECKOUT_TOKEN || github.token }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Release-train lint with the online release check
+        working-directory: code4me2-server/e2e
+        env:
+          CODE4ME_E2E_WORKSPACE: ${{ github.workspace }}
+          # The bearer for the GitHub API read (the lint never prints it); this step only.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/release-train"
+          python -m code4me_e2e.release_train --online --json | tee "$RUNNER_TEMP/release-train/release-train-online.json"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: release-train-online
+          path: ${{ runner.temp }}/release-train/release-train-online.json
+          if-no-files-found: warn
+
+  lane:
+    needs: [pair, windows-chain, release-train-online]
+    # One candidate lane per IDE version the UI layer supports: the IDE claims are per version
+    # (claims.IDE_VERSIONS), and a lane run launches one IDE.
+    strategy:
+      fail-fast: false
+      matrix:
+        ideVersion: ["2026.2.2", "2026.3.2"]
+    uses: ./.github/workflows/e2e.yml
+    with:
+      serverRef: ${{ needs.pair.outputs.server_commit }}
+      pluginRef: ${{ needs.pair.outputs.plugin_commit }}
+      lane: candidate
+      ideVersion: ${{ matrix.ideVersion }}
+      # The results of the two gate jobs, recorded in the lane's gates leg. The lane job
+      # needs both, so it only runs when both succeeded and a failed gate leaves no
+      # candidate record at all (pass only the newest bundle to readiness); the FAIL
+      # branch is there so the value is never taken on trust if that ordering changes.
+      gates: >-
+        windows_chain=${{ needs.windows-chain.result == 'success' && 'PASS' || 'FAIL' }}
+        release_train_online=${{ needs.release-train-online.result == 'success' && 'PASS' || 'FAIL' }}
+    secrets:
+      PLUGIN_CHECKOUT_TOKEN: ${{ secrets.PLUGIN_CHECKOUT_TOKEN }}
+
+  evidence:
+    needs: [pair, windows-chain, release-train-online, lane]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download the candidate lane records (one per IDE version)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lane-candidate-*
+          path: ${{ runner.temp }}/bundle
+      - name: Download the online lint report
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: release-train-online
+          path: ${{ runner.temp }}/bundle
+      - name: Describe the bundle
+        env:
+          SERVER_COMMIT: ${{ inputs.serverCommit }}
+          PLUGIN_COMMIT: ${{ inputs.pluginCommit }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          PAIR: ${{ needs.pair.result }}
+          WINDOWS_CHAIN: ${{ needs.windows-chain.result }}
+          RELEASE_TRAIN_ONLINE: ${{ needs.release-train-online.result }}
+          LANE: ${{ needs.lane.result }}
+        run: |
+          python3 - "$RUNNER_TEMP/bundle" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          bundle = Path(sys.argv[1])
+          bundle.mkdir(parents=True, exist_ok=True)
+          jobs = {name: os.environ[variable] for name, variable in (
+              ("pair", "PAIR"), ("windows_chain", "WINDOWS_CHAIN"),
+              ("release_train_online", "RELEASE_TRAIN_ONLINE"), ("lane", "LANE"))}
+          passed = all(result == "success" for result in jobs.values())
+          document = {
+              "schema": "code4me-readiness-candidate/1",
+              "server_commit": os.environ["SERVER_COMMIT"].lower(),
+              "plugin_commit": os.environ["PLUGIN_COMMIT"].lower(),
+              "run_url": os.environ["RUN_URL"],
+              "jobs": jobs,
+              "passed": passed,
+              "lane_records": sorted(str(path.relative_to(bundle)) for path in bundle.rglob("lane.json")),
+              "read_with": "python3 -m code4me_e2e readiness --level candidate --evidence <this directory> --json",
+          }
+          (bundle / "candidate.json").write_text(json.dumps(document, indent=2) + "\n")
+          print(json.dumps(document, indent=2))
+          PY
+      - name: Upload the evidence bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: readiness-candidate-evidence
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: error
+      - name: Fail unless every job passed
+        env:
+          RESULTS: ${{ needs.pair.result }} ${{ needs.windows-chain.result }} ${{ needs.release-train-online.result }} ${{ needs.lane.result }}
+        run: |
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a candidate job did not pass ($RESULTS)"
+              exit 1
+            fi
+          done

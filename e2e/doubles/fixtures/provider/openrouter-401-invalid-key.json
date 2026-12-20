@@ -1,0 +1,22 @@
+{
+  "id": "openrouter-401-invalid-key",
+  "status": 401,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 401,
+      "message": "User not found.",
+      "metadata": {
+        "error_type": "authentication"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 401 (invalid credentials) and error_type authentication are documented. The message follows wording seen in public reports for an unknown key; it is not documented. Not a capture."
+  }
+}

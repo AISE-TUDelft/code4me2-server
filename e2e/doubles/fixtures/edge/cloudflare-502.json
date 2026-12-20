@@ -1,0 +1,14 @@
+{
+  "id": "cloudflare-502",
+  "status": 502,
+  "headers": {
+    "Content-Type": "text/html; charset=UTF-8"
+  },
+  "body_file": "cloudflare-502.html",
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; status and title ('Error 502 bad gateway') follow https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502-504/ (read 2026-12-19, page modified 2026-10-12)",
+    "date": "2026-12-19",
+    "notes": "The HTML resembles Cloudflare's default error page in structure only; its wording is written here and the Ray ID is a placeholder. Production answered 502 for about a minute on 2026-12-12; that body was not kept. Not a capture."
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "openrouter-402-insufficient-credits",
+  "status": 402,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 402,
+      "message": "Insufficient credits. Add more credits and retry the request.",
+      "metadata": {
+        "error_type": "payment_required"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 402 and error_type payment_required are documented; the message paraphrases the documented status description. Not a capture."
+  }
+}

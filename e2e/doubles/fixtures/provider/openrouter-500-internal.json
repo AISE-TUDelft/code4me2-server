@@ -1,0 +1,22 @@
+{
+  "id": "openrouter-500-internal",
+  "status": 500,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 500,
+      "message": "Internal Server Error",
+      "metadata": {
+        "error_type": "server"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 500 and error_type server are documented, and that a 500's message is replaced with a generic string; the exact string is not documented and is written here. Not a capture."
+  }
+}

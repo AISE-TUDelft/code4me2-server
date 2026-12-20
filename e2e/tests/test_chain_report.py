@@ -253,6 +253,97 @@ class StatusDocumentTest(unittest.TestCase):
         self.assertEqual(self.judge("[]").status, report.FAIL)
 
 
+class PerProxyStatusTest(unittest.TestCase):
+    """The plugin's issue-15 scheme: per-proxy documents in <status>.d/ (folded.json too), the shared sum."""
+
+    HEALTHY = {"enqueued": 4, "delivered": 4, "dropped": 0, "dropped_full": 0, "dropped_error": 0,
+               "dropped_shutdown": 0, "pending": 0, "healthy": True}
+
+    def judge(self, shared, sidecars=None):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "telemetry-status.json"
+            path.write_text(json.dumps(shared), encoding="utf-8")
+            if sidecars is not None:
+                directory = Path(str(path) + ".d")
+                directory.mkdir()
+                for name, document in sidecars.items():
+                    (directory / name).write_text(document if isinstance(document, str) else json.dumps(document),
+                                                  encoding="utf-8")
+            result = report.Report()
+            driver.judge_status_document(result, "telemetry.nothing_dropped_session1", path)
+            return result.assertions[0]
+
+    def test_the_publish_lock_file_is_never_read_judged_or_deleted(self):
+        # Evidence 22, item 1: <status>.lock is an OS lock on byte 0 of a file that stays, possibly empty.
+        from chain import proxy_status
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "telemetry-status-a.json"
+            path.write_text(json.dumps(self.HEALTHY), encoding="utf-8")
+            lock = Path(str(path) + ".lock")
+            lock.write_bytes(b"")
+            stray = Path(str(path) + ".d")
+            stray.mkdir()
+            (stray / "p1.json").write_text(json.dumps(dict(self.HEALTHY, pid=1)), encoding="utf-8")
+            self.assertEqual([path], proxy_status.status_files(root))
+            self.assertEqual([stray / "p1.json"], proxy_status.sidecars(path))
+            self.assertTrue(proxy_status.nothing_dropped(path)[0])
+            lock.write_text('{"pid": 1, "token": "left by the earlier protocol"}', encoding="utf-8")
+            self.assertTrue(proxy_status.nothing_dropped(path)[0], "whatever it holds, the lock file is not a document")
+            self.assertTrue(lock.is_file(), "never deleted")
+
+    def test_a_judge_right_after_an_event_waits_out_one_publish_window(self):
+        from chain import proxy_status
+        waited = []
+        proxy_status.settle(sleep=waited.append)
+        self.assertEqual(1, len(waited))
+        self.assertGreater(waited[0], proxy_status.PUBLISH_WINDOW_SECONDS)
+
+    def test_loss_in_any_per_proxy_document_fails_although_the_shared_sum_lags(self):
+        self.assertEqual(report.PASS, self.judge(self.HEALTHY, {"a1.json": dict(self.HEALTHY, pid=1)}).status)
+        lost = dict(self.HEALTHY, dropped=1, dropped_error=1, healthy=False, pid=2)
+        verdict = self.judge(self.HEALTHY, {"a1.json": dict(self.HEALTHY, pid=1), "b2.json": lost})
+        self.assertEqual(report.FAIL, verdict.status)
+        self.assertIn("dropped=1", verdict.detail)
+        folded = {"dropped": 2, "dropped_shutdown": 2, "healthy": False}
+        self.assertEqual(report.FAIL, self.judge(self.HEALTHY, {"folded.json": folded}).status,
+                         "an ended proxy's loss, folded by the IDE, still counts")
+        self.assertEqual(report.FAIL, self.judge(dict(self.HEALTHY, dropped=3, healthy=False), {}).status)
+
+    def test_a_failed_write_intent_notice_fails_and_an_acknowledged_one_passes(self):
+        wrote = dict(self.HEALTHY, write_intents_count=2, write_intents_failed_count=0, pid=1)
+        verdict = self.judge(dict(self.HEALTHY, write_intents_count=2, write_intents_failed_count=0), {"a.json": wrote})
+        self.assertEqual(report.PASS, verdict.status)
+        self.assertIn("write_intents_count=2", verdict.detail)
+        failed = dict(wrote, write_intents_failed_count=1)
+        verdict = self.judge(self.HEALTHY, {"a.json": failed})
+        self.assertEqual(report.FAIL, verdict.status)
+        self.assertIn("write_intents_failed_count=1", verdict.detail)
+
+    def test_an_unreadable_per_proxy_document_is_never_read_as_zero(self):
+        self.assertEqual(report.FAIL, self.judge(self.HEALTHY, {"a.json": "{torn"}).status)
+        self.assertEqual(report.FAIL, self.judge(self.HEALTHY, {"a.json": {"dropped": "0"}}).status)
+        self.assertEqual(report.PASS, self.judge(self.HEALTHY, {"notes.txt": "ignored"}).status)
+
+    def test_the_quota_step_reads_the_same_documents(self):
+        from chain import proxy_status
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "system" / "code4me" / "research"
+            root.mkdir(parents=True)
+            shared = root / "telemetry-status-k1.json"
+            shared.write_text(json.dumps(self.HEALTHY), encoding="utf-8")
+            directory = root / "telemetry-status-k1.json.d"
+            directory.mkdir()
+            (directory / "p1.json").write_text(json.dumps(dict(self.HEALTHY, dropped=2, dropped_full=2)))
+            (directory / "folded.json").write_text(json.dumps({"dropped": 1, "dropped_error": 1}))
+            self.assertEqual([shared], proxy_status.status_files(Path(temporary)))
+            self.assertEqual(3, proxy_status.read_status(shared)["dropped"], "per-proxy documents, not the stale sum")
+            (directory / "p1.json").unlink()
+            (directory / "folded.json").unlink()
+            self.assertEqual(0, proxy_status.read_status(shared)["dropped"], "the shared document when none remain")
+
+
 class TelemetryJudgementTest(unittest.TestCase):
     """Spool refusals and the activation's run id are judged after the first chat."""
 

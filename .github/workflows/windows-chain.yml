@@ -39,6 +39,9 @@ on:
     paths:
       - e2e/chain/**
       - e2e/tests/test_chain_*.py
+      # The chain's model and edge (chain/fakes.py, chain/scenarios.py import them).
+      - e2e/doubles/**
+      - e2e/tests/test_doubles_*.py
       - src/code4me2_agent/**
       - src/research/**
       - packaging/**
@@ -57,13 +60,35 @@ on:
         description: Test a published runtime-v* release instead of building the runtime (for example runtime-v0.0.8-rc.1)
         required: false
         default: ""
+  # readiness-candidate.yml calls this for its exact pair: the server is the commit the caller
+  # runs on, pluginRef names the plugin commit. The inputs mean what the dispatch inputs mean.
+  workflow_call:
+    inputs:
+      pluginRef:
+        description: Plugin ref in AISE-TUDelft/code4me2 (default - the caller's branch name if it exists there, else main)
+        type: string
+        required: false
+        default: ""
+      runtimeTag:
+        description: Test a published runtime-v* release instead of building the runtime (for example runtime-v0.0.8-rc.1)
+        type: string
+        required: false
+        default: ""
+    secrets:
+      PLUGIN_CHECKOUT_TOKEN:
+        description: Optional token for a private AISE-TUDelft/code4me2 (public repositories need none)
+        required: false
 
 permissions:
   contents: read
 
+# Push, pull-request and dispatch runs share one group per ref, and a newer run cancels an
+# older one. A called run carries its caller's github context (workflow_ref names the
+# caller's file): it gets a group of its own per caller run and is never cancelled by, nor
+# cancels, those runs.
 concurrency:
-  group: windows-chain-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ contains(github.workflow_ref, '/.github/workflows/windows-chain.yml@') && format('windows-chain-{0}', github.ref) || format('windows-chain-call-{0}-{1}', github.ref, github.run_id) }}
+  cancel-in-progress: ${{ contains(github.workflow_ref, '/.github/workflows/windows-chain.yml@') }}
 
 env:
   PLUGIN_REPOSITORY: AISE-TUDelft/code4me2
@@ -309,6 +334,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p "test_chain_*.py"
           if ($LASTEXITCODE) { throw 'the chain unit tests failed' }
+          python -m unittest discover -s tests -p "test_doubles_*.py"
+          if ($LASTEXITCODE) { throw 'the doubles unit tests failed' }
       # The one path that tests a published runtime (the released-runtime-tag leg and a runtimeTag
       # dispatch): gh downloads the archive and the release manifest, the archive must match the
       # manifest's size and SHA-256, and the lock files and assembler of the release's own
@@ -726,6 +753,7 @@ jobs:
           PY: ${{ steps.py313.outputs.python-path }}
         run: |
           PYTHONPATH="$PWD" "$PY" -m unittest discover -s tests -p "test_chain_*.py" -v
+          PYTHONPATH="$PWD" "$PY" -m unittest discover -s tests -p "test_doubles_*.py" -v
       - name: Stage like the plugin
         run: |
           set -euo pipefail

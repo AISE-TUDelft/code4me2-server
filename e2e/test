@@ -6,4 +6,7 @@ Checks and provisions each layer's prerequisites first (see README "For coding a
 from code4me_e2e.cli import main
 import sys
 
+# ./e2e/test changed|readiness [...]: the read-only subcommands (README "Lanes and readiness").
+if sys.argv[1:2] in (["changed"], ["readiness"]):
+    raise SystemExit(main(sys.argv[1:]))
 raise SystemExit(main(["test", *sys.argv[1:]]))

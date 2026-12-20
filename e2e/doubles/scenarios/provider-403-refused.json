@@ -1,0 +1,19 @@
+{
+  "id": "provider-403-refused",
+  "description": "Moderation refuses the input (403) on every attempt; it never recovers.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Never served: the input was refused. ${answer_token}",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-403-moderation"
+        }
+      ]
+    }
+  ]
+}

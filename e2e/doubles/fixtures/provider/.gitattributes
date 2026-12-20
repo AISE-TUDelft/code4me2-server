@@ -1,0 +1,3 @@
+# Every file here is SHA-256 pinned in MANIFEST.sha256 (doubles/fixtures.py).
+# Windows runners check out with core.autocrlf=true; never convert line endings.
+* -text

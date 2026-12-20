@@ -1,0 +1,42 @@
+{
+  "id": "parallel-tool-calls",
+  "description": "Two tool calls in one assistant message, with text beside them, then an answer.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "both",
+      "content": "Listing the workspace and reading the notes at once.",
+      "tool_calls": [
+        {
+          "id": "parallel-list",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "notes.txt"
+            ]
+          }
+        },
+        {
+          "id": "parallel-read",
+          "name": "read_file",
+          "arguments": {
+            "path": "notes.txt"
+          },
+          "expect": {
+            "kind": "success"
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "text": "Both tools answered. ${answer_token}"
+    }
+  ]
+}

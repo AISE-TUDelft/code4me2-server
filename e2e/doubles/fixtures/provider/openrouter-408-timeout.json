@@ -1,0 +1,19 @@
+{
+  "id": "openrouter-408-timeout",
+  "status": 408,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 408,
+      "message": "Your request timed out"
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Status 408 with the documented status description as the message. Not a capture."
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "id": "relay-tool-loop",
+  "description": "A model working one task through the managed relay: lists the workspace, reads a file and searches it in one message (two parallel calls), replaces a line, then answers with a token only it knows. Every call names a tool the default run policy enables, and each turn reports its own usage so the relay's metering can be checked against it.",
+  "variables": {
+    "read_marker": "relay-marker C4M-RELAY-SAMPLE",
+    "old_text": "status: pending C4M-RELAY-SAMPLE",
+    "new_text": "status: done C4M-RELAY-SAMPLE",
+    "answer_token": "C4M-RELAY-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "list",
+      "content": "Looking at the workspace first.",
+      "usage": {
+        "prompt_tokens": 180,
+        "completion_tokens": 21
+      },
+      "tool_calls": [
+        {
+          "id": "relay-1-list_files",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "notes.txt"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "read_and_search",
+      "usage": {
+        "prompt_tokens": 260,
+        "completion_tokens": 43
+      },
+      "tool_calls": [
+        {
+          "id": "relay-2-read_file",
+          "name": "read_file",
+          "arguments": {
+            "path": "notes.txt"
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "${read_marker}"
+            ]
+          }
+        },
+        {
+          "id": "relay-2-search_files",
+          "name": "search_files",
+          "arguments": {
+            "query": "status:",
+            "path": "."
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "notes.txt"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "replace",
+      "usage": {
+        "prompt_tokens": 410,
+        "completion_tokens": 37
+      },
+      "tool_calls": [
+        {
+          "id": "relay-3-replace_text",
+          "name": "replace_text",
+          "arguments": {
+            "path": "notes.txt",
+            "old_text": "${old_text}",
+            "new_text": "${new_text}"
+          },
+          "expect": {
+            "kind": "success"
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "usage": {
+        "prompt_tokens": 455,
+        "completion_tokens": 29
+      },
+      "text": "The status line in notes.txt now reads done. ${answer_token}"
+    }
+  ]
+}

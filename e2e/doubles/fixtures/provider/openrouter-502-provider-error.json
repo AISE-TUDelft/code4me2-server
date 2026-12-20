@@ -1,0 +1,25 @@
+{
+  "id": "openrouter-502-provider-error",
+  "status": 502,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 502,
+      "message": "Provider returned error",
+      "metadata": {
+        "error_type": "provider_unavailable",
+        "provider_code": "bad_gateway",
+        "provider_name": "ExampleProvider",
+        "raw": "upstream connect error or disconnect/reset before headers"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; status 502, error_type provider_unavailable, provider_code and the metadata fields provider_name and raw per https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "The page documents provider_name and raw in its content-policy section, not for a 502; combining them here, the message and every value are written for this fixture. Not a capture."
+  }
+}

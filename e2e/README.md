@@ -78,13 +78,16 @@ diagnosis. A nonzero exit code means the gate did not pass.
 | Command | Coverage |
 | --- | --- |
 | `./test` | every layer below: real IDE + registered ACP proxy, Kotlin fixture, HTTP workflow, real agents, website |
-| `./test --layer backend` | 17 HTTP workflow steps (imports the producer-built agent release; no IDE) |
+| `./test --layer backend` | 20 HTTP workflow steps (imports the producer-built agent release; no IDE) |
 | `./test --layer plugin` | Kotlin IntelliJ fixture + HTTP workflow, no IDE UI |
 | `./test --layer agents` | real Goose and Codex over ACP against a local provider; no Docker |
 | `./test --layer browser` | `browser/` suite: 40 headless Chromium checks + persisted read models |
 | `./test --json` | Same gate, with a JSON summary on stdout |
 | `./test --keep-stack` | Preserve the disposable backend after success |
 | `./test --no-setup` | Check prerequisites but provision nothing (missing ones block their layers) |
+| `./test --ide-version 2026.3.2` | the UI layer on IntelliJ IDEA 2026.3.2 instead of the default 2026.2.2 (also `CODE4ME_E2E_IDE_VERSION`) |
+| `./test --layer faults` | opt-in, not part of `all`: exactly-once telemetry delivery through the fault proxy (workflow up to `bootstrap`, then three fault steps); no IDE |
+| `./test --ide-steps parallel_chats,...` | opt-in IDE-layer steps after the UI conversation (issues 10 and 11); see *Fault injection* |
 
 `all` is the default and runs the layers in this order: `ui`, `plugin`,
 `backend`, `agents`, `browser`. `plugin` and `backend` depend on the IDE layer
@@ -136,6 +139,179 @@ This does not automate JetBrains AI Assistant's chat panel or JetBrains account
 sign-in. It tests the registered ACP integration through its public protocol.
 The deterministic provider does not test model quality, external provider
 availability, or every agent/tool combination.
+
+## Fault injection and the IDE version
+
+- **IDE version.** `--ide-version` (or `CODE4ME_E2E_IDE_VERSION`) picks the IDE the UI
+  layer launches: `2026.2.2` (default) or `2026.3.2`. Every UI-layer Gradle call gets
+  `-Pcode4me.uiIdeVersion=<version>` and the UI test gets `CODE4ME_UI_IDE_VERSION`.
+  After start-up the harness reads the build from the sandbox's `log/idea.log` and
+  fails when it is not the requested release (a plugin build that ignored the
+  property); only the default may go unconfirmed.
+- **Fault proxy.** `code4me_e2e/fault_proxy.py` (`FaultProxy`, `Rule`, `PluginHop`) is
+  the edge double of `doubles/edge.py` with its `plain` profile: one proxy
+  implementation for the chain's Cloudflare-like edge and the telemetry faults. Rules
+  per request: pass, drop the request, drop the response after the backend
+  committed, answer a status (502/503/524…) for the next N requests, delay, offline
+  for a period; per path and method (plus the edge's own `timeout` and `ua_block`).
+  It forwards to loopback `http://` only. `--set stack.fault_proxy_port=<port>` puts it
+  between the plugin and the backend in the UI and plugin layers (default `0`: off,
+  the plugin talks to the backend directly).
+- **`--layer faults`** replays the IDE spool uploader's wire protocol
+  (`code4me_e2e/spool_replay.py`, mirroring `SpoolUploader.kt`) against the real
+  backend through the proxy: a lost acknowledgement after commit, 524/524/502/503
+  then recovery, and offline then online. Each step requires the session's
+  `research_event` rows to be exactly the events sent and one receipt per batch.
+- **`--ide-steps`** (`parallel_chats`, `fault_sigkill_upload`,
+  `fault_sigkill_compaction`, `fault_capability_expiry`, `fault_login_expiry`,
+  `fault_spool_quota`, or `all`) run inside the UI layer after its conversation and
+  are recorded as `ide:<name>`. A step whose plugin-side switch is missing is BLOCKED
+  with its name. `fault_login_expiry` needs the stack started with a short login:
+  `--set stack.auth_token_seconds=600` (the compose file's `E2E_AUTH_TOKEN_SECONDS`
+  comes from the scenario; an exported variable never reaches the stack).
+  `--ide-repeat N` runs each named step N times in a row and records it once, with
+  the first failure named (issue 10: `--ide-steps parallel_chats --ide-repeat 20`).
+  `parallel_chats` opens two managed chats and one Codex chat on the registered
+  entry: unless the plugin registered a Goose/Codex entry, the harness swaps the
+  entry's agent for the vendored Codex ACP adapter (`setup --layer agents` builds
+  it), which talks to an in-process model double; without the adapter the step is
+  BLOCKED (its managed part is still checked). When the IDE does not answer
+  robot-server (after `CODE4ME_UI_STALL_DUMP_SECONDS`, default 180, and at the
+  timeout) or `signInAgain` fails, `diagnostics/<label>/` gets the IDE's thread
+  dump (`jstack`, else `SIGQUIT` into its log), the tail of its `idea.log` and,
+  when robot-server answers, every visible window's component tree and painting
+  (`code4me_e2e/ide_diagnostics.py`).
+
+## Lanes and readiness
+
+For coding agents: four commands, run from `code4me2-server/e2e/` (`./test changed`
+and `./test readiness` work too). None of them calls a paid model.
+
+```bash
+python3 -m code4me_e2e changed --json                 # which lane your diff needs
+python3 -m code4me_e2e test --lane pr --json          # run that lane, write its evidence
+python3 -m code4me_e2e readiness --json               # what the evidence allows now
+python3 -m code4me_e2e readiness --level candidate --evidence <the candidate workflow's bundle> --json
+```
+
+- `changed` maps the changed paths of both repositories (working tree, index,
+  untracked files, plus `--base <ref>...HEAD`) through one ordered rule table
+  (`code4me_e2e/changed.py`). Documentation alone needs `fast`; an unknown path
+  needs `pr`. It also prints the repositories' own unit suites as hints (pytest,
+  Gradle): no lane runs those.
+- `test --lane <fast|pr|nightly|candidate>` runs the lane's legs in order
+  (`--layer` cannot be combined with it; `--set`, `--no-setup` and `--keep-stack`
+  reach the layer legs): `fast` = the harness unit tests and the release-train
+  lint; `pr` = those, the chain test and the backend layer; `nightly` = `pr`'s
+  first three legs plus one full gate (`./test`, layer `all`: IDE, plugin,
+  backend, agents, browser), each of its layers read from its report as its own
+  leg, then the faults layer (`--layer faults`, not part of `all`) as its own leg;
+  `--ide-version` reaches the full gate's UI layer and the record names the IDE
+  version; `candidate` = `nightly` plus a `gates` leg that records the candidate
+  workflow's jobs that ran before it (`--gate windows_chain=PASS|FAIL --gate
+  release_train_online=PASS|FAIL`; a gate not given is `NOT_ATTEMPTED`), and it
+  refuses to start (exit 2, `dirty_tree`) unless both repositories are clean.
+  `--gate` belongs to the candidate lane only. A leg is `PASS`, `FAIL`, `BLOCKED` or
+  `NOT_ATTEMPTED`. The IDE-layer steps are the long lanes' last leg, `ide_steps`
+  (`lanes.run_ide_steps`, after a passing `ui` leg): four groups, each on a fresh
+  stack in its own sandbox IDE on the lane's IDE version with the plugin's UI-test
+  switches set (spool journal; spool quota and compaction pause for the spool
+  group; the fault hop; a 600 s login for the login-expiry group), destructive steps
+  last: `parallel_chats` twenty times and the SIGKILL during an upload; the spool
+  quota and the SIGKILL during compaction; login expiry; capability expiry. Each
+  step is its own claim (`ide_steps.<name>@<version>`, plus
+  `ide_steps.parallel_chats_managed`); a BLOCKED step proves nothing but does not
+  void the steps that passed. `--ide-steps`/`--ide-repeat` cannot be combined with
+  `--lane`. Exit 0 only when every leg passed and the tree
+  did not change during the run.
+- `readiness` reads the evidence and answers for the exact tree:
+
+  | Verdict | What it allows |
+  | --- | --- |
+  | `LOCAL_GREEN` | commit this working tree; it says nothing about deploying |
+  | `CANDIDATE_READY` | deploy and tag exactly these two commits; needs clean repositories and the candidate workflow's bundle for both commits: its candidate-lane record, with the Windows chain and the online release-train check passed (a nightly or pr record never counts) |
+  | `PRODUCTION_VERIFIED` | participants may start; needs `CANDIDATE_READY` for the deployed pair and a fresh production probe |
+  | `RED` | nothing: a claim the commit gate needs failed |
+  | `UNKNOWN` | nothing: no evidence proves this tree |
+
+  Exit 0 only when the requested `--level` (default `local`) holds. `BLOCKED`,
+  `NOT_ATTEMPTED`, skipped checks, expired evidence, evidence of another tree and a
+  run during which the tree changed are never proof: they leave a claim `UNKNOWN`.
+  Local evidence never makes a candidate, and nothing under `runs/` counts for a
+  candidate or for production, whatever `--runs-dir` says. Every answer lists under `not_proven`
+  each claim that is not proven (why, and the command that would prove it) and
+  what no lane proves at all; `next` lists what to run.
+
+Evidence lives in `runs/<run id>/lane.json` (ignored by Git, like every run
+directory): the lane, `origin` (`local`, or `ci` with the run URL), both
+repositories' commit, branch, dirty flag and content fingerprint before and after
+the run, the model (`{"mode": "double", "checked_by": "backend.model_mode"}`: the
+mode, and the claim that checks it; nothing is counted there, and readiness refuses a
+record whose mode is not `double`), every leg (status, reason, seconds, report path,
+check statuses), every claim it proves or not, the recorded `findings`,
+`decisions_changed_in_tree` and, in the candidate lane, the `gates` given. Records hold no credentials, prompts, emails or
+participant data. The claims themselves, one sentence each, are plain data in
+`code4me_e2e/claims.py`; each names a leg and check ids that leg's real report
+contains (`tests/test_claims.py` checks them against the reduced real reports in
+`tests/fixtures/reports/`). A claim whose step or leg is not in this checkout yet
+is listed under `not_proven` with what it waits for and is required by no level.
+The claims of the legs that run the IDE (`ui`, `ide_steps`) exist once per IDE
+version (`ui.ide@2026.2.2`, `ui.ide@2026.3.2`, ...): a record names the version its
+UI layer launched (`ide_version`) and speaks only about that version's claims, so
+a candidate needs a run on each (the CI workflows run the long lanes once per
+version; locally `test --lane nightly --ide-version 2026.3.2`).
+"A chat started by the real AI Assistant works" has no automated proof yet (issue
+08): every answer lists it as a dated manual check, required only before a plugin
+release and by no level.
+
+### Findings and the owner's decisions
+
+Some behaviour the gate pins is wrong for a participant but not caused by the
+change under test (today only one: the relay keeping the hold of a call whose 200
+answer could not be read, kept by study-hardening issue 20's decision, which fixed
+F2-F6 and the rest of F1; `relay_steps.FINDINGS`, `chain/scenarios.FINDINGS`). The step or chat pins
+what happens today, passes, and reports it as a finding (`id`, `title`,
+`severity`, `where`, `code`, `cases`); once it no longer reproduces the step fails
+with "finding no longer reproduces: remove it and update the table", so a fix is
+never silent. Every lane record and every readiness answer lists the findings.
+They never decide `LOCAL_GREEN`; each open one blocks `CANDIDATE_READY` ("needs
+the owner's decision or a fix") until it is fixed or `known-findings.json`
+(`{"schema": 1, "decisions": [{"id", "decision": "accepted" | "wont_fix", "by",
+"date", "reason"}]}`) records the owner's decision. Only the owner adds
+decisions, and they count only as committed: readiness reads the file at `HEAD`
+of the workspace's server repository (`git show`), lists a decision found only in
+the working tree under `decisions.tree_only` (it decides nothing), lists a
+decision no evidence reports as stale and says `decisions_changed_in_tree` when
+the file differs from `HEAD`.
+
+Production evidence is the probe's output (`docker compose exec backend python -m
+agents.provider_probe --json --allow-call --state-file <path>` where the backend
+runs, with `CODE4ME_BUILD_SHA` set; the owner's step; `lane` and `origin`
+`production`). Readiness reads it only from `--evidence` outside `runs/`, only for
+production claims, only for the deployed server commit it names, only when it
+probed every connection (`scope.connection_labels` null; a `--connection` run, or
+a record without `scope`, proves nothing), and for 12 hours; `PRODUCTION_VERIFIED`
+needs its one-token call (`--allow-call`) to have passed. "The released runtime
+gets through the production edge" is listed under not proven and required by no
+level until the next runtime release brings `--probe-backend`.
+
+CI: `.github/workflows/e2e.yml` runs the `pr` lane on pull requests (and is
+called with a lane by the others), `readiness-nightly.yml` runs `nightly` every
+night, and `readiness-candidate.yml` runs the Windows chain and the online
+release-train check, then `candidate` with their results as `--gate`s, for one
+exact commit pair, and uploads the bundle `readiness --level candidate --evidence`
+reads. Only that bundle makes a candidate.
+
+Readiness trusts what a record says: it cannot tell where a file came from. So
+the candidate level is only as good as the bundle you give it. Download it from
+this repository's own run (`gh run download <run id> -n readiness-candidate-evidence
+-D <a directory outside e2e/>`), pass only the newest bundle for the commit pair
+(a later run whose Windows chain or online check failed uploads no candidate
+record, so an older passing bundle would still count), and never write or edit a
+record by hand. The checks that exist stop accidents, not forgery: a record under
+`e2e/runs/` (under any spelling), a record of another lane, a `run_url` that is
+not a GitHub Actions run, a repeated leg or claim, or a local record never makes
+a candidate.
 
 ## Prerequisites: provisioned vs. one-time
 
@@ -398,6 +574,19 @@ the run, and after each chat the proxy's own status file must report nothing dro
 Logs and `fakes.json` go beside the report. `chain/stage.py` places CI-built or
 released inputs at the plugin's install paths first.
 
+Since issue 03 the chain also runs 14 scenario chats (`chain/scenarios.py`) in one
+more proxy process, each in its own ACP session: the model double's provider
+errors (429, 5xx, 402, 403, 404, an unreadable body), tool loops (parallel calls,
+broken arguments, a verify-first note), a cut-off answer, reasoning fields, and
+three edge failures. Every backend call of the runtime in every chat goes through
+a Cloudflare-like edge double (`doubles/edge.py`) that refuses urllib's default
+User-Agent; the scenario rows arm it with a 524 after a timeout, two 502 pages and
+a dropped response. Each chat is judged against the row's pinned outcome (what
+the shipped runtime does, read from its code) plus the invariants every chat gets.
+`--scenarios all|none|ID[,ID...]` picks the chats (default `all`) and
+`--scenario-timeout` bounds each turn. Three rows pinned recorded findings (F4-F6, see
+"Findings and the owner's decisions"); the report lists them under `findings`. Since study-hardening issue 20 they pin the fixed behaviour with hard checks, and `chain/fakes.relay_answer` answers provider failures as the issue-20 relay does.
+
 `.github/workflows/windows-chain.yml` runs it on `macos-15` and `ubuntu-24.04`
 without a policy, and on Windows in two legs (three when a published runtime is
 named, see below) after a `build-windows` job that only builds the inputs. Each Windows leg first runs the chain **without any policy**
@@ -546,8 +735,7 @@ What the tests cover:
 The normalizer contract check imports the server's editable `research.*`
 package. With an interpreter that lacks it, the check is reported as
 **skipped** with an explicit reason, never as a pass. The venv command above
-runs it. The three `test_classic_provider_e2e` tests are opt-in live checks
-against paid OpenRouter (`E2E_CLASSIC_PROVIDER=1`) and are skipped otherwise.
+runs it.
 
 ## Continuous integration
 

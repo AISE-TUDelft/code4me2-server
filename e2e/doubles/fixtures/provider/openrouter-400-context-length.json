@@ -1,0 +1,22 @@
+{
+  "id": "openrouter-400-context-length",
+  "status": 400,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 400,
+      "message": "This endpoint's maximum context length is 32768 tokens. However, you requested about 40960 tokens (36864 of text input, 4096 in the output). Please reduce the length of either one.",
+      "metadata": {
+        "error_type": "context_length_exceeded"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Shape {error: {code, message, metadata}} and error_type context_length_exceeded (400) are documented. The message wording and the numbers in it are written here; not a capture."
+  }
+}

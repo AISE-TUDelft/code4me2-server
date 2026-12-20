@@ -1,0 +1,25 @@
+{
+  "id": "openrouter-200-error-cost-only-usage",
+  "status": 200,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 502,
+      "message": "Provider returned error",
+      "metadata": {
+        "error_type": "provider_unavailable"
+      }
+    },
+    "usage": {
+      "cost": 0.0004
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "study-hardening issue 20, review round (evidence/20-provider-errors.md rows 200-error-with-usage, 200-error-cost-only-usage, 200-error-responses-usage; bodies as in evidence/scripts/i20_relay_capture_test.py)",
+    "date": "2026-12-19",
+    "notes": "An explicit error in a 200 body whose usage names only a cost, which the ledger cannot price per token. Not a capture."
+  }
+}

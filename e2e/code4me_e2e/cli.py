@@ -24,7 +24,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     test = sub.add_parser("test", help="run the complete automated regression gate")
-    test.add_argument("--layer", choices=["all", "backend", "plugin", "browser", "agents"], default="all")
+    test.add_argument("--layer", choices=["all", "backend", "plugin", "browser", "agents", "faults"],
+                      default="all", help="faults (opt-in, not part of all): exactly-once delivery "
+                                          "through the fault proxy, no IDE")
     test.add_argument("--scenario")
     test.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     test.add_argument("--run-dir")
@@ -32,12 +34,14 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--keep-stack", action="store_true")
     test.add_argument("--no-setup", action="store_true", dest="no_setup",
                       help="check prerequisites without provisioning anything (missing ones block their layers)")
+    _add_ui_options(test)
 
     setup = sub.add_parser(
         "setup",
         help="check and provision every host prerequisite of a layer (idempotent)",
     )
-    setup.add_argument("--layer", choices=["all", "backend", "plugin", "browser", "agents"], default="all")
+    setup.add_argument("--layer", choices=["all", "backend", "plugin", "browser", "agents", "faults"],
+                       default="all")
     setup.add_argument("--check", action="store_true", help="report only; start, build or install nothing")
     setup.add_argument("--scenario", default=None)
     setup.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
@@ -97,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="leave the sandbox IDE running after the suite (default: stop only this harness's IDE)",
     )
+    _add_ui_options(ui_test)
 
     agent_probe = sub.add_parser(
         "agent-probe",
@@ -122,7 +127,64 @@ def build_parser() -> argparse.ArgumentParser:
                              help="with --local-provider: the fixture answers the research gateway's "
                                   "402 quota_exhausted; pass only on a typed quota block after one request")
 
+    # Lanes and readiness (README "Lanes and readiness"); --lane excludes --layer (checked in _main).
+    from . import lanes as _lanes
+    test.add_argument("--lane", choices=list(_lanes.LANES), default=None,
+                      help="run the legs of a lane and write runs/<id>/lane.json (excludes --layer)")
+    test.add_argument("--gate", action="append", default=[], metavar="NAME=PASS|FAIL",
+                      help="with --lane candidate: the result of a candidate-workflow job that ran before the lane "
+                           f"({', '.join(_lanes.GATE_NAMES)}); repeatable, recorded in the lane's gates leg")
+    readiness = sub.add_parser(
+        "readiness",
+        help="what the evidence allows for this exact tree: LOCAL_GREEN, CANDIDATE_READY, "
+             "PRODUCTION_VERIFIED, RED or UNKNOWN",
+    )
+    readiness.add_argument("--level", choices=["local", "candidate", "production"], default="local",
+                           help="exit 0 only when this level holds (default local)")
+    readiness.add_argument("--evidence", action="append", default=[], metavar="PATH",
+                           help="a lane record, or a directory searched for lane.json (CI artifacts, probe output)")
+    readiness.add_argument("--runs-dir", default=None, help="where local lane records live (default e2e/runs)")
+    readiness.add_argument("--json", action="store_true", dest="as_json")
+    changed = sub.add_parser("changed", help="which lane the changes in both repositories need")
+    changed.add_argument("--base", default=None, help="also count the commits since this ref (<base>...HEAD)")
+    changed.add_argument("--json", action="store_true", dest="as_json")
+
     return parser
+
+
+def _add_ui_options(parser: argparse.ArgumentParser) -> None:
+    from .ide_steps import IDE_STEP_ORDER
+    parser.add_argument("--ide-version", dest="ide_version", choices=list(ui.SUPPORTED_IDE_VERSIONS),
+                        default=None, help=f"IDE the UI layer launches (default {ui.DEFAULT_IDE_VERSION}; "
+                                           f"also {ui.IDE_VERSION_ENV})")
+    parser.add_argument("--ide-steps", dest="ide_steps", default=None,
+                        help="opt-in IDE-layer steps after the UI conversation, comma-separated or 'all': "
+                             + ", ".join(IDE_STEP_ORDER))
+    parser.add_argument("--ide-repeat", dest="ide_repeat", type=int, default=1, metavar="N",
+                        help="with --ide-steps: run each named step N times in a row and report the first failure "
+                             "(issue 10: --ide-steps parallel_chats --ide-repeat 20)")
+
+
+def _ide_repeat(args: argparse.Namespace, steps) -> Optional[dict]:
+    """``{step: N}`` for ``--ide-repeat N`` (N > 1), else None; refused without --ide-steps or below 1."""
+    times = getattr(args, "ide_repeat", 1)
+    times = 1 if times is None else times
+    if times < 1:
+        raise ScenarioError("--ide-repeat must be at least 1")
+    if times > 1 and not steps:
+        raise ScenarioError("--ide-repeat needs --ide-steps")
+    return {name: times for name in steps} if times > 1 else None
+
+
+def _ui_options(args: argparse.Namespace):
+    """``(ide_version, ide_steps)``: the version only when chosen (flag or env), else None."""
+    from .ide_steps import resolve_ide_steps
+    try:
+        steps = resolve_ide_steps(getattr(args, "ide_steps", None))
+    except ValueError as error:
+        raise ScenarioError(str(error)) from error
+    explicit = getattr(args, "ide_version", None) or os.environ.get(ui.IDE_VERSION_ENV)
+    return (ui.resolve_ide_version(explicit) if explicit else None), steps
 
 
 def run_agent_probe(
@@ -235,6 +297,34 @@ def _load(args: argparse.Namespace):
 def _main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # Read-only commands: no scenario, no stack.
+    if args.command == "readiness":
+        from . import readiness
+        return readiness.main(args)
+    if args.command == "changed":
+        from . import changed
+        return changed.main(args)
+    if args.command == "test" and args.lane and _layer_given(argv):
+        parser.error("argument --lane: not allowed with argument --layer")
+    gates = {}
+    if args.command == "test" and args.gate:
+        from . import lanes as _gate_lanes
+        if args.lane != "candidate":
+            parser.error("argument --gate: only with --lane candidate")
+        try:
+            gates = _gate_lanes.parse_gates(args.gate)
+        except ValueError as error:
+            parser.error(f"argument --gate: {error}")
+    if args.command == "test" and args.lane:
+        # The IDE options of the full gate (issue 08) with a lane: the version reaches the lanes that
+        # run the IDE layer; the IDE steps run only through the lanes' own ide_steps leg.
+        from . import lanes as _ide_lanes
+        if args.ide_steps or args.ide_repeat != 1:
+            parser.error("argument --ide-steps/--ide-repeat: not allowed with --lane (the lanes run the IDE-layer "
+                         "steps through their ide_steps leg)")
+        if args.ide_version and args.lane not in _ide_lanes.FULL_GATE_LANES:
+            parser.error(f"argument --ide-version: the {args.lane} lane does not run the IDE layer "
+                         f"({', '.join(sorted(_ide_lanes.FULL_GATE_LANES))} do)")
     try:
         scenario = _load(args)
     except ScenarioError as error:
@@ -244,9 +334,19 @@ def _main(argv: Optional[List[str]] = None) -> int:
     if args.command not in ("doctor", "agent-probe") and not workflow._own_stack(scenario):
         raise ScenarioError("Mutating tests require the disposable stack's loopback base_url; doctor can inspect other backends")
 
+    if args.command == "test" and args.lane:
+        from . import lanes
+        chosen = {"ide_version": args.ide_version} if args.ide_version else {}
+        return lanes.run_lane(args.lane, scenario, run_dir=args.run_dir, keep_stack=args.keep_stack,
+                              as_json=args.as_json, provision=not args.no_setup, gates=gates, **chosen)
+
     if args.command == "test":
+        ide_version, ide_steps = _ui_options(args)
+        repeat = _ide_repeat(args, ide_steps)
         return suite.run(scenario, run_dir=args.run_dir, keep_stack=args.keep_stack,
-                         as_json=args.as_json, layer=args.layer, provision=not args.no_setup)
+                         as_json=args.as_json, layer=args.layer, provision=not args.no_setup,
+                         ide_version=ide_version, ide_steps=ide_steps,
+                         **({"ide_repeat": repeat} if repeat else {}))
 
     if args.command == "setup":
         planned = suite.plan_layers(args.layer)
@@ -321,16 +421,27 @@ def _main(argv: Optional[List[str]] = None) -> int:
         run_dir = args.run_dir
         if run_dir and str(run_dir).endswith("state.json"):
             run_dir = str(Path(run_dir).parent)
+        ide_version, ide_steps = _ui_options(args)
+        repeat = _ide_repeat(args, ide_steps)
         return ui.run_ui_test(
             scenario,
             run_dir=run_dir,
             keep_ide=args.keep_ide,
             keep_stack=args.keep_stack,
             as_json=args.as_json,
+            ide_version=ide_version,
+            ide_steps=ide_steps,
+            **({"ide_repeat": repeat} if repeat else {}),
         )
 
     parser.error("unknown command")
     return 2
+
+
+def _layer_given(argv: Optional[List[str]]) -> bool:
+    """True when ``--layer`` (or an abbreviation argparse accepts for it) was typed."""
+    tokens = list(argv) if argv is not None else sys.argv[1:]
+    return any(token.split("=", 1)[0] in ("--lay", "--laye", "--layer") for token in tokens)
 
 
 class _Terminated(KeyboardInterrupt):
@@ -362,6 +473,9 @@ def _locked_main(argv: Optional[List[str]]) -> int:
     # agent probe uses neither, so it must run even while a gate is active.
     tokens = list(argv) if argv is not None else sys.argv[1:]
     if tokens[:1] == ["agent-probe"]:
+        return _execute(argv)
+    # Readiness and changed only read Git and evidence: they answer while a lane holds the lock.
+    if tokens[:1] in (["readiness"], ["changed"]):
         return _execute(argv)
     cache = stack.E2E_DIR / ".cache"
     cache.mkdir(exist_ok=True)

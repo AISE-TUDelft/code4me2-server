@@ -1,0 +1,36 @@
+{
+  "id": "openrouter-200-choice-error",
+  "status": 200,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "id": "gen-e2e-choice-error",
+    "object": "chat.completion",
+    "created": 0,
+    "model": "e2e/sample-model",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "partial output"
+        },
+        "finish_reason": "error",
+        "error": {
+          "code": 502,
+          "message": "Provider returned error",
+          "metadata": {
+            "error_type": "provider_unavailable"
+          }
+        }
+      }
+    ]
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "Structure of the documented non-streaming 200 with an embedded choices[0].error (finish_reason error, code 502, error_type provider_unavailable); the strings and envelope values are written here. Not a capture."
+  }
+}

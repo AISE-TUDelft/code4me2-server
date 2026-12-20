@@ -1,0 +1,21 @@
+{
+  "id": "provider-429-then-ok",
+  "description": "The provider rate-limits the first attempt (429, Retry-After 1, X-RateLimit-*), then answers.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Answered after one rate limit. ${answer_token}",
+      "faults": [
+        {
+          "attempts": [
+            1
+          ],
+          "fixture": "provider/openrouter-429-rate-limited"
+        }
+      ]
+    }
+  ]
+}

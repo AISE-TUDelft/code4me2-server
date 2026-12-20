@@ -1,0 +1,14 @@
+{
+  "id": "cloudflare-520",
+  "status": 520,
+  "headers": {
+    "Content-Type": "text/html; charset=UTF-8"
+  },
+  "body_file": "cloudflare-520.html",
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; status and title ('Error 520: web server returns an unknown error') follow https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-520/ (read 2026-12-19, page modified 2026-06-16)",
+    "date": "2026-12-19",
+    "notes": "The HTML resembles Cloudflare's default error page in structure only; its wording is written here and the Ray ID is a placeholder. Not a capture."
+  }
+}

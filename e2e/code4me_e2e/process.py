@@ -7,21 +7,31 @@ import subprocess
 from pathlib import Path
 
 
-def stop(process: subprocess.Popen, timeout: int = 15) -> None:
+def _signal_group(process: subprocess.Popen, signum: int) -> None:
+    """Signal the private session's group; a group with nothing left to signal is done.
+
+    macOS answers ``EPERM`` (not ``ESRCH``) when the group's only members are exited, unreaped
+    processes, e.g. a Gradle launcher whose IDE an IDE-layer step killed (issue 21's real run).
+    That is only accepted once the launcher itself has exited; a live one still raises.
+    """
     try:
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, signum)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        if process.poll() is None:
+            raise
+
+
+def stop(process: subprocess.Popen, timeout: int = 15) -> None:
+    _signal_group(process, signal.SIGTERM)
     try:
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         pass
     # A Gradle launcher may exit before its IDE child. Kill any remaining
     # members of the private session even when the launcher already exited.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    _signal_group(process, signal.SIGKILL)
     process.wait(timeout=timeout)
 
 

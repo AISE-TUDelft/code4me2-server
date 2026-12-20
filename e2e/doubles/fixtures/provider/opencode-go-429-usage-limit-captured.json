@@ -1,0 +1,24 @@
+{
+  "id": "opencode-go-429-usage-limit-captured",
+  "status": 429,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "type": "error",
+    "error": {
+      "type": "GoUsageLimitError",
+      "message": "Go usage limit exceeded"
+    },
+    "metadata": {
+      "workspace": "<redacted>",
+      "limitName": "5 hour"
+    }
+  },
+  "provenance": {
+    "kind": "captured",
+    "source": "code4me2-server/benchmarks/swebench/runs/rebench-mini-v4flash-s1/mini.log:188-190 (the OpenAI SDK's RateLimitError prints the parsed body)",
+    "date": "2026-10-09",
+    "notes": "OpenCode Go subscription limit. Re-serialised from the SDK's parsed form, so key order and spacing are not the provider's; the workspace id is redacted. The response headers were not recorded (no Retry-After is known); Content-Type is assumed. Not an OpenAI-style error object: there is no error.code."
+  }
+}

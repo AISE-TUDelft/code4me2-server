@@ -13,6 +13,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 import uuid
@@ -284,6 +285,63 @@ class SpoolTest(unittest.TestCase):
         stored = self.spool.snapshot()
         self.assertEqual([(e["event_type"], e["end_reason"]) for e in stored], [("interaction.completed", "host_closed")])
         self.assertEqual(call("GET", self.spool.endpoint)[0], 405)
+
+    def intent(self, body, capability=None):
+        url = self.spool.server.base_url + fakes.FakeSpool.WRITE_INTENT_PATH
+        return call("POST", url, body, {fakes.FakeSpool.CAPABILITY_HEADER: capability or self.spool.capability})
+
+    def test_write_intents_follow_the_plugins_ipc_contract(self):
+        # ResearchSpoolIpcServer.handleWriteIntent (issue 09/15 of the hardening run).
+        begin = {"op": "begin", "intent_id": "i1", "acp_session_id": "chat-1", "path": "/w/notes.txt"}
+        self.assertEqual((401, {"error": "invalid capability"}), self.intent(begin, "wrong"))
+        self.assertEqual((200, {"status": "recorded"}), self.intent(begin))
+        self.assertEqual(["i1"], self.spool.open_write_intents())
+        self.assertEqual((200, {"status": "ended"}), self.intent({"op": "end", "intent_id": "i1"}))
+        self.assertEqual([], self.spool.open_write_intents())
+        self.assertEqual({"i1": {"acp_session_id": "chat-1", "ended": True}}, self.spool.write_intents,
+                         "metadata only: the path is never kept")
+        refused = {"op": "begin", "intent_id": "i4", "acp_session_id": "chat-1", "path": "/w/refused.txt"}
+        self.assertEqual((200, {"status": "recorded"}), self.intent(refused))
+        self.assertEqual((200, {"status": "ended"}), self.intent({"op": "end", "intent_id": "i4", "immediate": True}))
+        self.assertEqual({"acp_session_id": "chat-1", "ended": True, "immediate": True}, self.spool.write_intents.pop("i4"),
+                         "an end for a refused write may say so (evidence 22)")
+        for malformed in ({"op": "begin", "intent_id": "i2"}, {"op": "begin", "path": "/w/x"},
+                          {"op": "rename", "intent_id": "i3"}, ["begin"]):
+            with self.subTest(notice=malformed):
+                self.assertEqual(400, self.intent(malformed)[0])
+        self.assertEqual(413, self.intent({"op": "begin", "intent_id": "big", "path": "x" * 20_000})[0])
+        self.assertEqual(405, call("GET", self.spool.server.base_url + fakes.FakeSpool.WRITE_INTENT_PATH)[0])
+        self.assertEqual([], self.spool.snapshot(), "nothing is appended to the spool")
+
+    def test_too_many_open_write_intents_is_503(self):
+        with mock.patch.object(fakes.FakeSpool, "MAX_WRITE_INTENTS", 2):
+            for number in (1, 2):
+                self.assertEqual(200, self.intent({"op": "begin", "intent_id": f"i{number}", "path": "p"})[0])
+            self.assertEqual(503, self.intent({"op": "begin", "intent_id": "i3", "path": "p"})[0])
+            self.intent({"op": "end", "intent_id": "i1"})
+            self.assertEqual(200, self.intent({"op": "begin", "intent_id": "i3", "path": "p"})[0])
+
+    def test_a_failed_append_is_500_and_stores_nothing_then_recovers(self):
+        event = canonical()
+        self.spool.fail_appends(2)
+        self.assertEqual((500, {"error": "spool unavailable"}), self.post({"schema_version": "1", "events": [event]}))
+        self.assertEqual(500, self.post({"schema_version": "1", "events": [event]})[0])
+        self.assertEqual(([], 2), (self.spool.snapshot(), self.spool.failed_appends))
+        status, ack = self.post({"schema_version": "1", "events": [event]})
+        self.assertEqual((200, ["e1"]), (status, ack["accepted"]), "the resend is accepted, once")
+
+    def test_a_closed_pool_is_503_and_ended_collection_is_403(self):
+        event = canonical()
+        self.spool.close_pool()
+        self.assertEqual(503, self.post({"schema_version": "1", "events": [event]})[0])
+        self.assertEqual(503, self.post({"schema_version": "1", "events": [event]}, "wrong")[0],
+                         "a refused hand-off is answered before anything is read")
+        self.spool.close_pool(False)
+        self.spool.refuse_deliveries()
+        self.assertEqual(403, self.post({"schema_version": "1", "events": [event]})[0])
+        self.assertEqual(403, self.intent({"op": "begin", "intent_id": "i", "path": "p"})[0])
+        self.assertEqual(401, self.post({"schema_version": "1", "events": [event]}, "wrong")[0])
+        self.assertEqual([], self.spool.snapshot())
 
     def test_events_the_ide_spool_cannot_parse_are_refused_and_never_stored(self):
         # CanonicalEvent.fromCanonicalMap: required keys, their types, the wire enumerations, init checks.

@@ -1,0 +1,76 @@
+{
+ "leg": "faults",
+ "source": "--layer faults run (study-hardening issue 21, 2026-12-19, macOS arm64, folded fault proxy)",
+ "steps": [
+  {
+   "id": "prerequisites",
+   "status": "PASS"
+  },
+  {
+   "id": "doctor",
+   "status": "PASS"
+  },
+  {
+   "id": "create_accounts",
+   "status": "PASS"
+  },
+  {
+   "id": "grant_roles",
+   "status": "PASS"
+  },
+  {
+   "id": "enable_researcher",
+   "status": "PASS"
+  },
+  {
+   "id": "provider_connection",
+   "status": "PASS"
+  },
+  {
+   "id": "register_release",
+   "status": "PASS"
+  },
+  {
+   "id": "qualify_release",
+   "status": "PASS"
+  },
+  {
+   "id": "create_profile",
+   "status": "PASS"
+  },
+  {
+   "id": "create_study",
+   "status": "PASS"
+  },
+  {
+   "id": "join_code",
+   "status": "PASS"
+  },
+  {
+   "id": "plugin_join",
+   "status": "PASS"
+  },
+  {
+   "id": "bootstrap",
+   "status": "PASS"
+  },
+  {
+   "id": "fault_lost_ack",
+   "status": "PASS"
+  },
+  {
+   "id": "fault_gateway_errors",
+   "status": "PASS"
+  },
+  {
+   "id": "fault_offline_then_online",
+   "status": "PASS"
+  }
+ ],
+ "layers": [
+  {
+   "layer": "faults",
+   "status": "PASS"
+  }
+ ]
+}

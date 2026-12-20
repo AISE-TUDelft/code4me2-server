@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -22,6 +23,8 @@ from .config import Scenario
 from .paths import E2E_DIR
 
 COMPOSE_FILE = E2E_DIR / "docker-compose.e2e.yml"
+
+_INTERPOLATION = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
 
 
 class StackError(RuntimeError):
@@ -55,7 +58,7 @@ def compose_env(scenario: Scenario) -> Dict[str, str]:
         image_id = inspected.stdout.strip()
         if inspected.returncode == 0 and image_id.startswith("sha256:"):
             backend_image = image_id
-    return {
+    env = {
         "E2E_BACKEND_IMAGE": backend_image,
         "E2E_BACKEND_PORT": str(scenario.stack.backend_port),
         "E2E_DB_PORT": str(scenario.stack.db_port),
@@ -65,7 +68,23 @@ def compose_env(scenario: Scenario) -> Dict[str, str]:
         "E2E_DB_USER": scenario.stack.db_user,
         "E2E_BOOTSTRAP_SIGNING_SECRET": scenario.stack.bootstrap_signing_secret,
         "E2E_STUB_API_KEY": scenario.stack.stub_secret_value,
+        "E2E_AUTH_TOKEN_SECONDS": str(scenario.stack.auth_token_seconds),
     }
+    # No paid route (issue 04, B6): a provider key in the caller's environment
+    # never reaches the stack, so its only model is the harness's double.
+    env.update({name: "" for name in host_variables(env)})
+    return env
+
+
+def host_variables(harness_values: Dict[str, str], compose_file: Path = COMPOSE_FILE) -> Tuple[str, ...]:
+    """Variables the compose file interpolates that the harness does not set itself.
+
+    Those would come from the caller's environment. Today that is only the
+    provider key ``OPENROUTER_API_KEY``; :func:`compose_env` passes each of them
+    as empty, so a key added to the compose file later is covered too.
+    """
+    names = set(_INTERPOLATION.findall(compose_file.read_text(encoding="utf-8")))
+    return tuple(sorted(names - set(harness_values)))
 
 
 def compose(

@@ -1,0 +1,96 @@
+{
+ "leg": "backend",
+ "source": "pr lane run 20261219T043915Z-db2e1d (2026-12-19, macOS arm64): backend leg",
+ "steps": [
+  {
+   "id": "prerequisites",
+   "status": "PASS"
+  },
+  {
+   "id": "doctor",
+   "status": "PASS"
+  },
+  {
+   "id": "create_accounts",
+   "status": "PASS"
+  },
+  {
+   "id": "grant_roles",
+   "status": "PASS"
+  },
+  {
+   "id": "enable_researcher",
+   "status": "PASS"
+  },
+  {
+   "id": "provider_connection",
+   "status": "PASS"
+  },
+  {
+   "id": "register_release",
+   "status": "PASS"
+  },
+  {
+   "id": "qualify_release",
+   "status": "PASS"
+  },
+  {
+   "id": "create_profile",
+   "status": "PASS"
+  },
+  {
+   "id": "create_study",
+   "status": "PASS"
+  },
+  {
+   "id": "join_code",
+   "status": "PASS"
+  },
+  {
+   "id": "plugin_join",
+   "status": "PASS"
+  },
+  {
+   "id": "bootstrap",
+   "status": "PASS"
+  },
+  {
+   "id": "acp_prepare",
+   "status": "PASS"
+  },
+  {
+   "id": "provider_probe",
+   "status": "PASS"
+  },
+  {
+   "id": "send_message",
+   "status": "PASS"
+  },
+  {
+   "id": "relay_tool_loop",
+   "status": "PASS"
+  },
+  {
+   "id": "relay_provider_errors",
+   "status": "PASS"
+  },
+  {
+   "id": "telemetry",
+   "status": "PASS"
+  },
+  {
+   "id": "verify",
+   "status": "PASS"
+  },
+  {
+   "id": "revoke",
+   "status": "PASS"
+  }
+ ],
+ "layers": [
+  {
+   "layer": "backend",
+   "status": "PASS"
+  }
+ ]
+}

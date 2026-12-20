@@ -1,0 +1,66 @@
+{
+ "leg": "release_train",
+ "source": "pr lane run 20261219T043915Z-db2e1d (2026-12-19, macOS arm64): release_train leg",
+ "checks": [
+  {
+   "id": "train_file",
+   "status": "PASS"
+  },
+  {
+   "id": "runtime_tag",
+   "status": "PASS"
+  },
+  {
+   "id": "min_plugin_version",
+   "status": "PASS"
+  },
+  {
+   "id": "managed_protocol.server",
+   "status": "PASS"
+  },
+  {
+   "id": "managed_protocol.plugin",
+   "status": "PASS"
+  },
+  {
+   "id": "spool_protocol.server",
+   "status": "PASS"
+  },
+  {
+   "id": "spool_protocol.plugin",
+   "status": "PASS"
+  },
+  {
+   "id": "runtime_repository.server",
+   "status": "PASS"
+  },
+  {
+   "id": "runtime_repository.plugin",
+   "status": "PASS"
+  },
+  {
+   "id": "goose",
+   "status": "PASS"
+  },
+  {
+   "id": "ide.names_agree",
+   "status": "PASS"
+  },
+  {
+   "id": "ide.system_name",
+   "status": "PASS"
+  },
+  {
+   "id": "ide.platform_version",
+   "status": "PASS"
+  },
+  {
+   "id": "python.runtime",
+   "status": "PASS"
+  },
+  {
+   "id": "python.proxy",
+   "status": "PASS"
+  }
+ ]
+}

@@ -10,11 +10,17 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 PASS, FAIL, SKIP, INFO = "PASS", "FAIL", "SKIP", "INFO"
 STATUSES = (PASS, FAIL, SKIP, INFO)
 REPORT_SCHEMA = 1
+#: The report's list of scenario chats (``Report.add_scenario``).
+SCENARIOS_SECTION = "scenarios"
+#: The report's recorded findings (``Report.add_finding``): wrong behaviour pinned as observed, not failed.
+FINDINGS_SECTION = "findings"
+#: The keys a finding record may carry (metadata only: never a prompt, a body or a credential).
+FINDING_KEYS = ("id", "title", "severity", "where", "code", "cases")
 
 ACP_SOURCE = Path(__file__).resolve().parents[1] / "code4me_e2e" / "acp.py"
 
@@ -39,6 +45,7 @@ class Report:
     def __init__(self) -> None:
         self.assertions: List[Assertion] = []
         self.sections: Dict[str, Any] = {}
+        self.findings: List[Dict[str, Any]] = []
         self.started = time.time()
 
     def record(self, name: str, status: str, detail: str = "", **data: Any) -> Assertion:
@@ -57,6 +64,32 @@ class Report:
 
     def info(self, name: str, detail: str = "", **data: Any) -> None:
         self.record(name, INFO, detail, **data)
+
+    def add_scenario(self, scenario_id: str, checks: Iterable[Tuple[str, bool, str, Mapping[str, Any]]], *,
+                     model_requests: int, seconds: float, **extra: Any) -> Dict[str, Any]:
+        """Record a scenario chat: each check as ``scenario.<id>.<check>`` and one ``scenarios`` entry."""
+        rows = []
+        for name, ok, detail, data in checks:
+            full = f"scenario.{scenario_id}.{name}"
+            self.check(full, ok, detail, **dict(data))
+            rows.append({"name": full, "status": PASS if ok else FAIL, "detail": detail})
+        entry = {"id": scenario_id, "status": FAIL if any(row["status"] == FAIL for row in rows) or not rows else PASS,
+                 "checks": rows, "model_requests": model_requests, "seconds": round(seconds, 2), **extra}
+        self.sections.setdefault(SCENARIOS_SECTION, []).append(entry)
+        return entry
+
+    def add_finding(self, finding: Mapping[str, Any]) -> Dict[str, Any]:
+        """Record a finding (one per id; a second record of the same id adds its cases)."""
+        record = {key: finding.get(key) for key in FINDING_KEYS}
+        if not record["id"]:
+            raise ValueError("a finding needs an id")
+        known = next((item for item in self.findings if item["id"] == record["id"]), None)
+        if known is None:
+            record["cases"] = list(record["cases"] or [])
+            self.findings.append(record)
+            return record
+        known["cases"] += [case for case in record["cases"] or [] if case not in known["cases"]]
+        return known
 
     def status(self, name: str) -> Optional[str]:
         for assertion in reversed(self.assertions):
@@ -83,6 +116,7 @@ class Report:
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.started)),
             "duration_seconds": round(time.time() - self.started, 1),
             "assertions": [assertion.to_dict() for assertion in self.assertions],
+            FINDINGS_SECTION: [dict(finding) for finding in self.findings],
             **self.sections,
         }
 
@@ -99,6 +133,38 @@ class Report:
                      f"({sum(a.status == PASS for a in self.assertions)} passed, {len(self.failed)} failed, "
                      f"{sum(a.status == SKIP for a in self.assertions)} skipped)")
         return lines
+
+
+def scenario_summary(document: Mapping[str, Any]) -> List[str]:
+    """One line per scenario chat of a written report (empty when it ran none)."""
+    entries = document.get(SCENARIOS_SECTION) or []
+    if not entries:
+        return []
+    width = max(len(str(entry.get("id"))) for entry in entries)
+    lines = []
+    for entry in entries:
+        failed = [str(check.get("name", "")).rsplit(".", 1)[-1] for check in entry.get("checks") or []
+                  if check.get("status") == FAIL]
+        lines.append(f"{entry.get('status', FAIL):<4}  {str(entry.get('id')):<{width}}  "
+                     f"{entry.get('model_requests', 0):>2} model request(s)  {float(entry.get('seconds') or 0):6.2f}s"
+                     + (f"  failed: {', '.join(failed)}" if failed else ""))
+    passed = sum(entry.get("status") == PASS for entry in entries)
+    lines.append(f"scenarios: {passed}/{len(entries)} passed, "
+                 f"{sum(float(entry.get('seconds') or 0) for entry in entries):.2f}s in scenario turns")
+    return lines
+
+
+def findings_summary(document: Mapping[str, Any]) -> List[str]:
+    """The recorded findings of a written report (empty when it has none): they pass, they are not fixed."""
+    entries = document.get(FINDINGS_SECTION) or []
+    if not entries:
+        return []
+    lines = [f"recorded findings ({len(entries)}; they do not fail the chain and stay open until the owner decides "
+             "or they are fixed):"]
+    for entry in entries:
+        lines.append(f"  {entry.get('severity', '?'):<6} {entry.get('id')}: {entry.get('title')} "
+                     f"[{', '.join(str(case) for case in entry.get('cases') or [])}]")
+    return lines
 
 
 def host_facts() -> Dict[str, Any]:

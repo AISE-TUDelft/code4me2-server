@@ -1,0 +1,25 @@
+{
+  "id": "openrouter-429-free-daily-limit",
+  "status": 429,
+  "headers": {
+    "Content-Type": "application/json",
+    "X-RateLimit-Limit": "50",
+    "X-RateLimit-Remaining": "0",
+    "X-RateLimit-Reset": "1798761600000"
+  },
+  "body": {
+    "error": {
+      "code": 429,
+      "message": "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+      "metadata": {
+        "error_type": "rate_limit_exceeded"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; limits (50 free-model requests a day below 10 credits, 1000 above), the X-RateLimit-* headers on a free-model 429 and the body shape per https://openrouter.ai/docs/api-reference/limits (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "The documented example message is only 'Rate limit exceeded'; the free-models-per-day wording follows public reports and is not documented. Header values are chosen here. Not a capture."
+  }
+}

@@ -1,16 +1,24 @@
-"""Run the real proxy + real managed runtime through two chats and judge them.
+"""Run the real proxy + real managed runtime through its chats and judge them.
 
 Chat 1 ("tools") lists, reads, edits and writes files and runs ``git --version``
 (on Windows also a ``.cmd`` shim on PATH and ``.\\tool.bat`` in the workspace),
 then answers with a per-run token; it ends gracefully by closing the proxy's
 stdin. Chat 2 ("hang") starts a long command and the proxy is then killed hard.
-Every result is a named assertion in the JSON report (see ``--report``).
+Then the scenario chats (``chain/scenarios.py``, ``--scenarios``) run in one more
+proxy process, a new ACP session each: the model double's failure scenarios and
+three edge failures, each judged against the table of what the shipped runtime does.
+
+Every backend call of the runtime goes through a Cloudflare-like edge double
+(``doubles/edge.py``) in every chat; the driver proves once per run that the edge
+refuses urllib's default User-Agent (error 1010) and that it never refused the
+runtime. Every result is a named assertion in the JSON report (see ``--report``).
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -18,11 +26,16 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.error
+import urllib.request
 import uuid
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import fakes, launch, procs
+from doubles.edge import PYTHON_URLLIB_UA, EdgeDouble, Rule
+
+from . import fakes, launch, procs, proxy_status, scenarios
 from .acp_client import AcpClosed, AcpConnection, AcpError
 from .report import (
     FAIL,
@@ -32,9 +45,11 @@ from .report import (
     bounded_tail,
     event_counts,
     excerpt,
+    findings_summary,
     longest_path,
     missing_events,
     required_acp_event_counts,
+    scenario_summary,
     tree_changes,
     tree_digest,
 )
@@ -54,6 +69,17 @@ POSIX_ORPHAN_GRACE_SECONDS = 30
 #: ``WindowsPathLimit.MAX_PATH_LENGTH`` (plugin ``RuntimeHostSafety.kt``): the plugin refuses an
 #: install whose longest file path reaches it (``readyUnlessPathTooLong``, ``ProxyRuntimeResolver``).
 WINDOWS_PATH_GUARD = 248
+#: How long a scenario turn still has to answer after ``session/cancel`` once its bound passed.
+SCENARIO_CANCEL_GRACE_SECONDS = 15.0
+#: Scenario chats run in one proxy process; after a crash the rest get at most this many processes.
+SCENARIO_PROCESS_LAUNCHES = 3
+
+
+def _scenario_rows(value: str) -> List[scenarios.Expectation]:
+    try:
+        return scenarios.select(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,7 +110,79 @@ def build_parser() -> argparse.ArgumentParser:
                              "Under real Smart App Control their trust is their own cloud reputation (a SPEC "
                              "non-goal); the Microsoft-signed system_command step still gates.")
     parser.add_argument("--keep-temp", action="store_true", help="Keep the temporary workspace and IDE state.")
+    parser.add_argument("--scenarios", type=_scenario_rows, default="all", metavar="all|none|ID[,ID...]",
+                        help="Scenario chats to run after the two chats (chain/scenarios.py; default all).")
+    parser.add_argument("--scenario-timeout", type=float, default=60.0,
+                        help="Bound for one scenario turn (s); past it the turn is cancelled and fails.")
     return parser
+
+
+@dataclass
+class Prompted:
+    """How one ``session/prompt`` ended: its response, or the error that ended the wait."""
+
+    response: Optional[Dict[str, Any]]
+    seconds: float
+    error: Optional[BaseException] = None
+
+
+def prompt_once(conn: AcpConnection, session_id: str, text: str, timeout: float,
+                cancel_grace: float = 0.0) -> Prompted:
+    """Send a prompt and wait for its response; past ``timeout`` cancel it (when ``cancel_grace``)."""
+    started = time.monotonic()
+    request_id = conn.start_prompt(session_id, text)
+    try:
+        response = conn.wait_response(request_id, "session/prompt", timeout)
+        return Prompted(response, time.monotonic() - started)
+    except TimeoutError as error:
+        seconds = time.monotonic() - started
+        if cancel_grace > 0:
+            try:
+                conn.send({"method": "session/cancel", "params": {"sessionId": session_id}})
+                conn.wait_response(request_id, "session/prompt", cancel_grace)
+            except (AcpError, AcpClosed, TimeoutError, OSError):
+                pass
+        return Prompted(None, seconds, error)
+    except (AcpError, AcpClosed) as error:
+        return Prompted(None, time.monotonic() - started, error)
+
+
+def ua_block_control(edge: EdgeDouble, path: str = "/api/health") -> Tuple[bool, str, Dict[str, Any]]:
+    """The driver's own request, with urllib's default User-Agent, must get the edge's 1010 answer.
+
+    Production's edge refused that User-Agent (403, error 1010); this proves the double is armed
+    the same way, so ``edge.runtime_not_blocked`` means something.
+    """
+    before = len(edge.log)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    user_agent = dict(opener.addheaders).get("User-agent", "")
+    try:
+        with opener.open(edge.url + path, timeout=10) as response:
+            status, body = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, body = error.code, error.read()
+    except (urllib.error.URLError, OSError) as error:
+        return False, f"the edge did not answer {user_agent!r}: {type(error).__name__}: {error}", {}
+    actions = [entry.action for entry in edge.log[before:]]
+    page = b"error code: 1010" in body
+    ok = status == 403 and page and actions == ["ua_block"]
+    return ok, (f"{user_agent!r} got HTTP {status} ({'the 1010 page' if page else 'no 1010 page'}); "
+                f"edge actions {actions}"), {"http_status": status, "user_agent": user_agent, "actions": actions}
+
+
+def judge_edge_traffic(report: Report, exchanges: Sequence[Any], control: Sequence[int]) -> None:
+    """``edge.runtime_not_blocked``: the runtime's backend calls all went through the edge, none refused."""
+    runtime = [entry for index, entry in enumerate(exchanges) if index not in set(control)]
+    blocked = [entry for entry in runtime if entry.action == "ua_block"]
+    agents = sorted({entry.user_agent for entry in runtime})
+    urllib_default = [agent for agent in agents if re.match(PYTHON_URLLIB_UA, agent)]
+    actions: Dict[str, int] = {}
+    for entry in runtime:
+        actions[entry.action] = actions.get(entry.action, 0) + 1
+    report.check("edge.runtime_not_blocked", bool(runtime) and not blocked and not urllib_default,
+                 f"{len(runtime)} runtime request(s) through the edge, {len(blocked)} refused (1010); "
+                 f"User-Agents {agents}; actions {actions}",
+                 actions=actions, user_agents=agents)
 
 
 class _Throttled:
@@ -145,23 +243,21 @@ def judge_path_length(report: Report, label: str, longest: Dict[str, Any], *, wi
 
 
 def judge_status_document(report: Report, name: str, path: Path) -> bool:
-    """``telemetry.<name>``: the proxy's delivery status file reports nothing dropped.
+    """``telemetry.<name>``: the proxies' delivery status reports nothing dropped and no failed write intent.
 
-    The proxy counts every event the spool did not acknowledge (refused, timed
-    out, queue full, lost at shutdown) as dropped and writes the counters there
-    (``write_status_document``); ``healthy`` is ``dropped == 0``.
+    The proxy counts every event the spool did not acknowledge (refused, timed out, queue full, lost at
+    shutdown) as dropped. Since the plugin's issue-15 repair each proxy writes its own document under
+    ``<status file>.d/`` and the shared file is their sum at a proxy's start and end, so both are read
+    (:mod:`chain.proxy_status`, the plugin's own rule); a write the proxy forwarded without an acknowledged
+    ``/write-intent`` notice counts in ``write_intents_failed_count`` and fails the check too.
     """
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        return report.check(name, False, f"no readable status document at {path.name}: {type(error).__name__}: {error}")
-    if not isinstance(document, dict):
-        return report.check(name, False, "the status document is not a JSON object")
-    dropped = document.get("dropped")
-    ok = type(dropped) is int and dropped == 0 and document.get("healthy") is True
-    counters = {key: document.get(key) for key in ("enqueued", "delivered", "dropped", "dropped_full", "dropped_error",
-                                                   "dropped_shutdown", "pending", "healthy")}
-    return report.check(name, ok, ", ".join(f"{key}={value}" for key, value in counters.items()), counters=counters)
+    ok, detail, counters = status_document_verdict(path)
+    return report.check(name, ok, detail, **({"counters": counters} if counters is not None else {}))
+
+
+def status_document_verdict(path: Path) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    """``(nothing dropped, detail, counters)`` of the proxies' status documents for one ``--status-file``."""
+    return proxy_status.nothing_dropped(path)
 
 
 class FrameLog:
@@ -258,12 +354,19 @@ class Chain:
         self.enrollment_id = str(uuid.uuid4())
         self.research_session_id = str(uuid.uuid4())
         config = fakes.BackendConfig(self.enrollment_id, self.research_session_id)
-        self.script = fakes.InferenceScript(self.scenario, config.model)
+        self.models = scenarios.load_models(self.args.scenarios)
+        self.script = fakes.InferenceScript(self.scenario, config.model, self.models.values())
         self.backend = fakes.FakeBackend(config, self.script).start()
         self.closers.append(self.backend.close)
+        # Where Cloudflare stands in production: every backend call of the runtime, in every chat.
+        self.edge = EdgeDouble(self.backend.base_url, profile="cloudflare").start()
+        self.closers.append(self.edge.stop)
+        self.edge_control = [len(self.edge.log)]
+        ok, detail, data = ua_block_control(self.edge)
+        self.report.check("edge.ua_block_armed", ok, detail, **data)
         ide = self.temp / "ide system ö" / "code4me"
         self.bridge_dir = ide / "bridges"
-        self.bridge = fakes.FakeBridge(self.backend, self.workspace, self.bridge_dir).start()
+        self.bridge = fakes.FakeBridge(self.backend, self.workspace, self.bridge_dir, backend_url=self.edge.url).start()
         self.closers.append(self.bridge.close)
         # The run the plugin mints per activation (--agent-run-id); the spool binds events to it.
         self.agent_run_id = uuid.uuid4().hex
@@ -371,14 +474,17 @@ class Chain:
             self.record_images(process, agent)
             prompt = (f"{fakes.TOOLS_MARKER} List the project, read notes.txt, edit it, write a new file "
                       "and run the commands, then answer with the token.")
-            try:
-                response = conn.wait_response(conn.start_prompt(session_id, prompt), "session/prompt", args.prompt_timeout)
-                stop = response.get("stopReason")
+            mark, edge_mark = self.script.mark(), len(self.edge.log)
+            prompted = prompt_once(conn, session_id, prompt, args.prompt_timeout)
+            if prompted.response is not None:
+                stop = prompted.response.get("stopReason")
                 report.check("answer.stop_reason", stop == "end_turn", f"stopReason={stop!r}",
-                             meta=response.get("_meta"))
-            except (AcpError, AcpClosed, TimeoutError) as error:
-                report.check("answer.stop_reason", False, self.failure_detail(error, stderr_path))
+                             meta=prompted.response.get("_meta"))
+            else:
+                report.check("answer.stop_reason", False, self.failure_detail(prompted.error, stderr_path))
             self.judge_tools(conn, session_id)
+            self.judge_chat("chat.tools", self.turn(conn, session_id, prompted, args.prompt_timeout, mark, edge_mark),
+                            self.script.tools)
             self.record_loaded_modules(process, agent)
         finally:
             self.graceful_end(process, conn, agent, stderr_path, session_id is not None)
@@ -541,6 +647,40 @@ class Chain:
             report.check("end.graceful_telemetry", END_REASON_HOST_CLOSED in reasons,
                          f"{len(ends)} {END_EVENT} event(s), end_reason={reasons}")
 
+    # -- every chat --------------------------------------------------------------------
+
+    def turn(self, conn: AcpConnection, session_id: str, prompted: Prompted, bound: float,
+             mark: Dict[str, Tuple[int, int]], edge_mark: int, spool_before: Optional[int] = None) -> scenarios.Turn:
+        """One chat turn as :mod:`chain.scenarios` judges it (the text stays in memory)."""
+        response, error = prompted.response, prompted.error
+        meta = (response or {}).get("_meta")
+        meta = meta.get("code4me2") if isinstance(meta, dict) else None
+        meta = meta if isinstance(meta, dict) else {}
+        return scenarios.Turn(
+            text=conn.answer_text(session_id),
+            seconds=prompted.seconds,
+            bound=bound,
+            ended=response is not None or isinstance(error, AcpError),
+            stop_reason=response.get("stopReason") if response is not None else None,
+            adapter_stop_reason=meta.get("adapterStopReason"),
+            failure=None if error is None else excerpt(f"{type(error).__name__}: {error}", 300),
+            acp_error=isinstance(error, AcpError),
+            activity=self.script.since(mark),
+            spool_rejected=None if spool_before is None else len(self.spool.rejections()) - spool_before,
+            edge=tuple(entry for entry in self.edge.log[edge_mark:] if entry.path.startswith(scenarios.INFERENCE_PATH)),
+        )
+
+    def judge_chat(self, prefix: str, turn: scenarios.Turn, model: Any) -> None:
+        """The invariants every chat gets, plus: each of its model calls passed through the edge."""
+        for check in scenarios.invariants(turn, model):
+            self.report.check(f"{prefix}.{check.name}", check.ok, check.detail)
+        actions: Dict[str, int] = {}
+        for entry in turn.edge:
+            actions[entry.action] = actions.get(entry.action, 0) + 1
+        requests = len(turn.activity.receipts)
+        self.report.check(f"{prefix}.edge_path", requests > 0 and actions == {"pass": requests},
+                          f"{requests} model request(s); edge on {scenarios.INFERENCE_PATH}: {actions}")
+
     # -- chat 2 ----------------------------------------------------------------------
 
     def hang_chat(self) -> None:
@@ -632,6 +772,116 @@ class Chain:
             f"+ {POSIX_ORPHAN_GRACE_SECONDS}s; {len(survivors)} alive {elapsed}s after the command started",
         )
 
+    # -- chat 3: the scenario chats ----------------------------------------------------
+
+    def scenario_chats(self) -> None:
+        """Every selected scenario in a new ACP session of one proxy process (a new one after a crash)."""
+        rows = list(self.args.scenarios)
+        if not rows:
+            self.report.skip("scenarios.selected", "--scenarios none")
+            return
+        self.report.info("scenarios.selected", ", ".join(row.id for row in rows))
+        pending = list(rows)
+        for launch_number in range(1, SCENARIO_PROCESS_LAUNCHES + 1):
+            if not pending:
+                break
+            label = "session3" if launch_number == 1 else f"session3-{launch_number}"
+            process, conn, stderr_path = self.launch_proxy(label)
+            agent: Optional[procs.Proc] = None
+            try:
+                try:
+                    conn.initialize(self.args.startup_timeout)
+                except (AcpError, AcpClosed, TimeoutError) as error:
+                    detail = "the scenario proxy did not start: " + self.failure_detail(error, stderr_path)
+                    for row in pending:
+                        self.record_scenario(row, [scenarios.Check("started", False, detail)], 0, 0.0)
+                    pending = []
+                    break
+                agent = self.agent_child(process)
+                while pending:
+                    row = pending.pop(0)
+                    if not self.scenario_chat(conn, row, stderr_path):
+                        break  # the proxy is gone: the rest get a new process
+            finally:
+                self.end_scenario_process(process, conn, agent, label)
+        for row in pending:
+            self.record_scenario(row, [scenarios.Check("started", False, "not run: the scenario proxy closed "
+                                                       f"{SCENARIO_PROCESS_LAUNCHES} times")], 0, 0.0)
+        judge_status_document(self.report, "telemetry.nothing_dropped_scenarios", self.status_file)
+
+    def scenario_chat(self, conn: AcpConnection, row: scenarios.Expectation, stderr_path: Path) -> bool:
+        """One scenario: arm the edge, prompt in a new session, judge. False when the proxy closed."""
+        model = self.models[row.model]
+        mark, edge_mark, spool_before = self.script.mark(), len(self.edge.log), len(self.spool.rejections())
+        try:
+            session_id = conn.new_session(str(self.workspace), self.args.startup_timeout)
+        except (AcpError, AcpClosed, TimeoutError) as error:
+            self.record_scenario(row, [scenarios.Check("session", False, "session/new failed: "
+                                                       + self.failure_detail(error, stderr_path))], 0, 0.0)
+            return not isinstance(error, AcpClosed)
+        for fields in row.edge:
+            self.edge.add(Rule(path_prefix=scenarios.INFERENCE_PATH, **fields))
+        try:
+            prompted = prompt_once(conn, session_id, scenarios.prompt_for(row), self.args.scenario_timeout,
+                                   cancel_grace=SCENARIO_CANCEL_GRACE_SECONDS)
+        finally:
+            self.edge.clear()
+        if row.late_upstream_status is not None:
+            self.edge.wait_idle(15.0)  # the origin finishes after the edge's 524
+        turn = self.turn(conn, session_id, prompted, self.args.scenario_timeout, mark, edge_mark, spool_before)
+        # After its first loss a proxy publishes later counts within one 0.25 s window, so wait one out before
+        # reading; the process's final document (telemetry.nothing_dropped_scenarios) also counts a later drop.
+        proxy_status.settle()
+        dropped_ok, dropped_detail, _ = status_document_verdict(self.status_file)
+        checks = (scenarios.invariants(turn, model) + [scenarios.Check("nothing_dropped", dropped_ok, dropped_detail)]
+                  + scenarios.judge(row, turn, model))
+        self.record_scenario(row, checks, len(turn.activity.receipts), turn.seconds)
+        return not isinstance(prompted.error, AcpClosed)
+
+    def record_scenario(self, row: scenarios.Expectation, checks: Sequence[scenarios.Check], model_requests: int,
+                        seconds: float) -> None:
+        extra: Dict[str, Any] = {"model": row.model}
+        if row.wrong_for_participant and not all(check.ok for check in checks):
+            extra["wrong_for_participant"] = row.wrong_for_participant
+        findings = scenarios.findings_of(row, checks)
+        if findings:
+            extra["findings"] = [finding["id"] for finding in findings]
+        self.report.add_scenario(row.id, [(check.name, check.ok, check.detail, check.data) for check in checks],
+                                 model_requests=model_requests, seconds=seconds, **extra)
+        for finding in findings:
+            self.report.add_finding(finding)
+
+    def end_scenario_process(self, process: subprocess.Popen, conn: AcpConnection, agent: Optional[procs.Proc],
+                             label: str) -> None:
+        watch = procs.Watch(agent) if agent else None
+        if watch:
+            self.watches.append(watch)
+        started = time.monotonic()
+        conn.close_stdin()
+        try:
+            code: Optional[int] = process.wait(timeout=self.args.graceful_timeout)
+        except subprocess.TimeoutExpired:
+            code = None
+        seconds = round(time.monotonic() - started, 1)
+        remaining = max(0.0, self.args.graceful_timeout - (time.monotonic() - started))
+        agent_gone = watch is None or procs.wait_until(lambda: not watch.alive(), remaining)
+        self.report.check(f"scenarios.{label}.graceful_exit", code == 0 and agent_gone,
+                          f"proxy exit={code} after {seconds}s; agent gone={agent_gone} "
+                          f"(bound {self.args.graceful_timeout:.0f}s)")
+        if code is None:
+            process.kill()
+            process.wait(timeout=30)
+
+    def judge_edge(self) -> None:
+        exchanges = self.edge.log
+        judge_edge_traffic(self.report, exchanges, self.edge_control)
+        actions: Dict[str, int] = {}
+        for entry in exchanges:
+            actions[entry.action] = actions.get(entry.action, 0) + 1
+        self.report.sections["edge"] = {"profile": self.edge.profile,
+                                        "edge_timeout_seconds": self.edge.edge_timeout_seconds,
+                                        "actions": actions, "requests": len(exchanges)}
+
     # -- final checks ----------------------------------------------------------------
 
     def judge_roots(self) -> None:
@@ -651,6 +901,12 @@ class Chain:
             "managed_runs": list(self.backend.runs) if hasattr(self, "backend") else [],
             "script_results": dict(self.script.results) if hasattr(self, "script") else {},
             "script_issued": list(self.script.issued) if hasattr(self, "script") else [],
+            # Metadata only: the double's receipts and the edge's log hold no body, prompt or credential.
+            "model_served": ([{key: receipt.get(key) for key in ("receipt", "scenario", "step", "served", "attempt",
+                                                                 "message_count", "tool_result_count")}
+                              for receipt in self.script.since({"tools": (0, 0), "hang": (0, 0)}).receipts]
+                             if hasattr(self, "script") else []),
+            "edge_exchanges": [asdict(entry) for entry in self.edge.log] if hasattr(self, "edge") else [],
         }
         (self.out_dir / "fakes.json").write_text(json.dumps(document, indent=2, ensure_ascii=False, default=str) + "\n",
                                                 encoding="utf-8")
@@ -689,11 +945,15 @@ class Chain:
             self.report.skip("end.hard_kill", "--skip-hard-kill")
         else:
             self.hang_chat()
+            self.report.info("chat.hang.invariants", "the turn is killed mid-command by design: end.hard_kill and "
+                                                     "the session-2 telemetry checks stand for it")
             # The last counters the killed proxy wrote (session 1's drops are carried forward).
             judge_status_document(self.report, "telemetry.nothing_dropped_session2", self.status_file)
             rejected = self.spool.rejections()
             self.report.check("telemetry.spool_accepts_every_event_session2", not rejected,
                               f"{len(rejected)} refused over both chats" + (f": {rejected[:5]}" if rejected else ""))
+        self.scenario_chats()
+        self.judge_edge()
         self.judge_roots()
         litter = sorted(path.name for path in self.workspace.iterdir())
         self.report.info("workspace.final_entries", ", ".join(litter))
@@ -740,6 +1000,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         chain.cleanup()
         report.write(args.report)
         for line in report.summary_lines():
+            print(line)
+        for line in scenario_summary(report.to_dict()):
+            print(line)
+        for line in findings_summary(report.to_dict()):
             print(line)
         print(f"report: {args.report}")
         sys.stdout.flush()

@@ -51,22 +51,35 @@ Shapes are copied from the real implementations. Source map for reviewers
   ``:233-235``; ``X-Research-Capability``, ``/spool`` and 500 events per request
   ``:330-334``.
 
-The model is a deterministic script (:class:`InferenceScript`): it derives the
-next step from the tool results already present in the request, so it is
-stateless across retries and identical on every OS.
+The model (:class:`InferenceScript`) is the shared model double's scenario
+engine (``e2e/doubles``), called in process by :class:`FakeBackend`, which
+relays its answers the way ``src/agents/inference.py`` does since study-hardening
+issue 20 (:func:`relay_answer`: a provider 401/402/404 or daily-limit 429 in the
+relay's own words, a 200 carrying an explicit error as that error, any other
+status and body unchanged, JSON labelled JSON only, ``Retry-After`` on a 429). The engine derives the next
+step from the tool results already present in the request, so it is stateless
+across retries and identical on every OS. The tools chat runs ``tool-loop-basic``
+(on Windows followed by ``chain-windows-commands``), the hang chat
+``chain-hang``; a ``[c4m-scenario:<id>]`` prompt selects any scenario the driver
+registered (``chain/scenarios.py``).
 """
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import secrets
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlparse
+
+from doubles import scenario as engine
+from doubles.model import ModelDouble
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -191,9 +204,15 @@ class _Handler(BaseHTTPRequestHandler):
         return value[len("Bearer "):] if value.startswith("Bearer ") else None
 
     def send_json(self, status: int, payload: Any) -> None:
-        data = json.dumps(payload).encode("utf-8")
+        self.send_body(status, json.dumps(payload).encode("utf-8"))
+
+    def send_body(self, status: int, data: bytes, headers: Sequence[Tuple[str, str]] = (),
+                  content_type: str = "application/json") -> None:
+        """Raw bytes with the relay's label (JSON unless the relay says otherwise, :func:`relay_answer`)."""
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
+        for name, value in headers:
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -204,6 +223,37 @@ class _Handler(BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 
+#: The chain's own model scenarios (``chain-*.json``), beside the shared pack but
+#: not in it: the pack directory's top level holds the shared scenarios only.
+CHAIN_SCENARIO_DIR = engine.SCENARIO_DIR / "chain"
+TOOLS_SCENARIO = "tool-loop-basic"
+WINDOWS_COMMANDS_SCENARIO = "chain-windows-commands"
+#: In memory: tool-loop-basic's tool steps, chain-windows-commands' steps, tool-loop-basic's answer.
+WINDOWS_TOOLS_SCENARIO = "chain-tool-loop-windows"
+HANG_SCENARIO = "chain-hang"
+#: The route the relay's model requests take inside the double (never an HTTP call).
+_RELAY_ROUTE = "/v1/chat/completions"
+_RELAY_HEADERS = {"Content-Type": "application/json", "User-Agent": "code4me-chain-relay"}
+
+
+def model_scenario(scenario_id: str, variables: Optional[Mapping[str, str]] = None) -> engine.Scenario:
+    """A model scenario by id: the shared pack first, then the chain's own files."""
+    if (engine.SCENARIO_DIR / f"{scenario_id}.json").is_file():
+        return engine.named(scenario_id, variables)
+    path = CHAIN_SCENARIO_DIR / f"{scenario_id}.json"
+    if not path.is_file():
+        raise engine.ScenarioError(f"no model scenario {scenario_id!r} in {engine.SCENARIO_DIR} or {CHAIN_SCENARIO_DIR}")
+    return engine.load(path, variables)
+
+
+def model_samples(scenario_id: str) -> Dict[str, str]:
+    """The sample variables a model scenario file declares."""
+    for path in (engine.SCENARIO_DIR / f"{scenario_id}.json", CHAIN_SCENARIO_DIR / f"{scenario_id}.json"):
+        if path.is_file():
+            return dict(json.loads(path.read_text(encoding="utf-8")).get("variables") or {})
+    raise engine.ScenarioError(f"no model scenario {scenario_id!r}")
+
+
 @dataclass(frozen=True)
 class ScriptStep:
     """One scripted tool call and the predicate its result must satisfy."""
@@ -212,6 +262,21 @@ class ScriptStep:
     tool: str
     arguments: Dict[str, Any]
     expect: Callable[[Any, str], Tuple[bool, str]]
+
+
+def _script_steps(loaded: engine.Scenario) -> List[ScriptStep]:
+    """The tool calls of a scenario as the driver judges them (one call per step)."""
+    steps: List[ScriptStep] = []
+    for step in loaded.steps:
+        for call in step.calls:
+            steps.append(ScriptStep(step.id, call.name, json.loads(call.arguments), _verdict(call.expect)))
+    return steps
+
+
+def _verdict(expect: Optional[engine.Expect]) -> Callable[[Any, str], Tuple[bool, str]]:
+    if expect is None:
+        return lambda _result, _raw: (True, "result returned; no expectation")
+    return lambda _result, raw: expect.check(raw)
 
 
 def _parsed(content: str) -> Any:
@@ -296,37 +361,54 @@ class ChainScenario:
     def notes_text(self) -> str:
         return f"Chain test workspace notes\n{self.read_marker}\n{self.edit_old}\n"
 
-    def tool_steps(self) -> List[ScriptStep]:
-        steps = [
-            ScriptStep("list_files", "list_files", {"path": "."},
-                       expect_text("notes.txt", *( [self.bat_name] if self.windows else []))),
-            ScriptStep("read_file", "read_file", {"path": "notes.txt"}, expect_text(self.read_marker)),
-            ScriptStep("edit_file", "edit_file",
-                       {"path": "notes.txt", "edits": [{"old_text": self.edit_old, "new_text": self.edit_new}]},
-                       expect_success()),
-            ScriptStep("write_file", "write_file", {"path": self.created_name, "content": self.created_content},
-                       expect_success()),
-            ScriptStep("git_version", "run_command", {"argv": ["git", "--version"], "timeout_seconds": 60},
-                       expect_command("git version")),
-        ]
-        if self.windows:
-            steps += [
-                ScriptStep("cmd_shim", "run_command", {"argv": [self.shim_name, "alpha"], "timeout_seconds": 60},
-                           expect_command("C4M-SHIM-OK alpha")),
-                ScriptStep("bat_relative", "run_command", {"argv": [".\\" + self.bat_name, "beta"], "timeout_seconds": 60},
-                           expect_command("C4M-BAT-OK beta")),
-                # An external program that ships with Windows (Microsoft-signed): unlike the
-                # runner's Git, its trust never depends on a third party's cloud reputation.
-                ScriptStep("system_command", "run_command", {"argv": ["where", "where"], "timeout_seconds": 60},
-                           expect_command("where.exe", ignore_case=True)),
-            ]
-        return steps
+    def tool_values(self) -> Dict[str, str]:
+        """``tool-loop-basic``'s variables."""
+        return {"read_marker": self.read_marker, "edit_old": self.edit_old, "edit_new": self.edit_new,
+                "created_name": self.created_name, "created_content": self.created_content,
+                "answer_token": self.answer_token}
 
-    def hang_steps(self) -> List[ScriptStep]:
+    def tool_scenario(self) -> engine.Scenario:
+        """The tools chat's model: ``tool-loop-basic``; on Windows its tool steps, the three
+        ``chain-windows-commands`` steps, then its answer (every step has one definition).
+
+        The scenario files say what the model does; what the chain expects of a result is the
+        chain's: on Windows the listing must also show ``tool.bat``, which the chain writes there.
+        """
+        basic = engine.named(TOOLS_SCENARIO, self.tool_values())
+        if not self.windows:
+            return basic
+        extra = model_scenario(WINDOWS_COMMANDS_SCENARIO, {"shim_name": self.shim_name, "bat_name": self.bat_name,
+                                                          "answer_token": self.answer_token})
+        *tools, answer = basic.steps
+        (listing,) = tools[0].calls
+        if listing.name != "list_files" or listing.expect is None or listing.expect.kind != "text":
+            raise engine.ScenarioError(f"{basic.source}: the first step must list files with a text expectation")
+        windows_listing = replace(tools[0], calls=(replace(listing, expect=replace(
+            listing.expect, contains=listing.expect.contains + (self.bat_name,))),))
+        return engine.Scenario(WINDOWS_TOOLS_SCENARIO, f"{TOOLS_SCENARIO} with {WINDOWS_COMMANDS_SCENARIO}",
+                               (windows_listing, *tools[1:], *extra.steps[:-1], answer),
+                               source=f"{basic.source}+{extra.source}")
+
+    def hang_scenario(self) -> engine.Scenario:
         """A command that outlives the chat; its own timeout bounds orphans on POSIX."""
         argv = ["ping", "-n", "600", "127.0.0.1"] if self.windows else ["sleep", "600"]
-        return [ScriptStep("long_command", "run_command",
-                           {"argv": argv, "timeout_seconds": HANG_COMMAND_TIMEOUT_SECONDS}, expect_success())]
+        return engine.parse({
+            "id": HANG_SCENARIO,
+            "description": "One command that outlives the chat (the hard-kill chat), then the final answer.",
+            "steps": [
+                {"id": "long_command", "tool_calls": [{
+                    "id": "chain-hang-1-long_command", "name": "run_command",
+                    "arguments": {"argv": argv, "timeout_seconds": HANG_COMMAND_TIMEOUT_SECONDS},
+                    "expect": {"kind": "success"}}]},
+                {"id": "answer", "text": self.final_answer()},
+            ],
+        }, source="chain.fakes.ChainScenario.hang_scenario")
+
+    def tool_steps(self) -> List[ScriptStep]:
+        return _script_steps(self.tool_scenario())
+
+    def hang_steps(self) -> List[ScriptStep]:
+        return _script_steps(self.hang_scenario())
 
     def final_answer(self) -> str:
         return f"All chain steps are done. {self.answer_token}"
@@ -345,70 +427,249 @@ def _user_text(messages: List[Any]) -> str:
     return "\n".join(parts)
 
 
-class InferenceScript:
-    """Answers managed inference requests with the scenario's tool calls."""
+def retry_after_seconds(headers: Sequence[Tuple[str, str]], body: bytes) -> Optional[int]:
+    """The relay's ``Retry-After`` for a 429 (``src/agents/inference.py`` ``_retry_after_seconds``):
+    the provider's header, else "try again in Ns" in the body, clamped to 1..120 seconds."""
+    for name, value in headers:
+        if name.lower() == "retry-after" and value:
+            try:
+                return max(1, min(120, math.ceil(float(value))))
+            except ValueError:
+                break
+    match = re.search(r"try again in\s+([0-9]+(?:\.[0-9]+)?)s", body.decode("utf-8", errors="replace"), re.IGNORECASE)
+    return max(1, min(120, math.ceil(float(match.group(1))))) if match else None
 
-    def __init__(self, scenario: ChainScenario, model: str) -> None:
+
+#: Provider failures the relay answers in its own words (``src/agents/inference.py`` ``_PROVIDER_FAILURES``).
+RELAY_REWRITES: Dict[int, Tuple[int, str]] = {401: (403, "provider_auth_failed"), 402: (402, "provider_credits_exhausted"),
+                                              404: (403, "model_unavailable"), 429: (403, "provider_limit_reached")}
+#: A rate limit without a retry hint whose window resets later than this is a daily limit (``_LONG_RATE_LIMIT_SECONDS``).
+LONG_RATE_LIMIT_SECONDS = 600
+
+
+def _header(headers: Sequence[Tuple[str, str]], name: str) -> Optional[str]:
+    return next((value for key, value in headers if key.lower() == name.lower()), None)
+
+
+def rate_limit_resets_late(headers: Sequence[Tuple[str, str]], now: Optional[float] = None) -> bool:
+    """``_rate_limit_resets_late``: ``X-RateLimit-Remaining: 0`` and an epoch reset (ms or s) more than 600 s
+    ahead; a relative reset (ambiguous unit) keeps the retried 429."""
+    if (_header(headers, "X-RateLimit-Remaining") or "").strip() != "0":
+        return False
+    try:
+        reset = float((_header(headers, "X-RateLimit-Reset") or "").strip())
+    except ValueError:
+        return False
+    if not math.isfinite(reset):
+        return False
+    if 1e12 <= reset < 1e14:
+        reset /= 1000.0
+    elif not 1e9 <= reset < 1e11:
+        return False
+    return reset - (time.time() if now is None else now) > LONG_RATE_LIMIT_SECONDS
+
+
+def explicit_error(body: Any) -> Optional[Dict[str, Any]]:
+    """``research/budget/usage.py`` ``explicit_error``: the provider's error object in a 200 body."""
+    if not isinstance(body, dict):
+        return None
+    if isinstance(body.get("error"), dict):
+        return body["error"]
+    for choice in body.get("choices") if isinstance(body.get("choices"), list) else []:
+        if isinstance(choice, dict) and isinstance(choice.get("error"), dict):
+            return choice["error"]
+    return None
+
+
+def nothing_generated(body: Any) -> bool:
+    """``research/budget/usage.py`` ``failed_without_output`` past ``explicit_error``: no output and no usage."""
+    if not isinstance(body, dict):
+        return False
+    if "type" in body and not isinstance(body.get("error"), dict):
+        return False
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        for value in usage.values():
+            if isinstance(value, bool):
+                continue
+            try:
+                if isinstance(value, (int, float, str)) and float(value) > 0:
+                    return False
+            except ValueError:
+                continue
+    choices = body.get("choices", [])
+    if not isinstance(choices, list):
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return False
+        for name in ("message", "delta"):
+            part = choice.get(name)
+            if part is None:
+                continue
+            if not isinstance(part, dict) or any(value for key, value in part.items() if key != "role"):
+                return False
+    return True
+
+
+def relay_answer(status: int, headers: Sequence[Tuple[str, str]], body: bytes
+                 ) -> Tuple[int, bytes, str, Tuple[Tuple[str, str], ...]]:
+    """``(status, body, content type, headers)`` the relay answers for one provider reply (issue 20).
+
+    Mirrors ``run_inference``'s failure path (``_error_status``, ``_relay_upstream_failure``, the review
+    round's 424 ``provider_failed_partway`` for an error after output or usage) and ``_relayed_media_type``;
+    the budget header is the backend's, not the runtime's concern here.
+    """
+    try:
+        parsed: Any = json.loads(body)
+        is_json = True
+    except ValueError:
+        parsed, is_json = None, False
+    provider_type = _header(headers, "Content-Type")
+    media = ("application/json" if is_json else provider_type if provider_type and "json" not in provider_type.lower()
+             else "text/plain; charset=utf-8")
+    error = explicit_error(parsed) if status < 400 else None
+    if status < 400 and error is None:
+        return status, body, media, ()
+    if error is not None and not nothing_generated(parsed):
+        message = {"message": "The model provider stopped part-way (chain fake).", "type": "upstream_error",
+                   "code": "provider_failed_partway", "upstream_status": status}
+        return 424, json.dumps({"error": message}).encode("utf-8"), "application/json", ()
+    if error is not None:
+        code = error.get("code")
+        status = code if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599 else 502
+        body, media = json.dumps({"error": error}).encode("utf-8"), "application/json"
+    after = retry_after_seconds(headers, body) if status == 429 else None
+    rewrite = RELAY_REWRITES.get(status)
+    if rewrite is not None and (status != 429 or (after is None and rate_limit_resets_late(headers))):
+        relayed, code = rewrite
+        message = {"message": "The study's model provider failed (chain fake).", "type": "upstream_error",
+                   "code": code, "upstream_status": status}
+        return relayed, json.dumps({"error": message}).encode("utf-8"), "application/json", ()
+    return status, body, media, ((("Retry-After", str(after)),) if after is not None else ())
+
+
+@dataclass(frozen=True)
+class Relayed:
+    """What the relay answers the runtime for one model request."""
+
+    status: int
+    body: bytes
+    headers: Tuple[Tuple[str, str], ...] = ()
+    #: How long the model took (a step's ``delay_seconds``); the backend waits before answering.
+    delay: float = 0.0
+    content_type: str = "application/json"
+
+
+@dataclass(frozen=True)
+class ModelActivity:
+    """The model side of one chat: metadata only (the double's receipts hold no content)."""
+
+    receipts: Tuple[Dict[str, Any], ...]
+    #: Call ids the model issued, in order, once each.
+    issued: Tuple[str, ...]
+    #: ``{call id: {"ok", "detail", "step"}}`` for every issued call whose result reached the model.
+    verdicts: Dict[str, Dict[str, Any]]
+    #: Call ids of the issued ones that carry an expectation.
+    expected: Tuple[str, ...] = ()
+
+
+class InferenceScript:
+    """The chain's model: the shared model double (``doubles.model``), called in process.
+
+    The tools chat (no marker) gets :meth:`ChainScenario.tool_scenario`, a chat whose user text
+    holds :data:`HANG_MARKER` gets :meth:`ChainScenario.hang_scenario`, and a
+    ``[c4m-scenario:<id>]`` marker picks one of ``scenarios``. ``results``, ``issued`` and
+    ``requests`` keep the meaning they had for the driver: the tools and hang chats' tool steps
+    by name, their call ids in order, and the number of model requests.
+    """
+
+    def __init__(self, scenario: ChainScenario, model: str, scenarios: Iterable[engine.Scenario] = ()) -> None:
         self.scenario = scenario
         self.model = model
-        self._lock = threading.Lock()
-        self.results: Dict[str, Dict[str, Any]] = {}
-        self.issued: List[str] = []
-        self.requests = 0
+        self.tools = scenario.tool_scenario()
+        self.hang = scenario.hang_scenario()
+        self._registered = {"tools": {item.id: item for item in (self.tools, *scenarios)},
+                            "hang": {self.hang.id: self.hang}}
+        self._doubles = {kind: ModelDouble(scenarios=registered.values(), default=default.id, models=(model,))
+                         for (kind, registered), default in zip(self._registered.items(), (self.tools, self.hang))}
+        self._chat_scenarios = {"tools": self.tools, "hang": self.hang}
 
     @staticmethod
     def call_id(kind: str, index: int, step: ScriptStep) -> str:
         return f"chain-{kind}-{index + 1}-{step.name}"
 
-    def respond(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+    def relay(self, request: Mapping[str, Any]) -> Relayed:
+        """The relay's answer to one managed inference request (``POST /api/acp/inference``)."""
         messages = request.get("messages") if isinstance(request.get("messages"), list) else []
         kind = "hang" if HANG_MARKER in _user_text(messages) else "tools"
-        steps = self.scenario.hang_steps() if kind == "hang" else self.scenario.tool_steps()
-        results = {
-            str(message.get("tool_call_id")): str(message.get("content") or "")
-            for message in messages
-            if isinstance(message, dict) and message.get("role") == "tool"
-        }
-        with self._lock:
-            self.requests += 1
-            for index, step in enumerate(steps):
-                call_id = self.call_id(kind, index, step)
-                if call_id in results:
-                    if step.name not in self.results:
-                        raw = results[call_id]
-                        ok, detail = step.expect(_parsed(raw), raw)
-                        self.results[step.name] = {"ok": ok, "detail": detail, "kind": kind}
-                    continue
-                if "tools" not in request:
-                    break
-                self.issued.append(call_id)
-                return self._completion(tool_call=(call_id, step))
-        return self._completion(text=self.scenario.final_answer())
+        reply = self._doubles[kind].handle("POST", _RELAY_ROUTE, _RELAY_HEADERS, json.dumps(request).encode("utf-8"))
+        if reply.frames is not None:  # the backend refuses stream=true before asking the model
+            raise ValueError("the managed relay never streams")
+        status, body, content_type, headers = relay_answer(
+            reply.status, (("Content-Type", reply.content_type), *reply.headers), reply.body)
+        return Relayed(status, body, headers, float(reply.delay or 0.0), content_type)
 
-    def _completion(self, *, tool_call: Optional[Tuple[str, ScriptStep]] = None, text: Optional[str] = None) -> Dict[str, Any]:
-        if tool_call is not None:
-            call_id, step = tool_call
-            message: Dict[str, Any] = {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{
-                    "id": call_id,
-                    "type": "function",
-                    "function": {"name": step.tool, "arguments": json.dumps(step.arguments)},
-                }],
-            }
-            finish = "tool_calls"
-        else:
-            message = {"role": "assistant", "content": text}
-            finish = "stop"
-        return {
-            "id": f"chatcmpl-chain-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": self.model,
-            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
-        }
+    def respond(self, request: Mapping[str, Any]) -> Dict[str, Any]:
+        """The relayed body as JSON (a convenience for answers that are JSON)."""
+        return json.loads(self.relay(request).body)
+
+    # -- what the model saw and did ---------------------------------------------------
+
+    @property
+    def requests(self) -> int:
+        return sum(double.request_count() for double in self._doubles.values())
+
+    @property
+    def issued(self) -> List[str]:
+        """Call ids the tools and hang chats' model sent, in order (scenario chats excluded)."""
+        issued: List[str] = []
+        for kind, double in self._doubles.items():
+            own = {call.id for step in self._chat_scenarios[kind].steps for call in step.calls}
+            issued += [call_id for call_id in double.issued if call_id in own]
+        return issued
+
+    @property
+    def results(self) -> Dict[str, Dict[str, Any]]:
+        """``{step name: {"ok", "detail", "kind"}}`` for the tools and hang chats; the first verdict stands."""
+        results: Dict[str, Dict[str, Any]] = {}
+        for kind, double in self._doubles.items():
+            chat = self._chat_scenarios[kind]
+            verdicts = double.results.get(chat.id, {})
+            for step in chat.steps:
+                for call in step.calls:
+                    if call.id in verdicts and step.id not in results:
+                        verdict = verdicts[call.id]
+                        results[step.id] = {"ok": verdict["ok"], "detail": verdict["detail"], "kind": kind}
+        return results
+
+    def mark(self) -> Dict[str, Tuple[int, int]]:
+        """Where each double stands; :meth:`since` reports what happened after it."""
+        return {kind: (double.request_count(), len(double.issued)) for kind, double in self._doubles.items()}
+
+    def since(self, mark: Mapping[str, Tuple[int, int]]) -> ModelActivity:
+        receipts: List[Dict[str, Any]] = []
+        issued: List[str] = []
+        verdicts: Dict[str, Dict[str, Any]] = {}
+        expected: List[str] = []
+        for kind, double in self._doubles.items():
+            requests_before, issued_before = mark[kind]
+            new = double.requests_since(requests_before)
+            receipts += new
+            calls = list(dict.fromkeys(double.issued[issued_before:]))
+            issued += calls
+            touched = [self._registered[kind][scenario_id] for scenario_id in
+                       dict.fromkeys(receipt.get("scenario") for receipt in new) if scenario_id in self._registered[kind]]
+            known = double.results
+            with_expectation = {call.id for item in touched for step in item.steps for call in step.calls
+                                if call.expect is not None}
+            for call_id in calls:
+                for item in touched:
+                    if call_id in known.get(item.id, {}):
+                        verdicts[call_id] = dict(known[item.id][call_id])
+                if call_id in with_expectation:
+                    expected.append(call_id)
+        return ModelActivity(tuple(receipts), tuple(issued), verdicts, tuple(expected))
 
 
 # ---------------------------------------------------------------------------
@@ -490,6 +751,7 @@ class FakeBackend:
         self.runs: List[Dict[str, Any]] = []
         self.violations: List[str] = []
         self.ingested_batches = 0
+        self._stopping = threading.Event()
         self.server = _Server("backend", self._handle)
 
     @property
@@ -501,6 +763,7 @@ class FakeBackend:
         return self
 
     def close(self) -> None:
+        self._stopping.set()  # a model still "thinking" (a step's delay) answers at once
         self.server.close()
 
     def issue_grant(self, workspace: str, path_format_value: str, launch_id: str) -> Dict[str, Any]:
@@ -614,8 +877,11 @@ class FakeBackend:
                         self.violations.append(str(name))
                     handler.send_json(403, {"detail": f"Tool {name!r} is not enabled by the managed run policy"})
                     return 403
-            handler.send_json(200, self.script.respond(request))
-            return 200
+            relayed = self.script.relay(request)
+            if relayed.delay:
+                self._stopping.wait(relayed.delay)
+            handler.send_body(relayed.status, relayed.body, relayed.headers, relayed.content_type)
+            return relayed.status
         if route.startswith("/api/agent/memory/"):
             session_id = route[len("/api/agent/memory/"):]
             if method == "GET":
@@ -661,10 +927,16 @@ class FakeBackend:
 
 
 class FakeBridge:
-    """``ManagedAuthBridge``: a discovery record plus /v1/status and /v1/grant."""
+    """``ManagedAuthBridge``: a discovery record plus /v1/status and /v1/grant.
 
-    def __init__(self, backend: FakeBackend, workspace: Path, discovery_dir: Path) -> None:
+    ``backend_url`` is the URL a grant hands the runtime (the plugin's server URL): the
+    backend itself by default, or the edge in front of it.
+    """
+
+    def __init__(self, backend: FakeBackend, workspace: Path, discovery_dir: Path,
+                 backend_url: Optional[str] = None) -> None:
         self.backend = backend
+        self._backend_url = backend_url
         self.capability = secrets.token_urlsafe(32)
         self.ide_instance = str(uuid.uuid4())
         self.discovery_dir = discovery_dir
@@ -679,6 +951,10 @@ class FakeBridge:
     @property
     def base_url(self) -> str:
         return self.server.base_url
+
+    @property
+    def backend_url(self) -> str:
+        return self._backend_url or self.backend.base_url
 
     @property
     def record_path(self) -> Path:
@@ -770,7 +1046,7 @@ class FakeBridge:
                 handler.send_json(400, {"error": "launch_id_required"})
                 return 400
             result = self.backend.issue_grant(requested, path_format(), launch_id)
-            result["backend_url"] = self.backend.base_url
+            result["backend_url"] = self.backend_url
             self.grants_issued += 1
             handler.send_json(200, result)
             return 200
@@ -851,17 +1127,35 @@ class SpoolContext:
 
 
 class FakeSpool:
-    """``ResearchSpoolIpcServer``: capability-checked ``POST /spool`` with acks.
+    """``ResearchSpoolIpcServer``: capability-checked ``POST /spool`` with acks, and ``POST /write-intent``.
 
     Each event is parsed as the IDE spool parses it (:func:`canonical_event_problem`)
     and bound to ``context`` (:class:`SpoolContext`); a refused event is answered
     in ``rejected`` (``invalid_event`` or ``context_mismatch``), never stored, and
     the proxy then counts it as dropped.
+
+    The plugin's IPC contract since its issue-09/15 repairs (``ResearchSpoolIpcServer.kt``):
+
+    * ``/spool`` answers 500 (nothing stored) when an event could not be appended
+      (:meth:`fail_appends`) and 503 when the spool pool no longer takes work
+      (:meth:`close_pool`): the proxy retries both and spills what nothing answered;
+    * after :meth:`refuse_deliveries` every authorized ``/spool`` and
+      ``/write-intent`` request is 403 (collection ended);
+    * ``POST /write-intent`` (same capability, 401 without it) takes
+      ``{op: "begin", intent_id, acp_session_id, path}`` before the proxy forwards a
+      study agent's ``fs/write_text_file`` and ``{op: "end", intent_id}`` after the
+      host answered: 200 ``{"status": "recorded" | "ended"}``, 400 for a malformed
+      notice, 413 above 16 KiB, 503 when :data:`MAX_WRITE_INTENTS` are open. The path
+      is never kept (metadata only): :attr:`write_intents` holds ids, sessions and
+      whether each intent ended.
     """
 
     SCHEMA_VERSION = "1"
     CAPABILITY_HEADER = "X-Research-Capability"
     MAX_EVENTS_PER_REQUEST = 500
+    WRITE_INTENT_PATH = "/write-intent"
+    MAX_WRITE_INTENT_BODY_BYTES = 16 * 1024
+    MAX_WRITE_INTENTS = 256
 
     def __init__(self, capability: Optional[str] = None, context: Optional[SpoolContext] = None) -> None:
         self.capability = capability or uuid.uuid4().hex
@@ -873,6 +1167,13 @@ class FakeSpool:
         self._seen: set = set()
         self.unauthorized = 0
         self.requests = 0
+        #: ``{intent_id: {"acp_session_id", "ended"}}`` of every write-intent notice (never the path).
+        self.write_intents: Dict[str, Dict[str, Any]] = {}
+        self._failing_appends = 0
+        self._append_failure_status = 500
+        self._pool_closed = False
+        self._refusing = False
+        self.failed_appends = 0
         self.server = _Server("spool", self._handle)
 
     @property
@@ -895,6 +1196,26 @@ class FakeSpool:
         with self._lock:
             return [dict(item) for item in self.rejected]
 
+    def fail_appends(self, count: int = 1) -> None:
+        """The next ``count`` authorized ``/spool`` requests could not be appended: 500, nothing stored."""
+        with self._lock:
+            self._failing_appends = max(0, int(count))
+
+    def close_pool(self, closed: bool = True) -> None:
+        """The spool's append pool no longer takes work (the IDE closing): every ``/spool`` request is 503."""
+        with self._lock:
+            self._pool_closed = bool(closed)
+
+    def refuse_deliveries(self) -> None:
+        """Collection ended: every authorized ``/spool`` and ``/write-intent`` request is 403."""
+        with self._lock:
+            self._refusing = True
+
+    def open_write_intents(self) -> List[str]:
+        """Intent ids that began and did not end yet."""
+        with self._lock:
+            return [intent_id for intent_id, intent in self.write_intents.items() if not intent["ended"]]
+
     def _handle(self, handler: _Handler) -> None:
         route, method = handler.route, handler.command
         status = 500
@@ -903,21 +1224,38 @@ class FakeSpool:
         finally:
             self.log.add(server="spool", method=method, path=route, status=status)
 
+    def _authorized(self, handler: _Handler) -> bool:
+        supplied = handler.headers.get(self.CAPABILITY_HEADER) or ""
+        if supplied and secrets.compare_digest(supplied, self.capability):
+            return True
+        with self._lock:
+            self.unauthorized += 1
+        return False
+
     def _route(self, handler: _Handler, route: str, method: str) -> int:
         with self._lock:
             self.requests += 1
+        if route == self.WRITE_INTENT_PATH:
+            return self._write_intent(handler, method)
         if route != "/spool":
             handler.send_json(404, {"error": "not found"})
             return 404
         if method != "POST":
             handler.send_json(405, {"error": "method not allowed"})
             return 405
-        supplied = handler.headers.get(self.CAPABILITY_HEADER) or ""
-        if not supplied or not secrets.compare_digest(supplied, self.capability):
-            with self._lock:
-                self.unauthorized += 1
+        with self._lock:
+            closed = self._pool_closed
+        if closed:  # the server answers a refused hand-off at once, before reading anything
+            handler.send_json(503, {"error": "spool unavailable"})
+            return 503
+        if not self._authorized(handler):
             handler.send_json(401, {"error": "invalid capability"})
             return 401
+        with self._lock:
+            refusing = self._refusing
+        if refusing:
+            handler.send_json(403, {"error": "collection ended"})
+            return 403
         body, error = handler.json_body(2_000_000)
         if error == "too_large":
             handler.send_json(413, {"error": "body too large"})
@@ -935,6 +1273,14 @@ class FakeSpool:
         if len(raw_events) > self.MAX_EVENTS_PER_REQUEST:
             handler.send_json(413, {"error": "too many events"})
             return 413
+        with self._lock:
+            failing = self._failing_appends > 0
+            if failing:
+                self._failing_appends -= 1
+                self.failed_appends += 1
+        if failing:  # an event the spool could not store is never acknowledged: nothing is appended
+            handler.send_json(500, {"error": "spool unavailable"})
+            return 500
         accepted: List[str] = []
         duplicate: List[str] = []
         rejected: List[Dict[str, Any]] = []
@@ -968,3 +1314,51 @@ class FakeSpool:
                 })
         handler.send_json(200, {"accepted": accepted, "duplicate": duplicate, "rejected": rejected})
         return 200
+
+    def _write_intent(self, handler: _Handler, method: str) -> int:
+        """``handleWriteIntent``: a study agent's write announced before it is forwarded, ended after."""
+        if method != "POST":
+            handler.send_json(405, {"error": "method not allowed"})
+            return 405
+        if not self._authorized(handler):
+            handler.send_json(401, {"error": "invalid capability"})
+            return 401
+        with self._lock:
+            refusing = self._refusing
+        if refusing:
+            handler.send_json(403, {"error": "collection ended"})
+            return 403
+        body, error = handler.json_body(self.MAX_WRITE_INTENT_BODY_BYTES)
+        if error == "too_large":
+            handler.send_json(413, {"error": "body too large"})
+            return 413
+        intent_id = body.get("intent_id") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or not isinstance(intent_id, str) or not intent_id:
+            handler.send_json(400, {"error": "malformed write intent"})
+            return 400
+        op = body.get("op")
+        with self._lock:
+            if op == "begin":
+                session = body.get("acp_session_id")
+                if not isinstance(body.get("path"), str) or not body["path"] \
+                        or (session is not None and not isinstance(session, str)):
+                    status, answer = 400, {"error": "malformed write intent"}
+                elif intent_id not in self.write_intents and len(self._open_write_intents_locked()) >= self.MAX_WRITE_INTENTS:
+                    status, answer = 503, {"error": "too many write intents"}
+                else:
+                    self.write_intents[intent_id] = {"acp_session_id": session, "ended": False}
+                    status, answer = 200, {"status": "recorded"}
+            elif op == "end":
+                if intent_id in self.write_intents:
+                    self.write_intents[intent_id]["ended"] = True
+                    if body.get("immediate") is True:
+                        # The host refused the write (evidence 22, item 4): the intent ends without its grace.
+                        self.write_intents[intent_id]["immediate"] = True
+                status, answer = 200, {"status": "ended"}
+            else:
+                status, answer = 400, {"error": "malformed write intent"}
+        handler.send_json(status, answer)
+        return status
+
+    def _open_write_intents_locked(self) -> List[str]:
+        return [intent_id for intent_id, intent in self.write_intents.items() if not intent["ended"]]
