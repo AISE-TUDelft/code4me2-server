@@ -70,6 +70,7 @@ import math
 import os
 import re
 import secrets
+import socketserver
 import threading
 import time
 import uuid
@@ -125,6 +126,15 @@ class _Recorder:
             return [dict(entry) for entry in self.entries]
 
 
+class _Httpd(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind calls socket.getfqdn, which can stall on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
+
+
 class _Server:
     """A ThreadingHTTPServer on 127.0.0.1 with an ephemeral port."""
 
@@ -135,8 +145,7 @@ class _Server:
 
         Handler.owner_name = name
         self.name = name
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.httpd.daemon_threads = True
+        self.httpd = _Httpd(("127.0.0.1", 0), Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, name=f"chain-{name}", daemon=True)
 
     @property

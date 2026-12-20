@@ -52,6 +52,7 @@ import ipaddress
 import os
 import re
 import socket
+import socketserver
 import struct
 import threading
 import time
@@ -561,6 +562,12 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = 64
     #: On Windows SO_REUSEADDR lets a second socket bind a port that is in use.
     allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind also resolves the host name (socket.getfqdn), a
+        # lookup that can leave the machine and stall for seconds; nothing reads it.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         return

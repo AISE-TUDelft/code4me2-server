@@ -12,10 +12,12 @@ import inspect
 import json
 import re
 import socket
+import socketserver
 import sys
 import threading
 import time
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 from dataclasses import fields
@@ -120,6 +122,11 @@ class _Origin:
         class Server(ThreadingHTTPServer):
             daemon_threads = True
             request_queue_size = 64
+
+            def server_bind(self) -> None:
+                # HTTPServer.server_bind calls socket.getfqdn, which can stall on macOS.
+                socketserver.TCPServer.server_bind(self)
+                self.server_name, self.server_port = str(self.server_address[0]), int(self.server_address[1])
 
         self.server = Server(("127.0.0.1", 0), Handler)
         self.port = int(self.server.server_address[1])
@@ -263,6 +270,14 @@ class LifecycleAndUpstreamTest(_EdgeTestCase):
         edge.stop()  # stopping twice is harmless
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port), timeout=WAIT).close()
+
+    def test_start_performs_no_reverse_name_lookup(self) -> None:
+        def forbid(*_args: Any, **_kwargs: Any) -> str:
+            raise AssertionError("EdgeDouble resolved a host name on bind")
+
+        with patch.object(socket, "getfqdn", forbid), patch.object(socket, "gethostbyaddr", forbid):
+            with EdgeDouble(self.origin.url, profile="plain") as edge:
+                self.assertEqual(200, _request(edge.url)[0])
 
 
 class SharedModesTest(_EdgeTestCase):
