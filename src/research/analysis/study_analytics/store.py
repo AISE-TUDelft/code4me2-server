@@ -24,6 +24,7 @@ from database.research_schemas import (
     StudyAssignment,
 )
 from database.research_schemas import ResearchSessionV1 as ResearchSessionRow
+from research.analysis.ide_actor import ACTOR_KIND_KEY, EDIT_BUCKETS, PARTICIPANT, actor_bucket_sql
 from research.telemetry.chat_lifecycle import REVISE_OPTION_ID
 
 from .metrics import (
@@ -137,6 +138,8 @@ _EVENT_COLUMNS = (
         ),
         else_=False,
     ),
+    # Who made an IDE event (research.analysis.ide_actor); read on IDE events only.
+    case((ResearchEvent.source == IDE_SOURCE, _payload(ACTOR_KIND_KEY)), else_=None),
 )
 
 
@@ -229,6 +232,7 @@ def _event_row(row: Any) -> EventRow:
         end_reason,
         selected_option_id,
         offers_revise,
+        actor_kind,
     ) = tuple(row)
     return EventRow(
         event_type=event_type,
@@ -261,6 +265,7 @@ def _event_row(row: Any) -> EventRow:
         end_reason=end_reason,
         selected_option_id=selected_option_id,
         offers_revise=bool(offers_revise),
+        actor_kind=actor_kind,
     )
 
 
@@ -585,37 +590,45 @@ def load_daily_event_counts(
     enrollment_ids: Optional[Collection[uuid.UUID]] = None,
     window: Optional[DateWindow] = None,
 ) -> list[DailyEventCount]:
-    """Per-enrollment, per-UTC-date counts over every retained event."""
+    """Per-enrollment, per-UTC-date counts over every retained event.
+
+    IDE document changes are counted per actor bucket (no valid mark:
+    ``unmarked``); ``ide_edits`` is the participant-marked count.
+    """
     day = func.date(func.timezone(literal_column("'UTC'"), ResearchEvent.occurred_at))
+    ide_edit = and_(
+        ResearchEvent.event_type == DOCUMENT_CHANGED_EVENT,
+        ResearchEvent.source == IDE_SOURCE,
+    )
+    actor = actor_bucket_sql(_payload(ACTOR_KIND_KEY))
     statement = _scoped(
         select(
             ResearchEvent.enrollment_id,
             day,
             func.count(),
-            func.count().filter(
-                and_(
-                    ResearchEvent.event_type == DOCUMENT_CHANGED_EVENT,
-                    ResearchEvent.source == IDE_SOURCE,
-                )
-            ),
             func.min(ResearchEvent.occurred_at),
             func.max(ResearchEvent.occurred_at),
+            *(func.count().filter(and_(ide_edit, actor == bucket)) for bucket in EDIT_BUCKETS),
         ),
         study_id,
         enrollment_id=enrollment_id,
         enrollment_ids=enrollment_ids,
         window=window,
     ).group_by(ResearchEvent.enrollment_id, day)
-    return [
-        DailyEventCount(
-            enrollment_id=str(row_enrollment_id),
-            day=row_day,
-            events=int(events or 0),
-            ide_edits=int(ide_edits or 0),
-            first_at=first_at,
-            last_at=last_at,
+    counts = []
+    for row_enrollment_id, row_day, events, first_at, last_at, *by_actor in session.execute(
+        statement
+    ).all():
+        edits = {bucket: int(count or 0) for bucket, count in zip(EDIT_BUCKETS, by_actor)}
+        counts.append(
+            DailyEventCount(
+                enrollment_id=str(row_enrollment_id),
+                day=row_day,
+                events=int(events or 0),
+                ide_edits=edits[PARTICIPANT],
+                ide_edits_by_actor=edits,
+                first_at=first_at,
+                last_at=last_at,
+            )
         )
-        for row_enrollment_id, row_day, events, ide_edits, first_at, last_at in session.execute(
-            statement
-        ).all()
-    ]
+    return counts

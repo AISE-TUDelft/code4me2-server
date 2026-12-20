@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -61,6 +62,21 @@ class AcpAuthorizationFailure(Exception):
         self.transient = transient
         self.reason_code = reason_code
         self.reason = reason
+
+
+class AcpTransportFailure(AcpAuthorizationFailure):
+    """The backend could not be reached, or its answer never arrived (transient).
+
+    The message is a plain sentence about the connection, never Python's own text.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, transient=True)
+
+
+class AcpUnreadableResponse(AcpAuthorizationFailure):
+    """The backend answered 2xx, but its body could not be read (not retried: the
+    call it answered may already have been charged)."""
 
 
 #: At most this much of an error body is read, within this many seconds, and this much
@@ -266,6 +282,30 @@ def error_reason(
 def reason_text(code: str | None, message: str | None) -> str | None:
     """``code: message`` (either alone when the other is missing), else None."""
     return ": ".join(part for part in (code, message) if part) or None
+
+
+#: The IDE bridge's refusal when the participant's Code4Me login has expired (plugin
+#: ``ManagedAuthBridge``: ``401 {"error": "login_expired", "message": ...}``), and what the
+#: participant reads when the bridge names the expiry without a sentence of its own.
+LOGIN_EXPIRED = "login_expired"
+LOGIN_EXPIRED_FALLBACK = (
+    "Your Code4Me login has expired. Sign in again in Settings > Tools > Code4Me V2."
+)
+
+
+def login_expired_message(exc: BaseException | None) -> str | None:
+    """What the participant must do when a grant was refused because their Code4Me
+    login has expired, else None (any other failure).
+
+    The bridge's sentence is ``exc.reason`` without its ``login_expired: `` prefix
+    (``reason_text``), already one sanitized line.
+    """
+    if not isinstance(exc, AcpAuthorizationFailure) or exc.reason_code != LOGIN_EXPIRED:
+        return None
+    prefix = f"{LOGIN_EXPIRED}: "
+    reason = exc.reason or ""
+    message = reason[len(prefix) :].strip() if reason.startswith(prefix) else ""
+    return message or LOGIN_EXPIRED_FALLBACK
 
 
 def _read_error_body(exc: error.HTTPError) -> bytes:
@@ -650,7 +690,19 @@ class AcpBackendAuthorization:
         )
         try:
             with request.urlopen(http_request, timeout=timeout, context=https_context()) as response:
-                return json.loads(response.read().decode("utf-8"))
+                try:
+                    raw = response.read()
+                except (http.client.HTTPException, OSError) as exc:
+                    # The backend already answered 2xx (and charged a model call); the
+                    # body was cut off (IncompleteRead, a reset, a timeout, a TLS error).
+                    # Like an unreadable body: not repeated, a repeat would be charged too.
+                    logger.warning(
+                        "ACP authorized request's answer was cut off: %s url=%s.",
+                        type(exc).__name__,
+                        http_request.full_url,
+                    )
+                    raise AcpUnreadableResponse("The Code4Me server's answer was cut off.") from None
+                return json.loads(raw.decode("utf-8"))
         except error.HTTPError as exc:
             if exc.code == 404 and method.upper() == "GET":
                 return {}
@@ -688,21 +740,36 @@ class AcpBackendAuthorization:
                 exc.reason,
                 http_request.full_url,
             )
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorized request was rejected.",
-                transient=True,
-            ) from None
+            raise AcpTransportFailure("The Code4Me server could not be reached.") from None
         except TimeoutError:
             logger.warning("ACP authorized request timed out.")
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorized request was rejected.",
-                transient=True,
+            raise AcpTransportFailure("The Code4Me server did not answer in time.") from None
+        except ConnectionError as exc:
+            # urllib wraps connect-phase errors in URLError, but not a connection that
+            # closes after the request was sent, before any answer (RemoteDisconnected):
+            # the same transport failure as the others, retried and told in words.
+            logger.warning(
+                "ACP authorized request lost its connection: %s url=%s.",
+                type(exc).__name__,
+                http_request.full_url,
+            )
+            raise AcpTransportFailure(
+                "The connection to the Code4Me server closed before its answer arrived."
             ) from None
-        except ValueError:
+        except (http.client.HTTPException, OSError) as exc:
+            # Anything else on the way to an answer (a TLS error, a garbled status line):
+            # never Python's text in front of the participant.
+            logger.warning(
+                "ACP authorized request failed before an answer: %s url=%s.",
+                type(exc).__name__,
+                http_request.full_url,
+            )
+            raise AcpTransportFailure(
+                "The connection to the Code4Me server failed before its answer arrived."
+            ) from None
+        except (ValueError, RecursionError):
             logger.warning("ACP authorized request returned invalid JSON.")
-            raise AcpAuthorizationFailure(
-                "Code4Me ACP authorized request was rejected."
-            ) from None
+            raise AcpUnreadableResponse("The Code4Me server's answer could not be read.") from None
 
     def create_managed_run(self, *, run_id: str, session_id: str) -> dict:
         payload: dict[str, str] = {"run_id": run_id, "session_id": session_id}

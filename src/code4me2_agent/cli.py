@@ -129,6 +129,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check runtime dependencies and platform support without changing files.",
     )
+    parser.add_argument(
+        "--probe-backend",
+        metavar="BASE_URL",
+        help=(
+            "GET <BASE_URL>/api/health once, without a credential, over the runtime's own TLS "
+            "and User-Agent; print one JSON line and exit 0 only on HTTP 200 from the backend."
+        ),
+    )
     return parser
 
 
@@ -182,6 +190,11 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.self_check:
         raise SystemExit(_self_check())
+
+    if args.probe_backend is not None:
+        from code4me2_agent.edge_probe import main as probe_backend
+
+        raise SystemExit(probe_backend(args.probe_backend))
 
     if args.setup:
         _do_setup()

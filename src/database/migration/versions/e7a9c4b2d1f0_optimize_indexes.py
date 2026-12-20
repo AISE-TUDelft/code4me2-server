@@ -11,8 +11,16 @@ constraint, or leading column of a composite index.
 
 Uses PostgreSQL `CONCURRENTLY` inside an Alembic `autocommit_block()` so live
 study telemetry ingestion is never blocked by table locks during rollout.
+
+A failed or cancelled `CREATE INDEX CONCURRENTLY` leaves an INVALID index under
+its name, which `IF NOT EXISTS` would skip, so a retry could look successful.
+Each create therefore drops an INVALID index of the same name first, and the
+upgrade only drops the old indexes once every new one is valid. Every statement
+is idempotent: after an interruption the migration is simply run again (the
+Alembic version only moves once all of it has succeeded).
 """
 
+import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers, used by Alembic.
@@ -30,14 +38,6 @@ _NEW_INDEXES: tuple[tuple[str, str], ...] = (
         "idx_research_event_study_enrollment_occurred_at",
         "ON public.research_event (study_id, enrollment_id, occurred_at) "
         "WHERE retention_state <> 'DELETED'",
-    ),
-    (
-        "idx_research_event_study_enrollment_chat_session",
-        "ON public.research_event "
-        "(study_id, enrollment_id, (envelope_json->'payload'->>'session_id')) "
-        "WHERE retention_state <> 'DELETED' "
-        "AND (envelope_json->'payload'->>'session_id') IS NOT NULL "
-        "AND octet_length(envelope_json->'payload'->>'session_id') <= 256",
     ),
     (
         "idx_inference_reservation_enrollment_reserved_at",
@@ -88,6 +88,10 @@ _NEW_INDEXES: tuple[tuple[str, str], ...] = (
 
 _DROPPED_REDUNDANT_INDEXES: tuple[tuple[str, str], ...] = (
     ("idx_research_event_session_id", "ON public.research_event (research_session_id)"),
+    # Every study_id filter on research_event is served by
+    # idx_research_event_study_occurred_at (study_id leads) or the partial
+    # idx_research_event_study_enrollment_occurred_at.
+    ("idx_research_event_study_id", "ON public.research_event (study_id)"),
     ("idx_research_participant_account_id", "ON public.research_participant (account_id)"),
     ("idx_research_enrollment_participant_id", "ON public.research_enrollment (participant_id)"),
     ("idx_study_assignment_enrollment_id", "ON public.study_assignment (enrollment_id)"),
@@ -108,17 +112,48 @@ _DROPPED_REDUNDANT_INDEXES: tuple[tuple[str, str], ...] = (
 )
 
 
+# No expression index on ``payload.session_id``: the chat-trace query
+# (``study_traces.store``, ``= chat_id``) cannot use a partial index whose
+# ``octet_length(...) <= 256`` predicate it does not imply, so such an index
+# would only add write cost to ``research_event``.
+
+_INDEX_VALIDITY = sa.text(
+    "SELECT indisvalid FROM pg_catalog.pg_index WHERE indexrelid = to_regclass(:name)"
+)
+
+
+def _index_valid(index_name: str):
+    """True or False for an existing index, None when there is none."""
+    return op.get_bind().execute(_INDEX_VALIDITY, {"name": f"public.{index_name}"}).scalar()
+
+
+def _create_index(index_name: str, definition: str) -> None:
+    if _index_valid(index_name) is False:
+        # Left by a failed or cancelled concurrent build: rebuild it.
+        op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}")
+    op.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {definition}")
+
+
+def _create_indexes(indexes: tuple[tuple[str, str], ...]) -> None:
+    for index_name, definition in indexes:
+        _create_index(index_name, definition)
+    unusable = [name for name, _ in indexes if _index_valid(name) is not True]
+    if unusable:
+        raise RuntimeError(f"indexes missing or INVALID after the build: {', '.join(unusable)}")
+
+
+def _drop_indexes(indexes: tuple[tuple[str, str], ...]) -> None:
+    for index_name, _ in indexes:
+        op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}")
+
+
 def upgrade() -> None:
     with op.get_context().autocommit_block():
-        for index_name, definition in _NEW_INDEXES:
-            op.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {definition}")
-        for index_name, _ in _DROPPED_REDUNDANT_INDEXES:
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}")
+        _create_indexes(_NEW_INDEXES)
+        _drop_indexes(_DROPPED_REDUNDANT_INDEXES)
 
 
 def downgrade() -> None:
     with op.get_context().autocommit_block():
-        for index_name, definition in _DROPPED_REDUNDANT_INDEXES:
-            op.execute(f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {index_name} {definition}")
-        for index_name, _ in _NEW_INDEXES:
-            op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS public.{index_name}")
+        _create_indexes(_DROPPED_REDUNDANT_INDEXES)
+        _drop_indexes(_NEW_INDEXES)

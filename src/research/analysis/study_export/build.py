@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Optional
 
+from research.analysis.ide_actor import ide_actor, is_ide_event
 from research.analysis.study_analytics.metrics import (
     METRIC_KEYS,
     display_tool_name,
@@ -154,6 +155,13 @@ EVENT_CSV_COLUMNS = (
     Column("chat_id", "ACP chat (session) id, when the event belongs to one."),
     Column("event_type", "Canonical event type."),
     Column("source", "acp (proxy), relay (built-in agent), ide or server."),
+    Column(
+        "actor",
+        "IDE events only: who made the change — participant, study_agent, other_agent or unknown (no or an "
+        "invalid mark, which includes every IDE event recorded before the IDE plugin marked them).",
+    ),
+    Column("actor_run_id", "IDE events made by the study agent: the agent run that made them."),
+    Column("actor_chat_id", "IDE events made by the study agent: the ACP chat, when exactly one matched."),
     Column("emitter_id", "Emitting process."),
     Column("emitter_sequence", "Per-emitter sequence number (orders events of one emitter)."),
     Column("lifecycle_state", "Lifecycle phase (started, completed, cancelled…)."),
@@ -256,8 +264,14 @@ def event_csv_row(envelope: Mapping[str, Any]) -> dict[str, Any]:
         decision=payload.get("decision"),
         selected_option_id=payload.get("selected_option_id"),
     )
+    actor = (
+        ide_actor(payload) if is_ide_event(envelope.get("event_type"), envelope.get("source")) else None
+    )
     return {
         "chat_id": payload.get("session_id"),
+        "actor": actor.kind if actor else None,
+        "actor_run_id": actor.run_id if actor else None,
+        "actor_chat_id": actor.chat_id if actor else None,
         "lifecycle_state": envelope.get("lifecycle_state"),
         "turn_id": correlations.get("turn_id"),
         "tool_call_id": correlations.get("tool_call_id") or payload.get("tool_call_id"),

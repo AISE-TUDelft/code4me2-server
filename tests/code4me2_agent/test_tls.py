@@ -47,7 +47,10 @@ def test_every_agent_urlopen_call_passes_the_tls_context():
             calls += 1
             if not any(keyword.arg == "context" for keyword in node.keywords):
                 missing.append(f"{path.name}:{node.lineno}")
-    assert calls >= 6
+    # Five call sites: telemetry upload, authorized backend requests (model calls, managed
+    # runs), the one JSON helper behind the grant exchange/validation and agent-config
+    # requests (two call sites before they were merged), and two plugin-bridge loopback calls.
+    assert calls >= 5
     assert missing == []
 
 

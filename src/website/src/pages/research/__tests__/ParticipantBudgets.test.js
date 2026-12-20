@@ -197,6 +197,8 @@ test("the CSV export carries the budget columns in decimal USD", () => {
     fireEvent.click(screen.getByRole("button", { name: /export csv/i }));
     const [header, alpha, bravo, codex] = blobs[0].trim().split("\n");
     expect(header).toMatch(/,spent_usd,budget_usd,reserved_usd,budget_exhausted_at$/);
+    // The IDE edit column says whose edits it counts.
+    expect(header).toMatch(/,agent_file_writes,participant_ide_edits,ide_edits_unmarked,usage_tokens,/);
     expect(alpha).toMatch(/,3\.12,10\.00,0\.40,$/);
     expect(bravo).toMatch(/,10\.00,10\.00,0\.00,2026-09-11T09:00:00Z$/);
     expect(codex).toMatch(/,,,,$/);

@@ -185,7 +185,7 @@ UPDATE model_name SET model_parameters = '{"max_new_tokens": 256}'
 WHERE model_name = 'mistralai/Ministral-8B-Instruct-2410';
 ```
 
-Set the referenced variable in `.env` (e.g. `OPENROUTER_API_KEY=...`) and restart the `backend` service. The `backend` container must be able to reach `base_url`; a host-run Ollama is `http://host.docker.internal:11434/v1` from inside Docker. The live end-to-end check is `E2E_CLASSIC_PROVIDER=1 python3 -m unittest tests.test_classic_provider_e2e -v`, run from `e2e/`.
+Set the referenced variable in `.env` (e.g. `OPENROUTER_API_KEY=...`) and restart the `backend` service. The `backend` container must be able to reach `base_url`; a host-run Ollama is `http://host.docker.internal:11434/v1` from inside Docker.
 
 #### 📊 Analytics & Telemetry
 - **Behavioral Analytics**: Typing patterns, acceptance rates, interaction timings
@@ -325,6 +325,8 @@ python src/database/migration/migration_manager.py migrate
 python src/database/migration/migration_manager.py status
 ```
 There is a single consolidated Alembic revision, `8a0084080b46_consolidated_schema.py` (fresh-schema only): it creates the research/agent schema and refuses to run against a database that already holds the previous research tables, so create a new database/volume instead of upgrading in place. Default agent profiles (`default-code4me2-agent`, `default-goose`, `default-codex`) are **not** created by a migration; they are seeded by the development seeder (`scripts/dev/seed_local_dev.sh`, see **Research Platform** below). Only `default-code4me2-agent` is seeded active by default; the Goose/Codex profiles are seeded inactive (BYOA) until you provide those external binaries.
+
+A development or e2e database that ran an earlier build of `e7a9c4b2d1f0_optimize_indexes.py` (before 2026-12-19; the revision id did not change) keeps two indexes the final build does not have: run `DROP INDEX CONCURRENTLY IF EXISTS public.idx_research_event_study_enrollment_chat_session;` and `DROP INDEX CONCURRENTLY IF EXISTS public.idx_research_event_study_id;` once, or recreate the database.
 
 **Current default profile (initial testing config)**: `default-code4me2-agent` points at OpenRouter (`https://openrouter.ai/api/v1`) using the free `cohere/north-mini-code:free` model, with `api_key_ref=OPENROUTER_API_KEY`. Set `OPENROUTER_API_KEY` in `.env` once you have a key — until then, requests are forwarded unauthenticated and OpenRouter will 401. Update the profile via `PUT /api/agent/profiles/{profile_id}` (or the admin UI) to switch models/providers later.
 

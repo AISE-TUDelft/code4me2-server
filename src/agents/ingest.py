@@ -558,25 +558,14 @@ def ingest_event_batch(
             source_event_id=source_event_id,
         )
         bulk_rows.append(row)
-    inserted_ids = crud.append_agent_events_bulk(
+    inserted_source_ids = crud.append_agent_events_bulk(
         db, bulk_rows, ignore_duplicate_source=True, commit=True
     )
-    ingested = len(inserted_ids)
-    if ingested < len(mapped_columns):
-        existing_after = set(
-            crud.find_existing_agent_event_source_ids(
-                db,
-                task_id=task_id,
-                source=SOURCE_SELF_REPORT,
-                source_event_ids=[sid for sid, _ in mapped_columns],
-            )
-        )
-        if len(existing_after) > ingested:
-            skipped.extend(
-                [sid for sid, _ in mapped_columns if sid in existing_after][
-                    : len(mapped_columns) - ingested
-                ]
-            )
+    ingested = len(inserted_source_ids)
+    # A concurrent batch may have stored some of these ids after the duplicate
+    # check above; the insert skipped exactly those.
+    inserted = set(inserted_source_ids)
+    skipped.extend(sid for sid, _ in mapped_columns if sid not in inserted)
     logging.info(
         f"[Agent/ingest] task={task_id} ingested={ingested} "
         f"skipped_duplicates={len(skipped)} content={content_included}"

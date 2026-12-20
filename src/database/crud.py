@@ -2222,8 +2222,13 @@ def append_agent_events_bulk(
     *,
     ignore_duplicate_source: bool = False,
     commit: bool = False,
-) -> List[uuid.UUID]:
-    """Bulk-insert ``agent_event`` rows in a single round-trip."""
+) -> List[Optional[str]]:
+    """Bulk-insert ``agent_event`` rows in a single round-trip.
+
+    Returns the ``source_event_id`` of every row actually inserted; with
+    ``ignore_duplicate_source`` a row that collided with an existing source
+    identity is left out, so callers can tell exactly which ones were skipped.
+    """
     if not rows:
         return []
     now = datetime.now()
@@ -2237,12 +2242,12 @@ def append_agent_events_bulk(
     stmt = pg_insert(db_schemas.AgentEvent).values(prepared)
     if ignore_duplicate_source:
         stmt = stmt.on_conflict_do_nothing(constraint="uq_agent_event_source_identity")
-    inserted_ids = list(
-        db.execute(stmt.returning(db_schemas.AgentEvent.event_id)).scalars().all()
+    inserted_source_ids = list(
+        db.execute(stmt.returning(db_schemas.AgentEvent.source_event_id)).scalars().all()
     )
     if commit:
         db.commit()
-    return inserted_ids
+    return inserted_source_ids
 
 
 # ── Agent edits (human-in-the-loop decisions) ───────────────────────────────

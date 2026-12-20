@@ -79,3 +79,23 @@ def test_writer_streams_csv_and_jsonl_into_one_zip():
         else:
             assert [json.loads(line) for line in body.splitlines()] == [{"a": "=1", "b": 2}, {"a": None, "b": "x"}]
         assert json.loads(archive.read("manifest.json")) == {"files": {f"data.{export_format}": 2}}
+
+
+def test_event_csv_rows_say_who_made_an_ide_event():
+    def row(event_type, source, payload):
+        return event_csv_row({"event_type": event_type, "source": source, "payload": payload})
+
+    marked = row(
+        "ide.document.changed",
+        "ide",
+        {"actor_kind": "study_agent", "actor_run_id": "run-1", "actor_session_id": "chat-1", "count": 3},
+    )
+    assert (marked["actor"], marked["actor_run_id"], marked["actor_chat_id"]) == ("study_agent", "run-1", "chat-1")
+    # Ids are only read for a study agent mark; a missing or invalid mark is unknown.
+    participant = row("ide.file.saved", "ide", {"actor_kind": "participant", "actor_run_id": "run-1"})
+    assert (participant["actor"], participant["actor_run_id"]) == ("participant", None)
+    assert row("ide.document.changed", "ide", {"count": 1})["actor"] == "unknown"
+    assert row("ide.document.changed", "ide", {"actor_kind": "agent"})["actor"] == "unknown"
+    # Not an IDE-collector event: no actor at all.
+    assert row("ide.file.saved", "acp", {"actor_kind": "participant"})["actor"] is None
+    assert row("agent.tool.completed", "relay", {})["actor"] is None

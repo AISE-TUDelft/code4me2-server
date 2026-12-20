@@ -604,7 +604,6 @@ class ResearchEvent(Base):
         Index("idx_research_event_occurred_at", "occurred_at"),
         Index("idx_research_event_event_type", "event_type"),
         Index("idx_research_event_digest", "digest"),
-        Index("idx_research_event_study_id", "study_id"),
         Index("idx_research_event_study_occurred_at", "study_id", "occurred_at"),
         Index(
             "idx_research_event_study_enrollment_occurred_at",

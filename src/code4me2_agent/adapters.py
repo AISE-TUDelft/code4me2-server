@@ -63,7 +63,15 @@ from code4me2_agent.events import (
 from code4me2_agent.file_tools import TextEdit, apply_text_edits, describe_strategy
 from code4me2_agent.hunks import Hunk, RevisionOffer, apply_hunks
 from code4me2_agent.patching import PatchError, parse_patch
-from code4me2_agent.runtime_auth import error_reason, reason_text
+from code4me2_agent.runtime_auth import (
+    LOGIN_EXPIRED,
+    LOGIN_EXPIRED_FALLBACK,
+    AcpTransportFailure,
+    AcpUnreadableResponse,
+    error_reason,
+    login_expired_message,
+    reason_text,
+)
 from code4me2_agent.session_state import SessionToolState, normalize_workspace_path
 from code4me2_agent.tls import USER_AGENT
 from code4me2_agent.tool_catalog import (
@@ -503,12 +511,22 @@ def _classify_managed_error(policy: RetryPolicy) -> Callable[[BaseException], _E
     def classify(exc: BaseException) -> _ErrorClass:
         status = getattr(exc, "status_code", None)
         transient = bool(getattr(exc, "transient", False))
-        retryable = transient or (isinstance(status, int) and status in policy.retry_statuses)
+        # The IDE bridge refused to renew the authorization because the participant's
+        # Code4Me login has expired: never retried, and its code is kept so the
+        # participant is told to sign in again (``_provider_error_text``).
+        expired = status is None and login_expired_message(exc) is not None
+        retryable = not expired and (
+            transient or (isinstance(status, int) and status in policy.retry_statuses)
+        )
         # The error body's code, already checked (runtime_auth.error_reason); its free text
-        # is only logged. A failure without a status (a refused re-authentication) keeps
-        # the text and classification it had.
+        # is only logged. Any other failure without a status (a refused re-authentication)
+        # keeps the text and classification it had.
         reason_code = getattr(exc, "reason_code", None)
-        reason_code = reason_code if isinstance(reason_code, str) and status is not None else None
+        reason_code = (
+            reason_code
+            if isinstance(reason_code, str) and (status is not None or expired)
+            else None
+        )
         if status is not None:
             because = f" ({reason_code})" if reason_code else ""
             message = f"The managed model request failed with HTTP {status}{because}."
@@ -2962,6 +2980,9 @@ class _TurnState:
     # Changes made through IDE tools (MCP refactorings) have no file diff.
     external_changes: bool = False
     side_call_failures: list[dict[str, Any]] = field(default_factory=list)
+    # A side call found the Code4Me login expired (the failure and its telemetry
+    # details): its renewal cleared the token, so no later model call can succeed.
+    login_expired: tuple[ProviderRequestFailed, tuple[dict, dict]] | None = None
     # Reasoning fields of the latest model response, attached (once) to the
     # first stored message that holds that response's output.
     reasoning_fields: dict[str, Any] | None = None
@@ -3161,6 +3182,21 @@ class OpenAICompatibleReactAdapter:
                     return self._cancelled(memory, state)
                 if compacted == "failed":
                     state.compaction_failed = True  # do not retry every iteration
+            if state.login_expired is not None:
+                # A side call's renewal (the summary's) met the expired login and cleared
+                # the token: the next model call could only fail. End the turn as a main
+                # call that met it would, without sending one.
+                expired, failure = state.login_expired
+                return self._fail(
+                    memory,
+                    state,
+                    run_id=run_id,
+                    request_id=request_id,
+                    failure_reason=LOGIN_EXPIRED,
+                    stop_reason="error",
+                    text=_provider_error_text(expired),
+                    failure=failure,
+                )
             trimmed = memory.compact_current_turn(reserve_tokens=reserve_tokens)
             # Reported as integer metrics on this iteration's agent.model.requested
             # (no event type of its own: the study counts steps as events).
@@ -3260,7 +3296,9 @@ class OpenAICompatibleReactAdapter:
                     state,
                     run_id=run_id,
                     request_id=request_id,
-                    failure_reason="provider_request_failed",
+                    failure_reason=(
+                        LOGIN_EXPIRED if _login_expired(exc) else "provider_request_failed"
+                    ),
                     stop_reason="error",
                     text=_provider_error_text(exc),
                     failure=_model_failure_details(exc, started_at=started_at, purpose="turn"),
@@ -3585,6 +3623,8 @@ class OpenAICompatibleReactAdapter:
                     **{key: metrics[key] for key in ("status_code", "attempts") if key in metrics},
                 }
             )
+            if isinstance(exc, ProviderRequestFailed) and _login_expired(exc):
+                state.login_expired = (exc, (payload, metrics))
             return None
         self._account_model_call(
             state,
@@ -5170,15 +5210,54 @@ def _model_failure_details(
     return payload, metrics
 
 
-_REFUSED_STATUSES = frozenset({401, 402, 403})
+# A 404 is a model (or run) that does not exist: sending again cannot change that.
+_REFUSED_STATUSES = frozenset({401, 402, 403, 404})
+
+# Provider failures the backend relay names (``agents/inference.py``, since issue 20);
+# each needs the research team, not another attempt.
+_NAMED_PROVIDER_FAILURES = {
+    "provider_auth_failed": (
+        "The study's model service did not accept the study's access key; this is not a "
+        "problem with your sign-in"
+    ),
+    "model_unavailable": "The study's model is not available from the model service",
+    "provider_credits_exhausted": (
+        "The study's account with the model service has run out of credit; this is not your "
+        "own study budget"
+    ),
+    "provider_limit_reached": "The study's model service has reached its usage limit for now",
+}
+
+
+def _login_expired(exc: ProviderRequestFailed) -> bool:
+    """The model call failed because the IDE bridge refused to renew the authorization: the
+    participant's Code4Me login has expired. Not a model-service failure (no status: the
+    relay refused the token before any model call or budget hold)."""
+    return exc.status_code is None and exc.reason_code == LOGIN_EXPIRED
 
 
 def _provider_error_text(exc: ProviderRequestFailed) -> str:
+    if _login_expired(exc):
+        # The bridge's own sentence (or the fixed one): signing in again is the only remedy.
+        return login_expired_message(exc.__cause__) or LOGIN_EXPIRED_FALLBACK
     status = exc.status_code
+    code = getattr(exc, "reason_code", None)
+    attempts = f"{exc.attempts} attempt{'s' if exc.attempts != 1 else ''}"
+    if status is not None and code == "provider_failed_partway":
+        # Charged by the relay (the provider generated part of an answer), so not
+        # repeated automatically; the participant may well succeed by sending again.
+        return (
+            f"The model service stopped part-way through its answer (HTTP {status}: {code}). "
+            "Nothing further was changed; sending the message again may work."
+        )
+    if status is not None and code in _NAMED_PROVIDER_FAILURES:
+        return (
+            f"{_NAMED_PROVIDER_FAILURES[code]} (HTTP {status}: {code}). Nothing further was "
+            "changed. Sending the message again will not help; please let the research team know."
+        )
     if status in _REFUSED_STATUSES:
-        # Not authorized, no budget, forbidden: sending it again will not help. Every
-        # other status keeps the wording below (a 400 or 404 may well pass next time).
-        code = getattr(exc, "reason_code", None)
+        # Not authorized, no budget, forbidden, gone: sending it again will not help.
+        # Every other status keeps the wording below (a 400 may well pass next time).
         return (
             f"The model service refused this request (HTTP {status}{f': {code}' if code else ''}). "
             "Nothing further was changed. Sending the message again is unlikely to help; "
@@ -5189,6 +5268,20 @@ def _provider_error_text(exc: ProviderRequestFailed) -> str:
             f"I couldn't reach the model service (HTTP {exc.status_code} after {exc.attempts} "
             f"attempt{'s' if exc.attempts != 1 else ''}). Nothing further was changed; please send "
             "your message again."
+        )
+    cause = exc.__cause__
+    if isinstance(cause, AcpUnreadableResponse):
+        return (
+            f"I couldn't read the model service's answer ({attempts}). Nothing further was "
+            "changed; please send your message again."
+        )
+    if isinstance(cause, AcpTransportFailure):
+        # Its message is a plain sentence about the connection (never Python's text).
+        detail = str(cause).rstrip(".")
+        detail = detail[:1].lower() + detail[1:]
+        return (
+            f"I couldn't reach the model service ({detail}; {attempts}). Nothing further was "
+            "changed; please send your message again."
         )
     return (
         f"I couldn't reach the model service ({exc}; {exc.attempts} attempt"

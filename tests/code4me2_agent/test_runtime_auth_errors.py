@@ -648,7 +648,7 @@ def test_a_refusal_without_a_reason_and_a_budget_refusal():
     assert _provider_error_text(budget).startswith("The model service refused this request (HTTP 402: quota_exhausted).")
 
 
-@pytest.mark.parametrize("status", [400, 404, 413, 422])
+@pytest.mark.parametrize("status", [400, 413, 422])
 def test_other_client_errors_keep_heads_wording_on_both_paths(monkeypatch, status):
     head = (
         f"I couldn't reach the model service (HTTP {status} after 1 attempt). Nothing further was "
@@ -661,6 +661,22 @@ def test_other_client_errors_keep_heads_wording_on_both_paths(monkeypatch, statu
 
     assert _provider_error_text(managed) == head
     assert _provider_error_text(error_.value) == head
+
+
+def test_a_404_is_not_worth_sending_again_on_both_paths(monkeypatch):
+    # Issue 20 (F4): a model that no longer exists answers 404 on every attempt; until
+    # then this status kept "please send your message again" (HEAD's wording above).
+    managed = _failed(AcpAuthorizationFailure("x", status_code=404, reason_code="model_not_found"))
+    direct = _direct_provider(monkeypatch, API_KEY, 404, {"error": {"message": "No endpoints found", "code": "not_found"}})
+    with pytest.raises(ProviderRequestFailed) as error_:
+        direct.generate([{"role": "user", "content": "hi"}])
+
+    assert _provider_error_text(managed) == (
+        "The model service refused this request (HTTP 404: model_not_found). Nothing further was changed. "
+        "Sending the message again is unlikely to help; please let the research team know."
+    )
+    assert _provider_error_text(error_.value).startswith("The model service refused this request (HTTP 404")
+    assert (managed.attempts, error_.value.attempts) == (1, 1)
 
 
 @pytest.mark.parametrize(

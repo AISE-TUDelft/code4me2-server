@@ -139,10 +139,13 @@ def test_app_shutdown_only_closes_redis(monkeypatch):
     instance._App__redis_manager = redis_manager
     instance._App__celery_broker = MagicMock()
     instance._App__db_session_factory = MagicMock()
+    engine = MagicMock()
+    instance._App__engine = engine  # App keeps its engine and disposes the pool on shutdown
 
     instance.cleanup()
 
     assert redis_manager.method_calls == [call.close()]
+    engine.dispose.assert_called_once_with()
 
 
 def test_using_a_session_keeps_the_accounts_link_to_it_alive(memory_manager):

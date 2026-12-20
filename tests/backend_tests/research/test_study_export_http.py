@@ -9,6 +9,7 @@ import uuid
 import zipfile
 from datetime import timedelta
 
+import pytest
 from sqlalchemy import text
 
 from research.runtime.assignment.hashing import hash_arm_index
@@ -163,21 +164,72 @@ def test_exported_sessions_carry_the_heartbeat_and_the_counted_session_time(http
     assert row["closed_at"] == T0.isoformat()
 
 
-def test_exported_metrics_match_the_analytics_participant_metrics(http_runtime):
+@pytest.mark.parametrize(
+    ("last_edit_payload", "rate"),
+    [
+        ({"actor_kind": "unknown"}, 3.0),  # every edit marked: the participant's own per hour
+        (None, None),  # one edit unmarked (older plugin): not attributable (review M3)
+    ],
+    ids=["all-marked", "one-unmarked"],
+)
+def test_exported_metrics_match_the_analytics_participant_metrics(http_runtime, last_edit_payload, rate):
     client, session_factory, current_user = http_runtime
     _, _, study_id, (first, _) = _setup(client, session_factory, current_user, content_capture=False)
     events = _chat("[REDACTED]")
     # The participant's own edits only reach the metrics through the per-day aggregates.
-    events += [{"type": "ide.document.changed", "at": 40 + index, "source": "ide"} for index in range(3)]
+    events += [
+        {"type": "ide.document.changed", "at": 40 + index, "source": "ide", "chat": None,
+         "payload": {"actor_kind": "participant", "actor_reason": "typing"}}
+        for index in range(3)
+    ]
+    # Edits by the study agent, or of unknown origin, are not the participant's.
+    last = {"type": "ide.document.changed", "at": 44, "source": "ide", "chat": None}
+    if last_edit_payload is not None:
+        last["payload"] = last_edit_payload
+    events += [
+        {"type": "ide.document.changed", "at": 43, "source": "ide", "chat": None,
+         "payload": {"actor_kind": "study_agent", "actor_run_id": "run-native-1", "actor_session_id": "chat-1"}},
+        last,
+    ]
     _seed(session_factory, study_id, first, events)
 
     analytics = client.get(f"/api/research/studies/{study_id}/analytics/participants/{first}")
     assert analytics.status_code == 200, analytics.text
     expected = analytics.json()["metrics"]
-    assert expected["ide_edits_per_session_hour"] == 3.0
+    assert expected["ide_edits_per_session_hour"] == rate
 
     archive = _zip(client.get(_url(study_id), params={"datasets": "participant_metrics", "participant": first}))
     (row,) = _csv(archive, "participant_metrics.csv")
     assert row["has_telemetry"] == "true"
     for key, value in expected.items():
         assert row[key] == ("" if value is None else str(value)), key
+
+    archive = _zip(client.get(_url(study_id), params={"datasets": "events", "participant": first}))
+    ide_rows = [row for row in _csv(archive, "events.csv") if row["source"] == "ide"]
+    assert [(row["actor"], row["actor_run_id"], row["actor_chat_id"]) for row in ide_rows] == [
+        ("participant", "", ""),
+        ("participant", "", ""),
+        ("participant", "", ""),
+        ("study_agent", "run-native-1", "chat-1"),
+        ("unknown", "", ""),
+    ]
+    assert {row["actor"] for row in _csv(archive, "events.csv") if row["source"] != "ide"} == {""}
+
+
+def test_ide_edits_from_a_plugin_that_does_not_mark_them_are_not_attributable(http_runtime):
+    # A study running with an older plugin: IDE edits without any actor mark.
+    client, session_factory, current_user = http_runtime
+    _, _, study_id, (first, _) = _setup(client, session_factory, current_user, content_capture=False)
+    events = _chat("[REDACTED]")
+    events += [{"type": "ide.document.changed", "at": 40 + index, "source": "ide", "chat": None} for index in range(3)]
+    _seed(session_factory, study_id, first, events)
+
+    detail = client.get(f"/api/research/studies/{study_id}/analytics/participants/{first}").json()
+    assert detail["metrics"]["ide_edits_per_session_hour"] is None  # not 0
+    assert detail["activity"]["ide_edits"] is None
+    assert detail["activity"]["ide_edits_by_actor"]["unmarked"] == 3
+    assert [day["ide_edits"] for day in detail["daily"]] == [None]
+
+    archive = _zip(client.get(_url(study_id), params={"datasets": "participant_metrics", "participant": first}))
+    (row,) = _csv(archive, "participant_metrics.csv")
+    assert row["ide_edits_per_session_hour"] == ""

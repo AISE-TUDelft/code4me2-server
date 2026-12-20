@@ -497,6 +497,66 @@ def test_self_reports_outside_a_study_keep_the_legacy_write(db_runtime):
         db.close()
 
 
+def test_a_concurrent_duplicate_is_reported_as_the_skipped_id(db_runtime):
+    """Two overlapping legacy batches: only the id that collided is reported skipped.
+
+    The other batch commits its copy of the last event after this batch looked
+    for duplicates and before it inserts (the race the pre-insert check cannot
+    see), so the insert itself skips that one row.
+    """
+    from unittest.mock import patch
+
+    db = db_runtime()
+    try:
+        task = crud.create_agent_task(
+            db,
+            agent_profile="personal",
+            model="personal-model",
+            approval_policy="per_step",
+            tools_json="[]",
+            source="code4me2_agent",
+            owner_user_id=_seed_user(db),
+            external_run_id=f"run-{uuid.uuid4()}",
+            agent_session_id="acp-session",
+            status="running",
+        )
+        first, second, shared = (
+            _runtime_event("agent.tool.completed", {"tool_name": "read_file", "tool_call_id": f"tc-{n}"})
+            for n in (1, 2, 3)
+        )
+        for sequence, event in enumerate((first, second, shared), start=1):
+            event["sequence"] = sequence
+        other_batch = ingest_event_batch(
+            db, task_id=task.task_id, events=[dict(shared)], content_included=False,
+            agent_profile="personal",
+        )
+        assert other_batch == (1, [])
+
+        real_lookup = crud.find_existing_agent_event_source_ids
+        lookups = []
+
+        def lookup_before_the_other_batch_committed(*args, **kwargs):
+            lookups.append(kwargs.get("source_event_ids"))
+            return [] if len(lookups) == 1 else real_lookup(*args, **kwargs)
+
+        with patch.object(
+            crud, "find_existing_agent_event_source_ids", lookup_before_the_other_batch_committed
+        ):
+            ingested, skipped = ingest_event_batch(
+                db, task_id=task.task_id, events=[first, second, shared], content_included=False,
+                agent_profile="personal",
+            )
+
+        assert (ingested, skipped) == (2, [shared["event_id"]])
+        stored = db.execute(
+            text("SELECT count(*) FROM public.agent_event WHERE task_id = :task_id"),
+            {"task_id": task.task_id},
+        ).scalar_one()
+        assert stored == 3
+    finally:
+        db.close()
+
+
 def test_self_report_batches_continue_one_emitter_sequence(db_runtime):
     """Consecutive self-report batches number their canonical events without gaps."""
     db = db_runtime()

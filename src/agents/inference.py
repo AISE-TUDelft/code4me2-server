@@ -91,6 +91,7 @@ from agents.telemetry import InferenceRecord
 from agents.tool_call_filter import SseToolCallFilter, filter_chat_completion_body, tool_allowed
 from agents.tools import KNOWN_AGENT_TOOLS
 from database import crud
+from research.budget.usage import explicit_error, failed_without_output
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -235,6 +236,131 @@ def _retry_after_seconds(headers: httpx.Headers, body: bytes) -> Optional[int]:
     if match:
         return max(1, min(120, math.ceil(float(match.group(1)))))
     return None
+
+
+# -- provider failures as the agent receives them (issue 20, readiness findings F1-F4) --
+#
+# Runtimes up to 0.0.8-rc read any 401 from the relay as their own session
+# expiring (they re-prepare the IDE grant and repeat the call), retry
+# 408/409/429/500/502/503/504 up to four times, tell the participant "please send
+# your message again" for every status but 401/402/403, and show only the error
+# body's string ``code``. So a provider failure that the participant cannot fix
+# by sending again is answered as 403 (402 for the study's empty provider
+# account), with a ``code`` a newer runtime words precisely; everything else is
+# relayed as the provider sent it. A 200 carrying the provider's error that was
+# charged (it generated output or reported usage) is answered as 424, which no
+# runtime and no Goose retries: every repeat would be charged again.
+
+# A rate limit without a retry hint whose window resets later than this is not
+# worth retrying (OpenRouter's free-models-per-day limit, about a day).
+_LONG_RATE_LIMIT_SECONDS = 600
+
+# A 200 that carried the provider's error after it generated output (or reported
+# usage): the call is charged (settled, or the hold forfeited), so it must not be
+# repeated automatically. 424 is outside every runtime's retry set
+# (408/409/429/500/502/503/504) and not 401 (re-authentication) or 402/403 ("will not
+# help"): runtimes up to 0.0.8-rc say "please send your message again", which may work.
+_CHARGED_FAILURE_STATUS = 424
+_CHARGED_FAILURE = {
+    "message": (
+        "The model provider stopped part-way through its answer, so no answer is relayed. "
+        "Sending the request again may work."
+    ),
+    "type": "upstream_error",
+    "code": "provider_failed_partway",
+}
+
+_PROVIDER_FAILURES = {
+    401: (403, "provider_auth_failed", (
+        "The study's model provider did not accept the study's access key (provider HTTP 401). "
+        "This is not a problem with your Code4Me sign-in, and sending the request again will not "
+        "help. Please tell the research team."
+    )),
+    402: (402, "provider_credits_exhausted", (
+        "The study's account with the model provider has run out of credit (provider HTTP 402). "
+        "This is not your own study budget. Please tell the research team."
+    )),
+    404: (403, "model_unavailable", (
+        "The study's model is not available from the model provider (provider HTTP 404). Sending "
+        "the request again will not help. Please tell the research team."
+    )),
+    429: (403, "provider_limit_reached", (
+        "The study's model provider has reached a usage limit that does not reset soon (provider "
+        "HTTP 429). Sending the request again will not help for now. Please tell the research team."
+    )),
+}
+
+
+def _rate_limit_resets_late(headers: httpx.Headers, now: Optional[float] = None) -> bool:
+    """An exhausted rate-limit window (``X-RateLimit-Remaining: 0``) whose
+    ``X-RateLimit-Reset`` lies more than ``_LONG_RATE_LIMIT_SECONDS`` ahead.
+
+    Only an epoch reset is read: milliseconds (OpenRouter, 1e12..1e14) or seconds
+    (1e9..1e11). A relative value cannot be told apart in seconds or milliseconds
+    (``60000``), so it, like anything else odd, keeps the retried 429 (fail-safe).
+    """
+    if (headers.get("x-ratelimit-remaining") or "").strip() != "0":
+        return False
+    try:
+        reset = float((headers.get("x-ratelimit-reset") or "").strip())
+    except ValueError:
+        return False
+    if not math.isfinite(reset):
+        return False
+    if 1e12 <= reset < 1e14:
+        reset /= 1000.0
+    elif not 1e9 <= reset < 1e11:
+        return False
+    return reset - (time.time() if now is None else now) > _LONG_RATE_LIMIT_SECONDS
+
+
+def _relayed_media_type(content_type: Optional[str], parsed: bool) -> str:
+    """JSON only for a body that is JSON; otherwise the provider's own label, never JSON (F3)."""
+    if parsed:
+        return "application/json"
+    if content_type and "json" not in content_type.lower():
+        return content_type
+    return "text/plain; charset=utf-8"
+
+
+def _parses_as_json(content: bytes) -> bool:
+    try:
+        json.loads(content)
+    except (ValueError, RecursionError):  # too deeply nested: unreadable here
+        return False
+    return True
+
+
+def _json_bytes(value: Any) -> Optional[bytes]:
+    """``json.dumps`` of a provider's object, or ``None`` when it is too deeply nested."""
+    try:
+        return json.dumps(value).encode()
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _error_status(error: dict) -> int:
+    """The HTTP status a provider's in-body error names (its ``code``), else 502."""
+    code = error.get("code")
+    if isinstance(code, int) and not isinstance(code, bool) and 400 <= code <= 599:
+        return code
+    return 502
+
+
+def _relay_upstream_failure(
+    status: int, headers: httpx.Headers, content: bytes, parsed: bool
+) -> tuple[int, bytes, str, Optional[int]]:
+    """``(status, body, media type, Retry-After)`` the agent receives for a provider failure.
+
+    The Retry-After is the provider's for any relayed status (the streaming path passes
+    it on whatever the status, the non-streaming path for a 429 only, as before)."""
+    retry_after = _retry_after_seconds(headers, content)
+    rewrite = _PROVIDER_FAILURES.get(status)
+    if rewrite is not None and (status != 429 or (retry_after is None and _rate_limit_resets_late(headers))):
+        relayed_status, code, message = rewrite
+        body = {"error": {"message": message, "type": "upstream_error", "code": code, "upstream_status": status}}
+        return relayed_status, json.dumps(body).encode(), "application/json", None
+    return status, content, _relayed_media_type(headers.get("content-type"), parsed), retry_after
 
 
 async def run_inference(
@@ -668,13 +794,18 @@ async def run_inference(
         # error body through StreamingResponse would otherwise default to 200.
         if upstream_stream.status_code >= 400:
             error_body = await upstream_stream.aread()
-            retry_after = _retry_after_seconds(upstream_stream.headers, error_body)
             await upstream_stream.aclose()
             if owns_stream_client:
                 await stream_client.aclose()
             if meter is not None:
                 # The provider refused before generating: nothing was billed.
                 await meter.resolve_upstream_error(upstream_stream.status_code)
+            relayed_status, relayed_body, relayed_type, retry_after = _relay_upstream_failure(
+                upstream_stream.status_code,
+                upstream_stream.headers,
+                error_body,
+                _parses_as_json(error_body),
+            )
             latency_ms = int((time.monotonic() - t0) * 1000)
             record = _build_record(None, None, None, None, None, latency_ms, upstream_stream.status_code)
             _log_record(record)
@@ -684,10 +815,10 @@ async def run_inference(
             if retry_after is not None:
                 response_headers["Retry-After"] = str(retry_after)
             return Response(
-                content=error_body,
-                status_code=upstream_stream.status_code,
+                content=relayed_body,
+                status_code=relayed_status,
                 headers=response_headers,
-                media_type=upstream_stream.headers.get("content-type", "application/json"),
+                media_type=relayed_type,
             )
 
         stream_timed_out: list[bool] = [False]
@@ -811,10 +942,26 @@ async def run_inference(
         )
 
     resp_json = None
+    parsed = False
     try:
         resp_json = upstream_resp.json()
+        parsed = True
     except Exception as e:  # noqa: BLE001 - an unparseable body is handled below
         logging.warning(f"[Agent/inference] could not parse upstream response — {e}")
+
+    # A 2xx body carrying the provider's explicit error (OpenRouter answers 200
+    # once a provider accepted the request) is a failed call and reaches the agent
+    # as an error, never with its partial output (a runtime would take it for the
+    # final answer, and a cut-off tool call for one to run). The meter decides the
+    # charge: free only when the provider generated nothing (``failed_without_output``),
+    # then answered with the status its error names; otherwise charged (usage settled,
+    # or the hold forfeited) and answered with 424, which nobody repeats.
+    body_error = explicit_error(resp_json) if upstream_resp.status_code < 400 else None
+    if body_error is not None:
+        logging.warning(
+            f"[Agent/inference] upstream {upstream_resp.status_code} carried an error "
+            f"request_id={request_id}: {(_json_bytes(body_error) or b'(too deeply nested)')[:500]!r}"
+        )
 
     if meter is not None:
         if upstream_resp.status_code >= 400:
@@ -850,16 +997,39 @@ async def run_inference(
         write_model_call_event(app, task_uuid, record, latency_ms, span, extra)
 
     response_headers = {}
-    if upstream_resp.status_code == 429:
-        retry_after = _retry_after_seconds(upstream_resp.headers, upstream_resp.content)
-        if retry_after is not None:
+    if upstream_resp.status_code >= 400 or body_error is not None:
+        if body_error is not None and not failed_without_output(resp_json):
+            relayed_status = _CHARGED_FAILURE_STATUS
+            relayed_body = json.dumps({"error": {
+                **_CHARGED_FAILURE, "upstream_status": upstream_resp.status_code,
+            }}).encode()
+            relayed_type, retry_after = "application/json", None
+        else:
+            if body_error is not None:
+                body = _json_bytes({"error": body_error})
+                failure = (_error_status(body_error), body or upstream_resp.content, body is not None)
+            else:
+                failure = (upstream_resp.status_code, upstream_resp.content, parsed)
+            relayed_status, relayed_body, relayed_type, retry_after = _relay_upstream_failure(
+                failure[0], upstream_resp.headers, failure[1], failure[2]
+            )
+        if retry_after is not None and relayed_status == 429:
             response_headers["Retry-After"] = str(retry_after)
+        if meter is not None:
+            response_headers.update(meter.response_headers())
+        return Response(
+            content=relayed_body,
+            status_code=relayed_status,
+            headers=response_headers,
+            media_type=relayed_type,
+        )
     if meter is not None:
         response_headers.update(meter.response_headers())
 
     content = upstream_resp.content
     status_code = upstream_resp.status_code
-    if response_tool_allowlist is not None and status_code < 400:
+    media_type = _relayed_media_type(upstream_resp.headers.get("content-type"), parsed)
+    if response_tool_allowlist is not None:
         if not isinstance(resp_json, dict):
             # A body nothing here can read could carry a call nothing here can
             # judge: an enforced selection fails closed.
@@ -871,6 +1041,7 @@ async def run_inference(
                 "type": "upstream_unreadable", "code": 502,
             }}).encode()
             status_code = 502
+            media_type = "application/json"
         else:
             withheld = filter_chat_completion_body(resp_json, response_tool_allowlist)
             if withheld:
@@ -881,7 +1052,7 @@ async def run_inference(
         content=content,
         status_code=status_code,
         headers=response_headers,
-        media_type="application/json",
+        media_type=media_type,
     )
 
 

@@ -37,7 +37,14 @@ Event semantics (verified against the producers on 2026-09-24):
 * Turn and permission ids are JSON-RPC request ids that restart with every proxy
   process, so they are keyed by (research session, emitter, id).
 * ``ide.document.changed`` is one IDE document change; its ``payload.count`` is
-  the number of inserted characters, so edits are counted per event.
+  the number of inserted characters, so edits are counted per event. Only
+  events from the IDE collector (source ``ide``) count. ``ide_edits`` and
+  ``ide_edits_per_session_hour`` are the participant's own edits;
+  ``ide_edits_by_actor`` breaks every IDE edit down by who made it
+  (:mod:`research.analysis.ide_actor`). An edit without a valid mark (an older
+  plugin) is ``unmarked``; when any edit of a participant, a day or the study
+  is unmarked, ``ide_edits`` and the rate are ``None`` (not attributable: the
+  unmarked ones may be the participant's own, so a count would be too low).
 * ``ide.file.saved`` with source ``acp`` is an agent ``fs/write_text_file``.
 
 A value that cannot be computed is ``None`` (JSON ``null``), never ``0``.
@@ -53,6 +60,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from research.analysis.ide_actor import (
+    EDIT_BUCKETS,
+    UNMARKED,
+    actor_breakdown,
+    actor_bucket,
+    participant_edits,
+)
 from research.telemetry.chat_lifecycle import (
     CANCEL_METHOD,
     CHAT_END_METHODS,
@@ -1058,8 +1072,13 @@ class ParticipantAnalysis:
     session_seconds: float
     session_seconds_by_session: dict[str, float]
     session_seconds_by_day: dict[date, float]
-    ide_edits: int
-    ide_edits_by_day: dict[date, int]
+    #: The participant's own IDE document changes; ``None`` when not
+    #: attributable (an edit is unmarked). See the module notes.
+    ide_edits: Optional[int]
+    ide_edits_by_day: dict[date, Optional[int]]
+    #: Every IDE document change per actor bucket, in total and per day.
+    ide_edits_by_actor: dict[str, int]
+    ide_edits_by_actor_by_day: dict[date, dict[str, int]]
     events_by_day: dict[date, int]
     event_count: int
     first_event_at: Optional[datetime]
@@ -1142,7 +1161,7 @@ class ParticipantAnalysis:
             "errors_per_prompt": _r3(_ratio(len(self.errors), prompts)),
             "agent_writes_per_prompt": _r3(_ratio(self.agent_file_writes, prompts)),
             "seconds_to_first_agent_edit": _r3(median(self.first_edit_seconds)),
-            "ide_edits_per_session_hour": _r3(_ratio(self.ide_edits, session_hours)),
+            "ide_edits_per_session_hour": _r3(_ratio(self.ide_edits, session_hours)),  # None: not attributable
             "plan_completion_rate": _r3(_mean(plan_rates)),
             # Null, not 0, where the agent never offered "Revise…" (other arms).
             "revision_rate": (
@@ -1372,7 +1391,7 @@ def analyze_participant(
 
     # Presence, first/last event and IDE edits.
     events_by_day: dict[date, int] = defaultdict(int)
-    ide_by_day: dict[date, int] = defaultdict(int)
+    ide_by_actor_by_day: dict[date, Counter] = defaultdict(Counter)
     first_event_at: Optional[datetime] = None
     last_event_at: Optional[datetime] = None
     if daily is not None:
@@ -1380,8 +1399,10 @@ def analyze_participant(
             if not _day_in_window(bucket.day, window):
                 continue
             events_by_day[bucket.day] += bucket.events
-            if bucket.ide_edits:
-                ide_by_day[bucket.day] += bucket.ide_edits
+            for kind, count in bucket.ide_edits_by_actor.items():
+                if count:
+                    key = kind if kind in EDIT_BUCKETS else UNMARKED
+                    ide_by_actor_by_day[bucket.day][key] += count
             if bucket.first_at is not None and (
                 first_event_at is None or bucket.first_at < first_event_at
             ):
@@ -1394,8 +1415,8 @@ def analyze_participant(
         for row in rows:
             day = _utc_day(row.occurred_at)
             events_by_day[day] += 1
-            if row.event_type == DOCUMENT_CHANGED_EVENT:
-                ide_by_day[day] += 1
+            if row.event_type == DOCUMENT_CHANGED_EVENT and row.source == IDE_SOURCE:
+                ide_by_actor_by_day[day][actor_bucket(row.actor_kind)] += 1
         if rows:
             first_event_at = rows[0].occurred_at
             last_event_at = rows[-1].occurred_at
@@ -1440,8 +1461,12 @@ def analyze_participant(
         session_seconds=sum((end - start).total_seconds() for start, end in merged),
         session_seconds_by_session=seconds_by_session,
         session_seconds_by_day=dict(seconds_by_day),
-        ide_edits=sum(ide_by_day.values()),
-        ide_edits_by_day=dict(ide_by_day),
+        ide_edits=participant_edits(sum(ide_by_actor_by_day.values(), Counter())),
+        ide_edits_by_day={day: participant_edits(counts) for day, counts in ide_by_actor_by_day.items()},
+        ide_edits_by_actor=actor_breakdown(sum(ide_by_actor_by_day.values(), Counter())),
+        ide_edits_by_actor_by_day={
+            day: actor_breakdown(counts) for day, counts in ide_by_actor_by_day.items()
+        },
         events_by_day=dict(events_by_day),
         event_count=sum(events_by_day.values()),
         first_event_at=first_event_at,
@@ -1826,6 +1851,7 @@ def participant_header(
             "errors": len(analysis.errors),
             "agent_file_writes": analysis.agent_file_writes,
             "ide_edits": analysis.ide_edits,
+            "ide_edits_by_actor": analysis.ide_edits_by_actor,
             "usage_tokens": analysis.usage_tokens,
             "active_days": analysis.active_days,
             "first_event_at": iso(analysis.first_event_at),
@@ -2025,7 +2051,7 @@ def build_participant_detail(
         | set(prompts_by_day)
         | set(tools_by_day)
         | set(errors_by_day)
-        | {day for day, count in analysis.ide_edits_by_day.items() if count}
+        | {day for day, counts in analysis.ide_edits_by_actor_by_day.items() if any(counts.values())}
     )
     daily_rows = [
         {
@@ -2034,6 +2060,7 @@ def build_participant_detail(
             "tool_calls": tools_by_day.get(day, 0),
             "errors": errors_by_day.get(day, 0),
             "ide_edits": analysis.ide_edits_by_day.get(day, 0),
+            "ide_edits_by_actor": analysis.ide_edits_by_actor_by_day.get(day, actor_breakdown()),
             "session_seconds": _r1(analysis.session_seconds_by_day.get(day, 0.0)),
         }
         for day in sorted(days)
@@ -2293,7 +2320,7 @@ def build_study_summary(
     permission_requests_total = 0
     errors_total = 0
     agent_file_writes_total = 0
-    ide_edits_total = 0
+    ide_edits_by_actor_total: Counter = Counter()
 
     study_tool_kind_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     tool_groups: dict[tuple[Optional[str], Optional[str]], dict[str, Any]] = {}
@@ -2326,7 +2353,7 @@ def build_study_summary(
         nonlocal prompts_total_count, prompts_with_turn_id_count
         nonlocal tool_calls_total, tool_failures_total, calls_with_tool_kind_count
         nonlocal cancellations_total, permission_requests_total, errors_total
-        nonlocal agent_file_writes_total, ide_edits_total
+        nonlocal agent_file_writes_total
         if enrollment_id not in enrollment_ids_in_frame:
             return
         analysis = analyze_participant(
@@ -2351,7 +2378,7 @@ def build_study_summary(
         permission_requests_total += len(analysis.permission_requests)
         errors_total += len(analysis.errors)
         agent_file_writes_total += analysis.agent_file_writes
-        ide_edits_total += analysis.ide_edits
+        ide_edits_by_actor_total.update(analysis.ide_edits_by_actor)
 
         for turn in analysis.turns:
             if turn.completed:
@@ -2493,7 +2520,8 @@ def build_study_summary(
         "permission_cancelled": decisions.get("cancelled", 0),
         "errors": errors_total,
         "agent_file_writes": agent_file_writes_total,
-        "ide_edits": ide_edits_total,
+        "ide_edits": participant_edits(ide_edits_by_actor_total),
+        "ide_edits_by_actor": actor_breakdown(ide_edits_by_actor_total),
         "usage_tokens": usage_total,
         "usage_coverage": _r3(usage_coverage),
     }

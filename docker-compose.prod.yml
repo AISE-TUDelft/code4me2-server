@@ -185,6 +185,7 @@ services:
     environment:
       <<: *backend-environment
       CODE4ME_WEB_WORKERS: ${CODE4ME_WEB_WORKERS:-2}
+      CODE4ME_BUILD_SHA: ${CODE4ME_BUILD_SHA:-}  # the deployed commit (40 hex): /api/health and the provider probe
     command: ["/bin/bash", "-c", "source activate myenv && python /app/src/main.py"]
     expose:
       - "8008"
