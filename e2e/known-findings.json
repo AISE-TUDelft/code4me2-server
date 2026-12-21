@@ -1,4 +1,12 @@
 {
   "schema": 1,
-  "decisions": []
+  "decisions": [
+    {
+      "id": "relay.failed_200_hold_kept",
+      "decision": "accepted",
+      "by": "Orhan Yildirim",
+      "date": "2026-12-21",
+      "reason": "Accepted per study-hardening issue 20 decision: on an unreadable HTTP 200 whose cost the relay cannot tell, the provider may have billed and no cheaper safe bound exists."
+    }
+  ]
 }

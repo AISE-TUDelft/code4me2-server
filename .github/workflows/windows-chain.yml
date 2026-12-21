@@ -512,7 +512,7 @@ jobs:
         if: ${{ env.CHAIN_SAC == 'true' }}
         continue-on-error: true
         shell: cmd
-        run: python code4me2-server\e2e\chain\controls.py negative --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-confirm" --out "%CHAIN_REPORT%\sac\confirm-negative.json" --expect blocked
+        run: python code4me2-server\e2e\chain\controls.py negative --rounds 4 --interval 15 --runtime-root "%CHAIN_RUNTIME_ROOT%" --negative-exe-dir "%CHAIN_INPUTS%\negative" --work "%CHAIN_WORK%\sac-confirm" --out "%CHAIN_REPORT%\sac\confirm-negative.json" --expect blocked
       - name: "SAC: never-imported shipped natives (informational)"
         id: sac-unused
         if: ${{ env.CHAIN_SAC == 'true' }}
