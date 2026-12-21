@@ -37,7 +37,10 @@ STEP_ORDER = [
     "plugin_join",
     "bootstrap",
     "acp_prepare",
+    "provider_probe",
     "send_message",
+    "relay_tool_loop",
+    "relay_provider_errors",
     "telemetry",
     "verify",
     "revoke",
@@ -57,7 +60,10 @@ STEP_DESCRIPTIONS = {
     "plugin_join": "participant resolves the website join code and accepts consent",
     "bootstrap": "participant fetches and independently verifies the signed manifest",
     "acp_prepare": "participant acquires session/project, mints an ACP grant, exchanges it",
+    "provider_probe": "the production probe in the backend container: no model call without permission, healthy, then its model delisted",
     "send_message": "agent creates a managed run and relays one inference turn",
+    "relay_tool_loop": "the relay carries a scripted tool loop (parallel calls included) and meters each turn",
+    "relay_provider_errors": "what the relay answers and charges for every provider error body and a dead provider",
     "telemetry": "agent uploads a canonical telemetry batch",
     "verify": "admin reads the batch receipt and the stored event row",
     "revoke": "researcher revokes the enrollment; bootstrap access is refused",
@@ -145,7 +151,10 @@ class Ctx:
     def ensure_stub(self) -> int:
         if self.stub is None:
             planned = int(self.state.get("stub_port") or self.scenario.stack.stub_port)
-            self.stub = StubProvider(token=self.state.get("stub_token"))
+            # The receipts say whether the relay sent the connection's secret;
+            # the double never refuses on it.
+            self.stub = StubProvider(token=self.state.get("stub_token"),
+                                     expected_bearer=self.scenario.stack.stub_secret_value)
             port = self.stub.start(planned, host=self.scenario.stack.stub_host)
             self.state["stub_port"] = port
             self.state["stub_token"] = self.stub.token
@@ -933,6 +942,18 @@ def step_acp_prepare(ctx: Ctx) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 13b. provider_probe (probe_steps.py)
+# ---------------------------------------------------------------------------
+
+
+def step_provider_probe(ctx: Ctx) -> Dict[str, Any]:
+    """Run the production probe against the model double, healthy and delisted (issue 07, P5)."""
+    from .probe_steps import provider_probe
+
+    return provider_probe(ctx)
+
+
+# ---------------------------------------------------------------------------
 # 14. send_message
 # ---------------------------------------------------------------------------
 
@@ -1034,7 +1055,26 @@ def step_send_message(ctx: Ctx) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 15. telemetry
+# 15–16. the relay under scripted tool loops and provider errors (relay_steps.py)
+# ---------------------------------------------------------------------------
+
+
+def step_relay_tool_loop(ctx: Ctx) -> Dict[str, Any]:
+    """Play the runtime through a scripted tool loop on the real relay (issue 04, B2)."""
+    from .relay_steps import relay_tool_loop
+
+    return relay_tool_loop(ctx)
+
+
+def step_relay_provider_errors(ctx: Ctx) -> Dict[str, Any]:
+    """Pin what the relay answers and charges for every provider error (issue 04, B3)."""
+    from .relay_steps import relay_provider_errors
+
+    return relay_provider_errors(ctx)
+
+
+# ---------------------------------------------------------------------------
+# 17. telemetry
 # ---------------------------------------------------------------------------
 
 
@@ -1116,7 +1156,7 @@ def step_telemetry(ctx: Ctx) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 16. verify
+# 18. verify
 # ---------------------------------------------------------------------------
 
 
@@ -1156,7 +1196,7 @@ def step_verify(ctx: Ctx) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 17. revoke
+# 19. revoke
 # ---------------------------------------------------------------------------
 
 
@@ -1194,7 +1234,10 @@ STEPS = {
     "plugin_join": step_plugin_join,
     "bootstrap": step_bootstrap,
     "acp_prepare": step_acp_prepare,
+    "provider_probe": step_provider_probe,
     "send_message": step_send_message,
+    "relay_tool_loop": step_relay_tool_loop,
+    "relay_provider_errors": step_relay_provider_errors,
     "telemetry": step_telemetry,
     "verify": step_verify,
     "revoke": step_revoke,

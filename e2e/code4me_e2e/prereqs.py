@@ -54,6 +54,8 @@ BLOCKED = "BLOCKED"
 #: the native build Python (PyInstaller + server runtime).
 LAYER_REQUIREMENTS: Dict[str, Tuple[str, ...]] = {
     "backend": ("docker", "backend_image", "stack_ports", "native_python"),
+    # Opt-in exactly-once fault scenarios: the backend workflow up to bootstrap.
+    "faults": ("docker", "backend_image", "stack_ports", "native_python"),
     "plugin": ("docker", "backend_image", "stack_ports", "native_python", "java"),
     "ui": ("docker", "backend_image", "stack_ports", "native_python", "java",
            "gui_session", "stale_ides"),

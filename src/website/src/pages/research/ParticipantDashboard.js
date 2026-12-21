@@ -10,6 +10,7 @@ import {
   formatNumber,
   formatPercent,
   humanize,
+  shortDay,
 } from "../../utils/format";
 import ChatTrace from "./ChatTrace";
 import {
@@ -101,13 +102,6 @@ const eventTone = (event) => {
   if (type.startsWith("agent.message")) return "primary";
   if (type.startsWith("ide")) return "neutral";
   return "neutral";
-};
-
-const shortDay = (date) => {
-  const parsed = new Date(`${date}T00:00:00Z`);
-  return Number.isNaN(parsed.getTime())
-    ? date
-    : parsed.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 };
 
 const eventDetail = (event) =>
@@ -279,7 +273,11 @@ const ParticipantDashboard = ({
               { key: "prompts", label: "Prompts", numeric: true },
               { key: "tool_calls", label: "Tool calls", numeric: true },
               { key: "errors", label: "Errors", numeric: true },
-              { key: "ide_edits", label: "Developer edits", numeric: true },
+              { key: "ide_edits", label: "Participant edits", numeric: true },
+              { key: "ide_edits_study_agent", label: "Study agent edits", numeric: true },
+              { key: "ide_edits_other_agent", label: "Other agent edits", numeric: true },
+              { key: "ide_edits_unknown", label: "Edits by unknown", numeric: true },
+              { key: "ide_edits_unmarked", label: "Unmarked edits", numeric: true },
               { key: "session", label: "Session time", numeric: true },
             ]}
             rows={daily.map((day) => ({
@@ -288,7 +286,14 @@ const ParticipantDashboard = ({
               prompts: formatNumber(day.prompts),
               tool_calls: formatNumber(day.tool_calls),
               errors: formatNumber(day.errors),
+              // A day with any unmarked IDE edit (an IDE plugin that does not mark
+              // them) has no participant count: shown as "—", never 0 or too low.
               ide_edits: formatNumber(day.ide_edits),
+              // Who made each IDE edit.
+              ide_edits_study_agent: formatNumber(day.ide_edits_by_actor?.study_agent),
+              ide_edits_other_agent: formatNumber(day.ide_edits_by_actor?.other_agent),
+              ide_edits_unknown: formatNumber(day.ide_edits_by_actor?.unknown),
+              ide_edits_unmarked: formatNumber(day.ide_edits_by_actor?.unmarked),
               session: formatDuration(day.session_seconds),
             }))}
           />

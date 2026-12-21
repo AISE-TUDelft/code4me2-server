@@ -618,16 +618,40 @@ def test_null_handling_for_missing_prompts_usage_and_session_time():
     }
 
     # IDE-only activity: one edit per document change (payload count ignored).
+    # Only the participant's own edits count; the rest is broken down by actor,
+    # and an unmarked event (stored before the plugin marked them) is "unknown".
     ide_only = m.analyze_participant(
         [
-            ev("ide.document.changed", 10, source="ide", emitter="ide"),
-            ev("ide.document.changed", 11, source="ide", emitter="ide"),
+            ev("ide.document.changed", 10, source="ide", emitter="ide", actor_kind="participant"),
+            ev("ide.document.changed", 11, source="ide", emitter="ide", actor_kind="participant"),
+            ev("ide.document.changed", 12, source="ide", emitter="ide", actor_kind="study_agent"),
+            ev("ide.document.changed", 13, source="ide", emitter="ide"),
+            ev("ide.document.changed", 14, source="ide", emitter="ide", actor_kind="the participant"),
+            # Not the IDE collector: never an IDE edit.
+            ev("ide.document.changed", 15, source="acp", actor_kind="participant"),
         ],
         [session_row(opened=0, closed=1800)],
     )
     metrics = ide_only.metrics()
-    assert ide_only.ide_edits == 2
-    assert metrics["ide_edits_per_session_hour"] == 4.0
+    # The unmarked and the invalid mark both count as "unmarked" (they read as unknown);
+    # with any unmarked edit the participant's own count is not attributable (review M3).
+    assert ide_only.ide_edits is None
+    assert ide_only.ide_edits_by_actor == {
+        "participant": 2, "study_agent": 1, "other_agent": 0, "unknown": 0, "unmarked": 2,
+    }
+    assert metrics["ide_edits_per_session_hour"] is None
+    # Every edit marked: the participant's own edits per session hour.
+    marked = m.analyze_participant(
+        [
+            ev("ide.document.changed", 10, source="ide", emitter="ide", actor_kind="participant"),
+            ev("ide.document.changed", 11, source="ide", emitter="ide", actor_kind="participant"),
+            ev("ide.document.changed", 12, source="ide", emitter="ide", actor_kind="study_agent"),
+            ev("ide.document.changed", 15, source="acp", actor_kind="participant"),
+        ],
+        [session_row(opened=0, closed=1800)],
+    )
+    assert marked.ide_edits == 2
+    assert marked.metrics()["ide_edits_per_session_hour"] == 4.0
     assert metrics["prompts_per_session_hour"] == 0.0
     assert metrics["tokens_per_prompt"] is None
     assert metrics["errors_per_prompt"] is None
@@ -639,14 +663,95 @@ def test_null_handling_for_missing_prompts_usage_and_session_time():
     assert no_usage.metrics()["errors_per_prompt"] == 0.0
 
 
+def _ide_edit(seconds, kind=None, enrollment="e1"):
+    fields = {} if kind is None else {"actor_kind": kind}
+    return ev("ide.document.changed", seconds, source="ide", emitter="ide", enrollment=enrollment, **fields)
+
+
+def test_ide_edits_are_not_attributable_when_none_is_marked():
+    session = [session_row(opened=0, closed=3600)]
+    # All unmarked (an older plugin): not attributable, never 0.
+    unmarked = m.analyze_participant([_ide_edit(10), _ide_edit(20)], session)
+    assert unmarked.ide_edits is None
+    assert unmarked.metrics()["ide_edits_per_session_hour"] is None
+    assert unmarked.ide_edits_by_day == {date(2026, 9, 20): None}
+    assert unmarked.ide_edits_by_actor["unmarked"] == 2
+
+    # Mixed (review M3): the unmarked edits may be the participant's own, so a count of
+    # the marked ones would be too low over the whole session time: not attributable.
+    mixed = m.analyze_participant([_ide_edit(10), _ide_edit(20, "participant"), _ide_edit(30, "unknown")], session)
+    assert mixed.ide_edits is None
+    assert mixed.metrics()["ide_edits_per_session_hour"] is None
+    assert mixed.ide_edits_by_actor == {
+        "participant": 1, "study_agent": 0, "other_agent": 0, "unknown": 1, "unmarked": 1,
+    }
+
+    # A plugin upgraded mid-study: the day before is unmarked, the day after fully marked.
+    upgraded = m.analyze_participant(
+        [_ide_edit(10), _ide_edit(20), _ide_edit(86400 + 10, "participant"), _ide_edit(86400 + 20, "study_agent")],
+        [session_row(opened=0, closed=3600), session_row(opened=86400, closed=86400 + 3600)],
+    )
+    assert upgraded.ide_edits_by_day == {date(2026, 9, 20): None, date(2026, 9, 21): 1}
+    assert upgraded.ide_edits is None
+    assert upgraded.metrics()["ide_edits_per_session_hour"] is None
+    # ...and a window that starts on the upgrade day shows the rate again.
+    after = m.analyze_participant(
+        [_ide_edit(10), _ide_edit(20), _ide_edit(86400 + 10, "participant"), _ide_edit(86400 + 20, "study_agent")],
+        [session_row(opened=0, closed=3600), session_row(opened=86400, closed=86400 + 3600)],
+        window=DateWindow(start=date(2026, 9, 21)),
+    )
+    assert after.ide_edits == 1
+    assert after.metrics()["ide_edits_per_session_hour"] == 1.0
+
+    # All marked, none the participant's: a real zero.
+    agents = m.analyze_participant([_ide_edit(10, "study_agent"), _ide_edit(20, "unknown")], session)
+    assert agents.ide_edits == 0
+    assert agents.metrics()["ide_edits_per_session_hour"] == 0.0
+
+    # No IDE edits at all: zero as well.
+    assert m.analyze_participant([prompt(5, "1")], session).ide_edits == 0
+
+    # The same rule from the per-day aggregates the database supplies.
+    daily = [DailyEventCount("e1", date(2026, 9, 20), events=2, ide_edits_by_actor={"unmarked": 2})]
+    assert m.analyze_participant([], session, daily).ide_edits is None
+
+
+def test_study_totals_are_not_attributable_when_any_edit_is_unmarked():
+    unmarked = _events() + [_ide_edit(30), _ide_edit(31, enrollment="e2")]
+    body = m.build_study_summary(_frame(), unmarked, [], study_id="study", now=at(3600))
+    assert body["totals"]["ide_edits"] is None
+    assert body["totals"]["ide_edits_by_actor"]["unmarked"] == 2
+
+    mixed = _events() + [_ide_edit(30), _ide_edit(31, "participant", enrollment="e2")]
+    body = m.build_study_summary(_frame(), mixed, [], study_id="study", now=at(3600))
+    assert body["totals"]["ide_edits"] is None  # review M3: one participant's edits are unmarked
+    assert body["totals"]["ide_edits_by_actor"]["participant"] == 1
+    rows = {row["participant_code"]: row for row in m.build_participants(_frame(), mixed, [], study_id="study", now=at(3600))["participants"]}
+    assert rows["P-1"]["activity"]["ide_edits"] is None  # its only edit is unmarked
+    assert rows["P-2"]["activity"]["ide_edits"] == 1  # all of P-2's edits are marked
+
+    marked = _events() + [_ide_edit(30, "study_agent"), _ide_edit(31, "participant", enrollment="e2")]
+    body = m.build_study_summary(_frame(), marked, [], study_id="study", now=at(3600))
+    assert body["totals"]["ide_edits"] == 1
+
+
 def test_daily_aggregates_supply_presence_edits_and_first_last_event():
     daily = [
-        DailyEventCount("e1", date(2026, 9, 20), events=5, ide_edits=3, first_at=at(0), last_at=at(50)),
-        DailyEventCount("e1", date(2026, 9, 22), events=1, ide_edits=0, first_at=at(172800), last_at=at(172800)),
+        DailyEventCount(
+            "e1", date(2026, 9, 20), events=5, ide_edits=3,
+            ide_edits_by_actor={"participant": 3, "unknown": 1}, first_at=at(0), last_at=at(50),
+        ),
+        DailyEventCount(
+            "e1", date(2026, 9, 22), events=1, ide_edits=0,
+            ide_edits_by_actor={"study_agent": 1}, first_at=at(172800), last_at=at(172800),
+        ),
     ]
     analysis = m.analyze_participant([prompt(0, "1")], [], daily)
     assert analysis.event_count == 6
     assert analysis.ide_edits == 3
+    assert analysis.ide_edits_by_actor == {
+        "participant": 3, "study_agent": 1, "other_agent": 0, "unknown": 1, "unmarked": 0,
+    }
     assert analysis.first_event_at == at(0)
     assert analysis.last_event_at == at(172800)
     windowed = m.analyze_participant(
@@ -655,6 +760,9 @@ def test_daily_aggregates_supply_presence_edits_and_first_last_event():
     assert windowed.event_count == 1
     assert windowed.prompts == []
     assert windowed.ide_edits == 0
+    assert windowed.ide_edits_by_actor == {
+        "participant": 0, "study_agent": 1, "other_agent": 0, "unknown": 0, "unmarked": 0,
+    }
 
 
 # -- context cap (addendum) --------------------------------------------------------------------------
@@ -829,6 +937,7 @@ def test_detail_builder_timeline_enriches_tool_names_and_skips_noise():
             "tool_calls": 1,
             "errors": 0,
             "ide_edits": 0,
+            "ide_edits_by_actor": {"participant": 0, "study_agent": 0, "other_agent": 0, "unknown": 0, "unmarked": 0},
             "session_seconds": 3600.0,
         }
     ]

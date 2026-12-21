@@ -22,6 +22,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import AsyncGenerator, Dict, Optional
 
 from dotenv import load_dotenv
@@ -125,6 +126,21 @@ def _parse_trusted_proxies(raw: Optional[str]) -> tuple[bool, frozenset[str]]:
     return False, entries
 
 
+@lru_cache(maxsize=32)
+def _compiled_trusted_networks(
+    trusted: frozenset[str],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks = []
+    for entry in trusted:
+        if "/" not in entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+    return tuple(networks)
+
+
 def _is_trusted_proxy(peer: Optional[str], trust_all: bool, trusted: frozenset[str]) -> bool:
     if trust_all:
         return True
@@ -132,19 +148,14 @@ def _is_trusted_proxy(peer: Optional[str], trust_all: bool, trusted: frozenset[s
         return False
     if peer in trusted:
         return True
+    networks = _compiled_trusted_networks(trusted)
+    if not networks:
+        return False
     try:
         address = ipaddress.ip_address(peer)
     except ValueError:
         return False
-    for entry in trusted:
-        if "/" not in entry:
-            continue
-        try:
-            if address in ipaddress.ip_network(entry, strict=False):
-                return True
-        except ValueError:
-            continue
-    return False
+    return any(address in network for network in networks)
 
 
 def resolve_client_address(
@@ -183,39 +194,19 @@ def resolve_client_address(
     return hops[0]
 
 
-class SimpleRateLimiter(BaseHTTPMiddleware):
-    """
-    Simple rate limiting middleware for FastAPI.
-
-    Implements per-IP, per-endpoint rate limiting with configurable limits.
-    Request counts are reset every hour automatically.
-
-    Attributes:
-        request_counts: Dictionary tracking request counts per IP-endpoint combination
-        locks: Threading locks for thread-safe request counting
-    """
+class SimpleRateLimiter:
+    """Pure ASGI per-IP, per-endpoint rate limiting middleware."""
 
     def __init__(
         self,
-        app: FastAPI,
+        app,
         *,
         trusted_proxies: Optional[str] = None,
         start_reset_thread: bool = True,
     ) -> None:
-        """
-        Initialize the rate limiter middleware.
-
-        Args:
-            app: The FastAPI application instance
-            trusted_proxies: ``FORWARDED_ALLOW_IPS`` value; defaults to the
-                environment variable (uvicorn reads the same one) or loopback.
-            start_reset_thread: tests pass ``False`` to keep the limiter inert.
-        """
-        super().__init__(app)
+        self.app = app
         self.request_counts: Dict[str, int] = {}
         self.locks: Dict[str, threading.Lock] = {}
-        # Guards the two maps above as a whole (creation of per-key locks and
-        # the hourly reset). Per-key locks only serialize one client's counter.
         self._registry_lock = threading.Lock()
         raw = trusted_proxies if trusted_proxies is not None else os.environ.get("FORWARDED_ALLOW_IPS")
         self._trust_all_proxies, self._trusted_proxies = _parse_trusted_proxies(raw)
@@ -223,7 +214,6 @@ class SimpleRateLimiter(BaseHTTPMiddleware):
             self._start_reset_thread()
 
     def _start_reset_thread(self) -> None:
-        """Start the background thread that resets request counts periodically."""
         reset_thread = threading.Thread(
             target=self._reset_counts_periodically,
             daemon=True,
@@ -233,13 +223,8 @@ class SimpleRateLimiter(BaseHTTPMiddleware):
         logging.info("Rate limiter reset thread started")
 
     def _reset_counts_periodically(self) -> None:
-        """
-        Background thread function that resets request counts every hour.
-
-        Runs indefinitely, clearing all request counts every 3600 seconds (1 hour).
-        """
         while True:
-            time.sleep(3600)  # Wait for 1 hour
+            time.sleep(3600)
             self.reset_counts()
 
     def reset_counts(self) -> None:
@@ -247,26 +232,10 @@ class SimpleRateLimiter(BaseHTTPMiddleware):
         with self._registry_lock:
             count_before = len(self.request_counts)
             self.request_counts.clear()
-            # Prune the per-key lock map with the counters: it must not grow
-            # one lock per ip:path for the lifetime of the process.
             self.locks.clear()
         logging.info(f"Reset {count_before} rate limit counters")
 
     def _get_rate_limit(self, endpoint: str) -> int:
-        """
-        Get the rate limit for a specific endpoint.
-
-        Metered inference paths get a higher floor unless configured
-        explicitly: an agent loop makes hundreds of model calls per hour and a
-        lab behind one NAT shares the per-IP counter, while those paths are
-        already protected by authentication and per-enrollment budgets.
-
-        Args:
-            endpoint: The API endpoint path
-
-        Returns:
-            The maximum number of requests allowed per hour for this endpoint
-        """
         configured = config.max_request_rate_per_hour_config.get(endpoint)
         if configured is not None:
             return configured
@@ -289,68 +258,59 @@ class SimpleRateLimiter(BaseHTTPMiddleware):
         )
 
     def _get_client_key(self, request: Request) -> str:
-        """
-        Generate a unique key for tracking client requests.
-
-        Args:
-            request: The incoming HTTP request
-
-        Returns:
-            A unique string combining client IP and endpoint path
-        """
         ip = self.client_address(request)
         endpoint = request.url.path
         return f"{ip}:{endpoint}"
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        """
-        Process incoming requests and apply rate limiting.
+    def _client_ip_from_scope(self, scope: dict) -> str:
+        client = scope.get("client")
+        peer = client[0] if client else None
+        forwarded_for: Optional[str] = None
+        if self._trust_all_proxies or self._trusted_proxies:
+            for name, value in scope.get("headers") or ():
+                if name == b"x-forwarded-for":
+                    forwarded_for = value.decode("latin-1")
+                    break
+        return resolve_client_address(
+            peer,
+            forwarded_for,
+            trust_all=self._trust_all_proxies,
+            trusted=self._trusted_proxies,
+        )
 
-        Args:
-            request: The incoming HTTP request
-            call_next: The next middleware or route handler
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
 
-        Returns:
-            HTTP response, either rate limit error or normal response
-        """
-        client_key = self._get_client_key(request)
-        endpoint = request.url.path
+        endpoint = scope.get("path", "")
+        ip = self._client_ip_from_scope(scope)
+        client_key = f"{ip}:{endpoint}"
+        rate_limit = self._get_rate_limit(endpoint)
 
-        # Ensure thread-safe access to request counts
         with self._registry_lock:
-            key_lock = self.locks.setdefault(client_key, threading.Lock())
-
-        with key_lock:
             current_count = self.request_counts.get(client_key, 0)
-            rate_limit = self._get_rate_limit(endpoint)
-            # Never log request cookies or bodies: they carry auth cookies,
-            # session capabilities and canonical telemetry content. DEBUG: a
-            # line per request would otherwise fill the disk over a study.
+            if current_count >= rate_limit:
+                exceeded = True
+            else:
+                self.request_counts[client_key] = current_count + 1
+                exceeded = False
+
+        if logging.getLogger().isEnabledFor(logging.DEBUG):
             logging.debug(
-                f"Request sent to {endpoint} from {client_key.rsplit(':', 1)[0]}. "
+                f"Request sent to {endpoint} from {ip}. "
                 f"Rate limit: {current_count}/{rate_limit}"
             )
-            if current_count >= rate_limit:
-                logging.warning(
-                    f"Rate limit exceeded for {client_key} "
-                    f"({current_count}/{rate_limit})"
-                )
-                return JsonResponseWithStatus(
-                    status_code=429, content=TooManyRequests()
-                )
+        if exceeded:
+            logging.warning(
+                f"Rate limit exceeded for {client_key} "
+                f"({current_count}/{rate_limit})"
+            )
+            response = JsonResponseWithStatus(status_code=429, content=TooManyRequests())
+            await response(scope, receive, send)
+            return
 
-            self.request_counts[client_key] = current_count + 1
-
-        return await call_next(request)
-
-
-class TimingMiddleware(BaseHTTPMiddleware):
-    async def dispatch(self, request, call_next):
-        start = time.perf_counter()
-        response = await call_next(request)
-        duration = (time.perf_counter() - start) * 1000
-        logging.info(f"Full server-side request time: {duration:.2f}ms")
-        return response
+        await self.app(scope, receive, send)
 
 
 def create_app() -> FastAPI:
@@ -382,7 +342,6 @@ def create_app() -> FastAPI:
     # Configure CORS middleware
     # IMPORTANT: When allow_credentials=True, Access-Control-Allow-Origin cannot be '*'.
     # Read allowed origins from env CORS_ALLOWED_ORIGINS (comma-separated). Fallback to common origins.
-    import os
     raw_origins = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
     if raw_origins:
         allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
@@ -393,9 +352,7 @@ def create_app() -> FastAPI:
             "https://code4me.me",
             "https://www.code4me.me",
             "https://app.code4me.me",
-            "https://code4me.me/*",
-            "https://api.code4me.me/*",
-            "https://app.code4me.me/*",
+            "https://api.code4me.me",
         ]
     app.add_middleware(
         CORSMiddleware,

@@ -37,7 +37,14 @@ Event semantics (verified against the producers on 2026-09-24):
 * Turn and permission ids are JSON-RPC request ids that restart with every proxy
   process, so they are keyed by (research session, emitter, id).
 * ``ide.document.changed`` is one IDE document change; its ``payload.count`` is
-  the number of inserted characters, so edits are counted per event.
+  the number of inserted characters, so edits are counted per event. Only
+  events from the IDE collector (source ``ide``) count. ``ide_edits`` and
+  ``ide_edits_per_session_hour`` are the participant's own edits;
+  ``ide_edits_by_actor`` breaks every IDE edit down by who made it
+  (:mod:`research.analysis.ide_actor`). An edit without a valid mark (an older
+  plugin) is ``unmarked``; when any edit of a participant, a day or the study
+  is unmarked, ``ide_edits`` and the rate are ``None`` (not attributable: the
+  unmarked ones may be the participant's own, so a count would be too low).
 * ``ide.file.saved`` with source ``acp`` is an agent ``fs/write_text_file``.
 
 A value that cannot be computed is ``None`` (JSON ``null``), never ``0``.
@@ -53,6 +60,13 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+from research.analysis.ide_actor import (
+    EDIT_BUCKETS,
+    UNMARKED,
+    actor_breakdown,
+    actor_bucket,
+    participant_edits,
+)
 from research.telemetry.chat_lifecycle import (
     CANCEL_METHOD,
     CHAT_END_METHODS,
@@ -264,19 +278,24 @@ def _r1(value: Optional[float]) -> Optional[float]:
     return _round(value, 1)
 
 
-def percentile(values: Iterable[float], q: float) -> Optional[float]:
-    """Linear-interpolation percentile (numpy's default); ``None`` when empty."""
-    data = sorted(float(value) for value in values)
-    if not data:
+def _percentile_sorted(data: Sequence[float], q: float) -> Optional[float]:
+    """Linear-interpolation percentile on an already-sorted sequence."""
+    n = len(data)
+    if not n:
         return None
-    if len(data) == 1:
+    if n == 1:
         return data[0]
-    position = (len(data) - 1) * q
+    position = (n - 1) * q
     lower = math.floor(position)
     upper = math.ceil(position)
     if lower == upper:
         return data[lower]
     return data[lower] + (data[upper] - data[lower]) * (position - lower)
+
+
+def percentile(values: Iterable[float], q: float) -> Optional[float]:
+    """Linear-interpolation percentile (numpy's default); ``None`` when empty."""
+    return _percentile_sorted(sorted(float(value) for value in values), q)
 
 
 def median(values: Iterable[float]) -> Optional[float]:
@@ -522,7 +541,7 @@ def session_opened_in_window(row: SessionRow, window: Optional[DateWindow]) -> b
 # -- turns and tool calls -------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)
 class ToolCall:
     """One distinct tool call assembled from its lifecycle events."""
 
@@ -572,7 +591,7 @@ class ToolCall:
         return None
 
 
-@dataclass
+@dataclass(slots=True)
 class Turn:
     """One prompt turn: ``agent.message.started`` to its prompt response."""
 
@@ -626,7 +645,12 @@ class Turn:
         return min(1.0, max(0.0, plan.plan_completed / plan.plan_size))
 
 
-def build_turns(prompts: Iterable[EventRow], completions: Iterable[EventRow]) -> list[Turn]:
+def build_turns(
+    prompts: Iterable[EventRow],
+    completions: Iterable[EventRow],
+    *,
+    _presorted: bool = False,
+) -> list[Turn]:
     """Pair prompts with their prompt responses.
 
     Pass 1 matches the same (research session, emitter, turn id). Pass 2 pairs a
@@ -635,8 +659,10 @@ def build_turns(prompts: Iterable[EventRow], completions: Iterable[EventRow]) ->
     prompt and never across two different known turn ids. A prompt without a
     completion stays an open (incomplete) turn.
     """
-    ordered_prompts = sorted(prompts, key=order_key)
-    ordered_completions = sorted(completions, key=order_key)
+    ordered_prompts = list(prompts) if _presorted else sorted(prompts, key=order_key)
+    ordered_completions = (
+        list(completions) if _presorted else sorted(completions, key=order_key)
+    )
     turns = [
         Turn(
             session_id=prompt.session_id,
@@ -649,18 +675,21 @@ def build_turns(prompts: Iterable[EventRow], completions: Iterable[EventRow]) ->
         for prompt in ordered_prompts
     ]
 
-    keyed: dict[tuple, list[EventRow]] = defaultdict(list)
-    for completion in ordered_completions:
+    keyed: dict[tuple, list[tuple[EventRow, tuple]]] = defaultdict(list)
+    completion_orders = [order_key(completion) for completion in ordered_completions]
+    for completion, comp_order in zip(ordered_completions, completion_orders):
         if completion.turn_id is not None:
             keyed[
                 (completion.session_id, completion.emitter_id, completion.turn_id)
-            ].append(completion)
+            ].append((completion, comp_order))
     used: set[int] = set()
     for turn in turns:
         if turn.turn_id is None:
             continue
-        for completion in keyed.get((turn.session_id, turn.emitter_id, turn.turn_id), ()):
-            if id(completion) in used or order_key(completion) < turn.start_order:
+        for completion, comp_order in keyed.get(
+            (turn.session_id, turn.emitter_id, turn.turn_id), ()
+        ):
+            if id(completion) in used or comp_order < turn.start_order:
                 continue
             turn.complete(completion, by_turn_id=True)
             used.add(id(completion))
@@ -669,35 +698,45 @@ def build_turns(prompts: Iterable[EventRow], completions: Iterable[EventRow]) ->
     turns_by_session: dict[Optional[str], list[Turn]] = defaultdict(list)
     for turn in turns:
         turns_by_session[turn.session_id].append(turn)
-    completions_by_session: dict[Optional[str], list[EventRow]] = defaultdict(list)
-    for completion in ordered_completions:
+    completions_by_session: dict[Optional[str], list[tuple[EventRow, tuple]]] = defaultdict(
+        list
+    )
+    for completion, comp_order in zip(ordered_completions, completion_orders):
         if id(completion) not in used:
-            completions_by_session[completion.session_id].append(completion)
+            completions_by_session[completion.session_id].append((completion, comp_order))
     for session_id, session_turns in turns_by_session.items():
-        pending = completions_by_session.get(session_id, [])
+        pending = completions_by_session.get(session_id)
         if not pending:
             continue
+        # Both session_turns and pending are ordered by order_key, so advance a
+        # monotonic cursor across pending for O(T + C) matching instead of O(T * C).
+        cursor = 0
+        pending_len = len(pending)
+        turn_count = len(session_turns)
         for position, turn in enumerate(session_turns):
             if turn.completed:
                 continue
+            while cursor < pending_len and pending[cursor][1] < turn.start_order:
+                cursor += 1
             next_start = (
                 session_turns[position + 1].start_order
-                if position + 1 < len(session_turns)
+                if position + 1 < turn_count
                 else None
             )
-            for completion in pending:
-                if id(completion) in used:
-                    continue
-                completion_order = order_key(completion)
-                if completion_order < turn.start_order:
-                    continue
+            scan = cursor
+            while scan < pending_len:
+                completion, completion_order = pending[scan]
                 if next_start is not None and completion_order >= next_start:
                     break
-                if turn.turn_id is not None and completion.turn_id is not None:
-                    continue
-                turn.complete(completion, by_turn_id=False)
-                used.add(id(completion))
-                break
+                if id(completion) not in used and not (
+                    turn.turn_id is not None and completion.turn_id is not None
+                ):
+                    turn.complete(completion, by_turn_id=False)
+                    used.add(id(completion))
+                    if scan == cursor:
+                        cursor += 1
+                    break
+                scan += 1
     return turns
 
 
@@ -711,11 +750,12 @@ class TurnIndex:
     before it.
     """
 
-    def __init__(self, turns: Iterable[Turn]) -> None:
+    def __init__(self, turns: Iterable[Turn], *, _presorted: bool = False) -> None:
         self.by_key: dict[tuple, Turn] = {}
         self._starts: dict[Optional[str], list[tuple]] = defaultdict(list)
         self._turns: dict[Optional[str], list[Turn]] = defaultdict(list)
-        for turn in sorted(turns, key=lambda item: item.start_order):
+        ordered = turns if _presorted else sorted(turns, key=lambda item: item.start_order)
+        for turn in ordered:
             if turn.turn_id is not None:
                 self.by_key.setdefault((turn.session_id, turn.emitter_id, turn.turn_id), turn)
             self._starts[turn.session_id].append(turn.start_order)
@@ -768,10 +808,13 @@ def _tool_call_key(row: EventRow) -> Optional[tuple]:
     return (False, row.session_id, row.emitter_id, row.tool_call_id)
 
 
-def build_tool_calls(rows: Iterable[EventRow]) -> dict[tuple, ToolCall]:
+def build_tool_calls(
+    rows: Iterable[EventRow], *, _presorted: bool = False
+) -> dict[tuple, ToolCall]:
     """Group ``tool.*`` events into distinct tool calls (rows in event order)."""
     calls: dict[tuple, ToolCall] = {}
-    for row in sorted(rows, key=order_key):
+    ordered = rows if _presorted else sorted(rows, key=order_key)
+    for row in ordered:
         if row.event_type not in TOOL_EVENTS:
             continue
         key = _tool_call_key(row)
@@ -821,7 +864,7 @@ def count_agent_writes(
     saves: Counter = Counter()
     for call in tool_calls:
         if call.is_agent_write:
-            turn = index.for_tool_call(call)
+            turn = call.turn if call.turn is not None else index.for_tool_call(call)
             edits[id(turn) if turn is not None else ("session", call.session_id)] += 1
     for save in agent_saves:
         turn = index.for_event(save)
@@ -1029,8 +1072,13 @@ class ParticipantAnalysis:
     session_seconds: float
     session_seconds_by_session: dict[str, float]
     session_seconds_by_day: dict[date, float]
-    ide_edits: int
-    ide_edits_by_day: dict[date, int]
+    #: The participant's own IDE document changes; ``None`` when not
+    #: attributable (an edit is unmarked). See the module notes.
+    ide_edits: Optional[int]
+    ide_edits_by_day: dict[date, Optional[int]]
+    #: Every IDE document change per actor bucket, in total and per day.
+    ide_edits_by_actor: dict[str, int]
+    ide_edits_by_actor_by_day: dict[date, dict[str, int]]
     events_by_day: dict[date, int]
     event_count: int
     first_event_at: Optional[datetime]
@@ -1113,7 +1161,7 @@ class ParticipantAnalysis:
             "errors_per_prompt": _r3(_ratio(len(self.errors), prompts)),
             "agent_writes_per_prompt": _r3(_ratio(self.agent_file_writes, prompts)),
             "seconds_to_first_agent_edit": _r3(median(self.first_edit_seconds)),
-            "ide_edits_per_session_hour": _r3(_ratio(self.ide_edits, session_hours)),
+            "ide_edits_per_session_hour": _r3(_ratio(self.ide_edits, session_hours)),  # None: not attributable
             "plan_completion_rate": _r3(_mean(plan_rates)),
             # Null, not 0, where the agent never offered "Revise…" (other arms).
             "revision_rate": (
@@ -1146,6 +1194,7 @@ def analyze_participant(
     daily: Optional[Iterable[DailyEventCount]] = None,
     *,
     window: Optional[DateWindow] = None,
+    include_detail: bool = True,
 ) -> ParticipantAnalysis:
     """Analyse one participant's metadata-only events and sessions.
 
@@ -1159,14 +1208,42 @@ def analyze_participant(
         (row for row in events if _in_window(row.occurred_at, window)), key=order_key
     )
 
-    prompts = [row for row in rows if is_prompt(row)]
-    completions = [row for row in rows if is_turn_completion(row)]
-    model_calls = [row for row in rows if is_model_call(row)]
-    turns = build_turns(prompts, completions)
-    index = TurnIndex(turns)
+    # Single dispatch pass over sorted rows instead of 10+ separate full scans.
+    prompts: list[EventRow] = []
+    completions: list[EventRow] = []
+    model_calls: list[EventRow] = []
+    tool_rows: list[EventRow] = []
+    cancels: list[EventRow] = []
+    plans: list[EventRow] = []
+    errors: list[EventRow] = []
+    agent_saves: list[EventRow] = []
+    raw_permission_rows: list[EventRow] = []
+    for row in rows:
+        et = row.event_type
+        if is_prompt(row):
+            prompts.append(row)
+        elif is_turn_completion(row):
+            completions.append(row)
+        elif is_model_call(row):
+            model_calls.append(row)
+        if et in TOOL_EVENTS:
+            tool_rows.append(row)
+        elif et in (PERMISSION_REQUESTED_EVENT, PERMISSION_DECIDED_EVENT):
+            raw_permission_rows.append(row)
+        elif et == PLAN_EVENT:
+            plans.append(row)
+        elif et == FILE_SAVED_EVENT and row.source == ACP_SOURCE:
+            agent_saves.append(row)
+        if is_cancel(row):
+            cancels.append(row)
+        if et in ERROR_EVENTS:
+            errors.append(row)
+
+    turns = build_turns(prompts, completions, _presorted=True)
+    index = TurnIndex(turns, _presorted=True)
 
     # Tool calls, with ACP/proxy ownership of a session's tool metrics.
-    call_lookup = build_tool_calls(rows)
+    call_lookup = build_tool_calls(tool_rows, _presorted=True)
     # An ACP title is not a tool name. Where the relay reported the same call
     # (the built-in agent does), its tool identifier names the ACP call.
     for call in call_lookup.values():
@@ -1178,28 +1255,29 @@ def analyze_participant(
     observed_sessions = {
         call.session_id for call in call_lookup.values() if not call.is_relay
     }
-    tool_calls = sorted(
-        (
-            call
-            for call in call_lookup.values()
-            if not call.is_relay or call.session_id not in observed_sessions
-        ),
-        key=lambda call: call.first_order,
-    )
+    # call_lookup preserves insertion order from sorted tool_rows, so values are
+    # already in first_order sequence.
+    tool_calls = [
+        call
+        for call in call_lookup.values()
+        if not call.is_relay or call.session_id not in observed_sessions
+    ]
     for call in tool_calls:
         call.turn = index.for_tool_call(call)
         if call.turn is not None:
             call.turn.tool_calls.append(call)
 
     # Permissions: each round-trip once, from the source that owns the session.
-    permission_filter = PermissionFilter.from_rows(rows)
-    permission_rows = [row for row in rows if permission_filter.counts(row)]
-    permission_requests = [
-        row for row in permission_rows if row.event_type == PERMISSION_REQUESTED_EVENT
-    ]
-    decisions = [
-        row for row in permission_rows if row.event_type == PERMISSION_DECIDED_EVENT
-    ]
+    permission_filter = PermissionFilter.from_rows(raw_permission_rows)
+    permission_requests: list[EventRow] = []
+    decisions: list[EventRow] = []
+    for row in raw_permission_rows:
+        if not permission_filter.counts(row):
+            continue
+        if row.event_type == PERMISSION_REQUESTED_EVENT:
+            permission_requests.append(row)
+        elif row.event_type == PERMISSION_DECIDED_EVENT:
+            decisions.append(row)
     first_request: dict[tuple, EventRow] = {}
     permission_tool_calls: set[tuple] = set()
     for request in permission_requests:
@@ -1239,22 +1317,16 @@ def analyze_participant(
             )
 
     # User interrupts (``session/cancel``) and plan updates inside turns.
-    cancels = [row for row in rows if is_cancel(row)]
     for cancel in cancels:
         turn = index.for_event(cancel)
         if turn is not None:
             turn.cancel_events += 1
-    for plan in (row for row in rows if row.event_type == PLAN_EVENT):
-        turn = index.for_event(plan)
-        if turn is not None:
-            turn.last_plan = plan  # rows are in event order: the last one wins
+    if include_detail:
+        for plan in plans:
+            turn = index.for_event(plan)
+            if turn is not None:
+                turn.last_plan = plan  # rows are in event order: the last one wins
 
-    errors = [row for row in rows if row.event_type in ERROR_EVENTS]
-    agent_saves = [
-        row
-        for row in rows
-        if row.event_type == FILE_SAVED_EVENT and row.source == ACP_SOURCE
-    ]
     agent_file_writes = count_agent_writes(tool_calls, agent_saves, index)
 
     # Token usage: ACP prompt-response usage owns a research session when any is
@@ -1284,8 +1356,12 @@ def analyze_participant(
         )
 
     # Chats (ACP chat ids) and what follows a rejection inside one.
-    chats = build_chats(rows, turns, decisions)
-    reprompted, chat_rejections = reprompted_rejections(decisions, prompts)
+    if include_detail:
+        chats = build_chats(rows, turns, decisions)
+        reprompted, chat_rejections = reprompted_rejections(decisions, prompts)
+    else:
+        chats = []
+        reprompted, chat_rejections = 0, 0
 
     # Sessions (clipped to the window). Two project windows open at the same
     # time are one stretch of the participant's time, so overlapping sessions
@@ -1295,10 +1371,14 @@ def analyze_participant(
     seconds_by_day: dict[date, float] = defaultdict(float)
     intervals = []
     for session in session_rows:
-        seconds_by_session[session.session_id] = session_seconds(session, window)
         interval = session_interval(session, window)
         if interval is not None:
+            seconds_by_session[session.session_id] = max(
+                0.0, (interval[1] - interval[0]).total_seconds()
+            )
             intervals.append(interval)
+        else:
+            seconds_by_session[session.session_id] = 0.0
     merged: list[list[datetime]] = []
     for start, end in sorted(intervals):
         if merged and start <= merged[-1][1]:
@@ -1311,7 +1391,7 @@ def analyze_participant(
 
     # Presence, first/last event and IDE edits.
     events_by_day: dict[date, int] = defaultdict(int)
-    ide_by_day: dict[date, int] = defaultdict(int)
+    ide_by_actor_by_day: dict[date, Counter] = defaultdict(Counter)
     first_event_at: Optional[datetime] = None
     last_event_at: Optional[datetime] = None
     if daily is not None:
@@ -1319,8 +1399,10 @@ def analyze_participant(
             if not _day_in_window(bucket.day, window):
                 continue
             events_by_day[bucket.day] += bucket.events
-            if bucket.ide_edits:
-                ide_by_day[bucket.day] += bucket.ide_edits
+            for kind, count in bucket.ide_edits_by_actor.items():
+                if count:
+                    key = kind if kind in EDIT_BUCKETS else UNMARKED
+                    ide_by_actor_by_day[bucket.day][key] += count
             if bucket.first_at is not None and (
                 first_event_at is None or bucket.first_at < first_event_at
             ):
@@ -1331,29 +1413,35 @@ def analyze_participant(
                 last_event_at = bucket.last_at
     else:
         for row in rows:
-            events_by_day[_utc_day(row.occurred_at)] += 1
-            if row.event_type == DOCUMENT_CHANGED_EVENT:
-                ide_by_day[_utc_day(row.occurred_at)] += 1
+            day = _utc_day(row.occurred_at)
+            events_by_day[day] += 1
+            if row.event_type == DOCUMENT_CHANGED_EVENT and row.source == IDE_SOURCE:
+                ide_by_actor_by_day[day][actor_bucket(row.actor_kind)] += 1
         if rows:
             first_event_at = rows[0].occurred_at
-            last_event_at = max(row.occurred_at for row in rows)
+            last_event_at = rows[-1].occurred_at
 
     # Implementation onset: first agent edit after the session's first prompt.
-    first_prompt: dict[str, datetime] = {}
-    for prompt in prompts:
-        if prompt.session_id is not None:
-            first_prompt.setdefault(prompt.session_id, prompt.occurred_at)
-    edits_by_session: dict[Optional[str], list[datetime]] = defaultdict(list)
-    for call in tool_calls:
-        if call.is_agent_write and call.completed_at is not None:
-            edits_by_session[call.session_id].append(call.completed_at)
-    for save in agent_saves:
-        edits_by_session[save.session_id].append(save.occurred_at)
     first_edit_seconds: list[float] = []
-    for session_id, started in first_prompt.items():
-        later = [moment for moment in edits_by_session.get(session_id, ()) if moment >= started]
-        if later:
-            first_edit_seconds.append((min(later) - started).total_seconds())
+    if include_detail:
+        first_prompt: dict[str, datetime] = {}
+        for prompt in prompts:
+            if prompt.session_id is not None:
+                first_prompt.setdefault(prompt.session_id, prompt.occurred_at)
+        edits_by_session: dict[Optional[str], list[datetime]] = defaultdict(list)
+        for call in tool_calls:
+            if call.is_agent_write and call.completed_at is not None:
+                edits_by_session[call.session_id].append(call.completed_at)
+        for save in agent_saves:
+            edits_by_session[save.session_id].append(save.occurred_at)
+        for session_id, started in first_prompt.items():
+            later = [
+                moment
+                for moment in edits_by_session.get(session_id, ())
+                if moment >= started
+            ]
+            if later:
+                first_edit_seconds.append((min(later) - started).total_seconds())
 
     return ParticipantAnalysis(
         prompts=prompts,
@@ -1373,8 +1461,12 @@ def analyze_participant(
         session_seconds=sum((end - start).total_seconds() for start, end in merged),
         session_seconds_by_session=seconds_by_session,
         session_seconds_by_day=dict(seconds_by_day),
-        ide_edits=sum(ide_by_day.values()),
-        ide_edits_by_day=dict(ide_by_day),
+        ide_edits=participant_edits(sum(ide_by_actor_by_day.values(), Counter())),
+        ide_edits_by_day={day: participant_edits(counts) for day, counts in ide_by_actor_by_day.items()},
+        ide_edits_by_actor=actor_breakdown(sum(ide_by_actor_by_day.values(), Counter())),
+        ide_edits_by_actor_by_day={
+            day: actor_breakdown(counts) for day, counts in ide_by_actor_by_day.items()
+        },
         events_by_day=dict(events_by_day),
         event_count=sum(events_by_day.values()),
         first_event_at=first_event_at,
@@ -1400,9 +1492,9 @@ def metric_summary(values: Iterable[Optional[float]]) -> dict[str, Any]:
     return {
         "n": len(data),
         "mean": _r3(_mean(data)),
-        "median": _r3(percentile(data, 0.5)),
-        "p25": _r3(percentile(data, 0.25)),
-        "p75": _r3(percentile(data, 0.75)),
+        "median": _r3(_percentile_sorted(data, 0.5)),
+        "p25": _r3(_percentile_sorted(data, 0.25)),
+        "p75": _r3(_percentile_sorted(data, 0.75)),
         "values": [_r3(value) for value in data],
     }
 
@@ -1618,17 +1710,19 @@ def context_block(model_calls: Sequence[EventRow], cap_tokens: int) -> dict[str,
     ``cap_tokens``. Arms whose runtime never uses the relay (external BYOA
     runtimes) have no model calls, so their coverage is ``UNAVAILABLE``.
     """
-    prompt_tokens = [
-        call.prompt_tokens for call in model_calls if call.prompt_tokens is not None
-    ]
+    prompt_tokens = sorted(
+        float(call.prompt_tokens)
+        for call in model_calls
+        if call.prompt_tokens is not None
+    )
     over_cap = sum(1 for value in prompt_tokens if value > cap_tokens)
     return {
         "cap_tokens": cap_tokens,
         "model_calls": len(model_calls),
         "calls_with_prompt_tokens": len(prompt_tokens),
-        "prompt_tokens_p50": _r3(percentile(prompt_tokens, 0.5)),
-        "prompt_tokens_p95": _r3(percentile(prompt_tokens, 0.95)),
-        "prompt_tokens_max": max(prompt_tokens) if prompt_tokens else None,
+        "prompt_tokens_p50": _r3(_percentile_sorted(prompt_tokens, 0.5)),
+        "prompt_tokens_p95": _r3(_percentile_sorted(prompt_tokens, 0.95)),
+        "prompt_tokens_max": int(prompt_tokens[-1]) if prompt_tokens else None,
         "over_cap_calls": over_cap,
         "over_cap_share": _r3(_ratio(over_cap, len(prompt_tokens))),
         "coverage": _coverage_state(len(prompt_tokens), len(model_calls)),
@@ -1757,6 +1851,7 @@ def participant_header(
             "errors": len(analysis.errors),
             "agent_file_writes": analysis.agent_file_writes,
             "ide_edits": analysis.ide_edits,
+            "ide_edits_by_actor": analysis.ide_edits_by_actor,
             "usage_tokens": analysis.usage_tokens,
             "active_days": analysis.active_days,
             "first_event_at": iso(analysis.first_event_at),
@@ -1788,36 +1883,58 @@ def build_participants(
     study_id: str,
     now: datetime,
     budgets: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    events_by_enrollment: Optional[Iterable[tuple[str, Sequence[EventRow]]]] = None,
 ) -> dict[str, Any]:
-    events_by_enrollment = _group(events, "enrollment_id")
     daily_by_enrollment = _group(daily, "enrollment_id")
     sessions_by_enrollment = _group(frame.sessions, "enrollment_id")
     assignment_by_enrollment = {
         assignment.enrollment_id: assignment for assignment in frame.assignments
     }
+    enrollment_by_id = {
+        enrollment.enrollment_id: enrollment for enrollment in frame.enrollments
+    }
     arms = arm_catalogue(frame)
     arms_by_id = {arm.profile_id: arm for arm in arms}
     arm_members = Counter(assignment.profile_id for assignment in frame.assignments)
 
-    participants = []
-    for enrollment in sorted(frame.enrollments, key=_enrollment_sort_key):
-        sessions = sessions_by_enrollment.get(enrollment.enrollment_id, [])
+    headers: dict[str, dict[str, Any]] = {}
+
+    def _consume(enrollment_id: str, enrollment_events: Sequence[EventRow]) -> None:
+        enrollment = enrollment_by_id.get(enrollment_id)
+        if enrollment is None:
+            return
+        sessions = sessions_by_enrollment.get(enrollment_id, [])
         analysis = analyze_participant(
-            events_by_enrollment.get(enrollment.enrollment_id, ()),
+            enrollment_events,
             sessions,
-            daily_by_enrollment.get(enrollment.enrollment_id) or None,
+            daily_by_enrollment.get(enrollment_id) or None,
+            include_detail=False,
         )
-        participants.append(
-            participant_header(
-                enrollment,
-                assignment_by_enrollment.get(enrollment.enrollment_id),
-                arms_by_id,
-                sessions,
-                analysis,
-                now,
-                budget=(budgets or {}).get(str(enrollment.enrollment_id)),
-            )
+        headers[enrollment_id] = participant_header(
+            enrollment,
+            assignment_by_enrollment.get(enrollment_id),
+            arms_by_id,
+            sessions,
+            analysis,
+            now,
+            budget=(budgets or {}).get(str(enrollment_id)),
         )
+
+    if events_by_enrollment is not None:
+        for enrollment_id, enrollment_events in events_by_enrollment:
+            _consume(enrollment_id, enrollment_events)
+        for enrollment in frame.enrollments:
+            if enrollment.enrollment_id not in headers:
+                _consume(enrollment.enrollment_id, ())
+    else:
+        grouped = _group(events, "enrollment_id")
+        for enrollment in frame.enrollments:
+            _consume(enrollment.enrollment_id, grouped.get(enrollment.enrollment_id, ()))
+
+    participants = [
+        headers[enrollment.enrollment_id]
+        for enrollment in sorted(frame.enrollments, key=_enrollment_sort_key)
+    ]
     return {
         "study_id": study_id,
         "generated_at": iso(now),
@@ -1934,7 +2051,7 @@ def build_participant_detail(
         | set(prompts_by_day)
         | set(tools_by_day)
         | set(errors_by_day)
-        | {day for day, count in analysis.ide_edits_by_day.items() if count}
+        | {day for day, counts in analysis.ide_edits_by_actor_by_day.items() if any(counts.values())}
     )
     daily_rows = [
         {
@@ -1943,6 +2060,7 @@ def build_participant_detail(
             "tool_calls": tools_by_day.get(day, 0),
             "errors": errors_by_day.get(day, 0),
             "ide_edits": analysis.ide_edits_by_day.get(day, 0),
+            "ide_edits_by_actor": analysis.ide_edits_by_actor_by_day.get(day, actor_breakdown()),
             "session_seconds": _r1(analysis.session_seconds_by_day.get(day, 0.0)),
         }
         for day in sorted(days)
@@ -2112,6 +2230,50 @@ def filter_options(frame: StudyFrame) -> dict[str, Any]:
     }
 
 
+def _transitions_from_pairs(pairs: Counter[tuple[str, str]]) -> list[dict[str, Any]]:
+    total = sum(pairs.values())
+    from_totals: Counter[str] = Counter()
+    to_totals: Counter[str] = Counter()
+    for (source_kind, target_kind), count in pairs.items():
+        from_totals[source_kind] += count
+        to_totals[target_kind] += count
+    rows: list[dict[str, Any]] = []
+    for (source_kind, target_kind), count in pairs.items():
+        conditional = _ratio(count, from_totals[source_kind])
+        marginal = _ratio(to_totals[target_kind], total)
+        lift = _ratio(conditional, marginal) if conditional is not None else None
+        rows.append(
+            {"from": source_kind, "to": target_kind, "count": count, "lift": _r3(lift)}
+        )
+    rows.sort(key=lambda row: (-row["count"], row["from"], row["to"]))
+    return rows
+
+
+def _tool_kind_rows_from_stats(stats: Mapping[str, list[int]]) -> list[dict[str, Any]]:
+    return [
+        {"tool_kind": kind, "calls": values[0], "failures": values[1]}
+        for kind, values in sorted(stats.items(), key=lambda item: (-item[1][0], item[0]))
+    ]
+
+
+def _context_block_from_tokens(
+    model_call_count: int, prompt_tokens_list: list[float], cap_tokens: int
+) -> dict[str, Any]:
+    prompt_tokens = sorted(prompt_tokens_list)
+    over_cap = sum(1 for value in prompt_tokens if value > cap_tokens)
+    return {
+        "cap_tokens": cap_tokens,
+        "model_calls": model_call_count,
+        "calls_with_prompt_tokens": len(prompt_tokens),
+        "prompt_tokens_p50": _r3(_percentile_sorted(prompt_tokens, 0.5)),
+        "prompt_tokens_p95": _r3(_percentile_sorted(prompt_tokens, 0.95)),
+        "prompt_tokens_max": int(prompt_tokens[-1]) if prompt_tokens else None,
+        "over_cap_calls": over_cap,
+        "over_cap_share": _r3(_ratio(over_cap, len(prompt_tokens))),
+        "coverage": _coverage_state(len(prompt_tokens), model_call_count),
+    }
+
+
 def build_study_summary(
     frame: StudyFrame,
     events: Iterable[EventRow],
@@ -2121,56 +2283,223 @@ def build_study_summary(
     now: datetime,
     window: Optional[DateWindow] = None,
     spend: Optional[Mapping[str, Any]] = None,
+    events_by_enrollment: Optional[Iterable[tuple[str, Sequence[EventRow]]]] = None,
 ) -> dict[str, Any]:
     window = window or DateWindow()
-    events_by_enrollment = _group(events, "enrollment_id")
     daily_by_enrollment = _group(daily, "enrollment_id")
     sessions_by_enrollment = _group(frame.sessions, "enrollment_id")
     assignment_by_enrollment = {
         assignment.enrollment_id: assignment for assignment in frame.assignments
     }
+    enrollment_ids_in_frame = {enrollment.enrollment_id for enrollment in frame.enrollments}
     arms = arm_catalogue(frame)
     arm_ids = [arm.profile_id for arm in arms]
-
-    analyses: dict[str, ParticipantAnalysis] = {}
-    for enrollment in sorted(frame.enrollments, key=_enrollment_sort_key):
-        analyses[enrollment.enrollment_id] = analyze_participant(
-            events_by_enrollment.get(enrollment.enrollment_id, ()),
-            sessions_by_enrollment.get(enrollment.enrollment_id, ()),
-            daily_by_enrollment.get(enrollment.enrollment_id) or None,
-            window=window,
-        )
     arm_of = {
         enrollment_id: assignment.profile_id
         for enrollment_id, assignment in assignment_by_enrollment.items()
-        if enrollment_id in analyses
+        if enrollment_id in enrollment_ids_in_frame
     }
-    metrics_of = {enrollment_id: analysis.metrics() for enrollment_id, analysis in analyses.items()}
+
+    # Stream one enrollment at a time so peak RAM stays O(1 enrollment) instead
+    # of retaining every participant's EventRow / Turn / ToolCall graph at once.
+    metrics_of: dict[str, dict[str, Any]] = {}
+    session_seconds_by_enrollment: dict[str, float] = {}
+    has_telemetry_ids: set[str] = set()
+    completed_turns_count = 0
+    turns_with_usage_count = 0
+    decisions: Counter = Counter()
+    stop_reasons: Counter = Counter()
+    usage_sum = 0
+    any_usage = False
+    prompts_total_count = 0
+    prompts_with_turn_id_count = 0
+    tool_calls_total = 0
+    tool_failures_total = 0
+    calls_with_tool_kind_count = 0
+    cancellations_total = 0
+    permission_requests_total = 0
+    errors_total = 0
+    agent_file_writes_total = 0
+    ide_edits_by_actor_total: Counter = Counter()
+
+    study_tool_kind_stats: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    tool_groups: dict[tuple[Optional[str], Optional[str]], dict[str, Any]] = {}
+
+    arm_decisions: dict[str, Counter] = defaultdict(Counter)
+    arm_stops: dict[str, Counter] = defaultdict(Counter)
+    arm_tool_kind_stats: dict[str, dict[str, list[int]]] = defaultdict(
+        lambda: defaultdict(lambda: [0, 0])
+    )
+    arm_turn_seconds: dict[str, list[float]] = defaultdict(list)
+    arm_transition_pairs: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    arm_model_calls_count: Counter[str] = Counter()
+    arm_prompt_tokens: dict[str, list[float]] = defaultdict(list)
+
+    active_by_day: dict[date, set[str]] = defaultdict(set)
+    prompts_by_day: Counter = Counter()
+    tools_by_day: Counter = Counter()
+    errors_by_day: Counter = Counter()
+    sessions_by_day: Counter = Counter()
+    arm_prompts: Counter = Counter()
+    arm_active: dict[tuple[date, str], set[str]] = defaultdict(set)
+
+    chat_by_ordinal: dict[tuple, dict[str, Any]] = defaultdict(_new_chat_group)
+    chat_by_previous: dict[tuple, dict[str, Any]] = defaultdict(_new_chat_group)
+
+    def _consume_enrollment(
+        enrollment_id: str, enrollment_events: Sequence[EventRow]
+    ) -> None:
+        nonlocal completed_turns_count, turns_with_usage_count, usage_sum, any_usage
+        nonlocal prompts_total_count, prompts_with_turn_id_count
+        nonlocal tool_calls_total, tool_failures_total, calls_with_tool_kind_count
+        nonlocal cancellations_total, permission_requests_total, errors_total
+        nonlocal agent_file_writes_total
+        if enrollment_id not in enrollment_ids_in_frame:
+            return
+        analysis = analyze_participant(
+            enrollment_events,
+            sessions_by_enrollment.get(enrollment_id, ()),
+            daily_by_enrollment.get(enrollment_id) or None,
+            window=window,
+        )
+        metrics_of[enrollment_id] = analysis.metrics()
+        if analysis.has_telemetry:
+            has_telemetry_ids.add(enrollment_id)
+        arm_id = arm_of.get(enrollment_id)
+
+        decisions.update(analysis.decision_counts)
+        stop_reasons.update(analysis.stop_reason_counts)
+        if analysis.usage_tokens is not None:
+            usage_sum += analysis.usage_tokens
+            any_usage = True
+        session_seconds_by_enrollment[enrollment_id] = analysis.session_seconds
+        prompts_total_count += len(analysis.prompts)
+        cancellations_total += len(analysis.cancels)
+        permission_requests_total += len(analysis.permission_requests)
+        errors_total += len(analysis.errors)
+        agent_file_writes_total += analysis.agent_file_writes
+        ide_edits_by_actor_total.update(analysis.ide_edits_by_actor)
+
+        for turn in analysis.turns:
+            if turn.completed:
+                completed_turns_count += 1
+                if turn.usage_tokens is not None:
+                    turns_with_usage_count += 1
+            if arm_id is not None:
+                if turn.duration_seconds is not None:
+                    arm_turn_seconds[arm_id].append(float(turn.duration_seconds))
+                if len(turn.tool_calls) >= 2:
+                    kinds = [
+                        call.kind
+                        for call in sorted(turn.tool_calls, key=lambda c: c.first_order)
+                    ]
+                    pairs_counter = arm_transition_pairs[arm_id]
+                    for source_kind, target_kind in zip(kinds, kinds[1:]):
+                        pairs_counter[(source_kind, target_kind)] += 1
+
+        if arm_id is not None:
+            arm_decisions[arm_id].update(analysis.decision_counts)
+            arm_stops[arm_id].update(analysis.stop_reason_counts)
+            arm_model_calls_count[arm_id] += len(analysis.model_calls)
+            tokens_dest = arm_prompt_tokens[arm_id]
+            for model_call in analysis.model_calls:
+                if model_call.prompt_tokens is not None:
+                    tokens_dest.append(float(model_call.prompt_tokens))
+
+        for call in analysis.tool_calls:
+            tool_calls_total += 1
+            failed = call.failed
+            if failed:
+                tool_failures_total += 1
+            if call.tool_kind is not None:
+                calls_with_tool_kind_count += 1
+            kind = call.kind
+            study_bucket = study_tool_kind_stats[kind]
+            study_bucket[0] += 1
+            if failed:
+                study_bucket[1] += 1
+            if arm_id is not None:
+                arm_bucket = arm_tool_kind_stats[arm_id][kind]
+                arm_bucket[0] += 1
+                if failed:
+                    arm_bucket[1] += 1
+            name = display_tool_name(call.tool_name)
+            group_key = (name, None if name is not None else kind)
+            group = tool_groups.get(group_key)
+            if group is None:
+                group = {
+                    "kinds": Counter(),
+                    "calls": 0,
+                    "failures": 0,
+                    "durations": [],
+                    "by_arm": Counter(),
+                }
+                tool_groups[group_key] = group
+            group["kinds"][kind] += 1
+            group["calls"] += 1
+            if failed:
+                group["failures"] += 1
+            duration = call.duration_ms
+            if duration is not None:
+                group["durations"].append(duration)
+            if arm_id is not None:
+                group["by_arm"][arm_id] += 1
+            tools_by_day[_utc_day(call.first_at)] += 1
+
+        for day, count in analysis.events_by_day.items():
+            if count:
+                active_by_day[day].add(enrollment_id)
+                if arm_id is not None:
+                    arm_active[(day, arm_id)].add(enrollment_id)
+        for prompt in analysis.prompts:
+            if prompt.turn_id is not None:
+                prompts_with_turn_id_count += 1
+            day = _utc_day(prompt.occurred_at)
+            prompts_by_day[day] += 1
+            if arm_id is not None:
+                arm_prompts[(day, arm_id)] += 1
+        for error in analysis.errors:
+            errors_by_day[_utc_day(error.occurred_at)] += 1
+
+        if arm_id is not None:
+            for chat in analysis.chats:
+                if not chat.used:
+                    continue
+                groups = [chat_by_ordinal[(arm_id, _ordinal_bucket(chat.ordinal))]]
+                if chat.previous_end_reason is not None:
+                    groups.append(chat_by_previous[(arm_id, chat.previous_end_reason)])
+                for chat_group in groups:
+                    chat_group["participants"].add(enrollment_id)
+                    chat_group["chats"] += 1
+                    chat_group["prompts"] += chat.prompts
+                    chat_group["cancels"] += chat.cancels
+                    chat_group["rejections"] += chat.rejections
+                    chat_group["revisions"] += chat.revisions
+                    chat_group["ends"][chat.end_label] += 1
+
+    if events_by_enrollment is not None:
+        for enrollment_id, enrollment_events in events_by_enrollment:
+            _consume_enrollment(enrollment_id, enrollment_events)
+        for enrollment in frame.enrollments:
+            if enrollment.enrollment_id not in metrics_of:
+                _consume_enrollment(enrollment.enrollment_id, ())
+    else:
+        grouped = _group(events, "enrollment_id")
+        for enrollment in sorted(frame.enrollments, key=_enrollment_sort_key):
+            _consume_enrollment(
+                enrollment.enrollment_id, grouped.get(enrollment.enrollment_id, ())
+            )
+
     windowed_sessions = [
         session for session in frame.sessions if session_opened_in_window(session, window)
     ]
 
-    # Totals over every enrollment of the study.
-    all_turns = [turn for analysis in analyses.values() for turn in analysis.turns]
-    completed_turns = [turn for turn in all_turns if turn.completed]
-    turns_with_usage = [turn for turn in completed_turns if turn.usage_tokens is not None]
-    decisions: Counter = Counter()
-    stop_reasons: Counter = Counter()
-    usage_values = [
-        analysis.usage_tokens
-        for analysis in analyses.values()
-        if analysis.usage_tokens is not None
-    ]
-    for analysis in analyses.values():
-        decisions.update(analysis.decision_counts)
-        stop_reasons.update(analysis.stop_reason_counts)
-    usage_total = sum(usage_values) if usage_values else None
-    usage_coverage = _ratio(len(turns_with_usage), len(completed_turns))
-    all_calls = [
-        (call, arm_of.get(enrollment_id))
-        for enrollment_id, analysis in analyses.items()
-        for call in analysis.tool_calls
-    ]
+    session_seconds_total = sum(
+        session_seconds_by_enrollment.get(enrollment.enrollment_id, 0.0)
+        for enrollment in sorted(frame.enrollments, key=_enrollment_sort_key)
+    )
+    usage_total = usage_sum if any_usage else None
+    usage_coverage = _ratio(turns_with_usage_count, completed_turns_count)
     totals = {
         "participants_enrolled": len(frame.enrollments),
         "participants_active": sum(
@@ -2178,26 +2507,21 @@ def build_study_summary(
             for enrollment in frame.enrollments
             if enrollment.status == ACTIVE_ENROLLMENT_STATUS
         ),
-        "participants_with_telemetry": sum(
-            1 for analysis in analyses.values() if analysis.has_telemetry
-        ),
+        "participants_with_telemetry": len(has_telemetry_ids),
         "sessions": len(windowed_sessions),
-        "session_seconds": _r1(sum(analysis.session_seconds for analysis in analyses.values())),
-        "prompts": sum(len(analysis.prompts) for analysis in analyses.values()),
-        "tool_calls": len(all_calls),
-        "tool_failures": sum(1 for call, _ in all_calls if call.failed),
-        "cancellations": sum(len(analysis.cancels) for analysis in analyses.values()),
-        "permission_requests": sum(
-            len(analysis.permission_requests) for analysis in analyses.values()
-        ),
+        "session_seconds": _r1(session_seconds_total),
+        "prompts": prompts_total_count,
+        "tool_calls": tool_calls_total,
+        "tool_failures": tool_failures_total,
+        "cancellations": cancellations_total,
+        "permission_requests": permission_requests_total,
         "permission_allowed": decisions.get("allow", 0),
         "permission_rejected": decisions.get("reject", 0),
         "permission_cancelled": decisions.get("cancelled", 0),
-        "errors": sum(len(analysis.errors) for analysis in analyses.values()),
-        "agent_file_writes": sum(
-            analysis.agent_file_writes for analysis in analyses.values()
-        ),
-        "ide_edits": sum(analysis.ide_edits for analysis in analyses.values()),
+        "errors": errors_total,
+        "agent_file_writes": agent_file_writes_total,
+        "ide_edits": participant_edits(ide_edits_by_actor_total),
+        "ide_edits_by_actor": actor_breakdown(ide_edits_by_actor_total),
         "usage_tokens": usage_total,
         "usage_coverage": _r3(usage_coverage),
     }
@@ -2211,7 +2535,7 @@ def build_study_summary(
             if profile_id == arm.profile_id
         )
         with_telemetry = [
-            enrollment_id for enrollment_id in members if analyses[enrollment_id].has_telemetry
+            enrollment_id for enrollment_id in members if enrollment_id in has_telemetry_ids
         ]
         metric_block = {}
         for key in METRIC_KEYS:
@@ -2219,21 +2543,7 @@ def build_study_summary(
             metric_block[key] = metric_summary(
                 metrics_of[enrollment_id][key] for enrollment_id in population
             )
-        arm_decisions: Counter = Counter()
-        arm_stops: Counter = Counter()
-        arm_turns: list[Turn] = []
-        arm_calls: list[ToolCall] = []
-        arm_model_calls: list[EventRow] = []
-        for enrollment_id in members:
-            analysis = analyses[enrollment_id]
-            arm_decisions.update(analysis.decision_counts)
-            arm_stops.update(analysis.stop_reason_counts)
-            arm_turns.extend(analysis.turns)
-            arm_calls.extend(analysis.tool_calls)
-            arm_model_calls.extend(analysis.model_calls)
-        turn_seconds = [
-            turn.duration_seconds for turn in arm_turns if turn.duration_seconds is not None
-        ]
+        turn_seconds = sorted(arm_turn_seconds.get(arm.profile_id, ()))
         arms_out.append(
             {
                 **_arm_labels(arm),
@@ -2241,45 +2551,29 @@ def build_study_summary(
                 "participants": len(members),
                 "participants_with_telemetry": len(with_telemetry),
                 "metrics": metric_block,
-                "stop_reasons": _counter_rows(arm_stops, "stop_reason"),
-                "permission_decisions": _counter_rows(arm_decisions, "decision"),
-                "tool_kinds": tool_kind_rows(arm_calls),
+                "stop_reasons": _counter_rows(arm_stops.get(arm.profile_id, Counter()), "stop_reason"),
+                "permission_decisions": _counter_rows(
+                    arm_decisions.get(arm.profile_id, Counter()), "decision"
+                ),
+                "tool_kinds": _tool_kind_rows_from_stats(
+                    arm_tool_kind_stats.get(arm.profile_id, {})
+                ),
                 "turn_seconds": {
-                    "p50": _r1(percentile(turn_seconds, 0.5)),
-                    "p90": _r1(percentile(turn_seconds, 0.9)),
+                    "p50": _r1(_percentile_sorted(turn_seconds, 0.5)),
+                    "p90": _r1(_percentile_sorted(turn_seconds, 0.9)),
                     "n": len(turn_seconds),
                 },
-                "transitions": transitions(arm_turns),
-                "context": context_block(
-                    arm_model_calls, effective_context_cap(arm.max_context_tokens)
+                "transitions": _transitions_from_pairs(
+                    arm_transition_pairs.get(arm.profile_id, Counter())
+                ),
+                "context": _context_block_from_tokens(
+                    arm_model_calls_count.get(arm.profile_id, 0),
+                    arm_prompt_tokens.get(arm.profile_id, []),
+                    effective_context_cap(arm.max_context_tokens),
                 ),
             }
         )
 
-    # Daily activity (UTC dates with any activity).
-    active_by_day: dict[date, set[str]] = defaultdict(set)
-    prompts_by_day: Counter = Counter()
-    tools_by_day: Counter = Counter()
-    errors_by_day: Counter = Counter()
-    sessions_by_day: Counter = Counter()
-    arm_prompts: Counter = Counter()
-    arm_active: dict[tuple[date, str], set[str]] = defaultdict(set)
-    for enrollment_id, analysis in analyses.items():
-        arm_id = arm_of.get(enrollment_id)
-        for day, count in analysis.events_by_day.items():
-            if count:
-                active_by_day[day].add(enrollment_id)
-                if arm_id is not None:
-                    arm_active[(day, arm_id)].add(enrollment_id)
-        for prompt in analysis.prompts:
-            day = _utc_day(prompt.occurred_at)
-            prompts_by_day[day] += 1
-            if arm_id is not None:
-                arm_prompts[(day, arm_id)] += 1
-        for call in analysis.tool_calls:
-            tools_by_day[_utc_day(call.first_at)] += 1
-        for error in analysis.errors:
-            errors_by_day[_utc_day(error.occurred_at)] += 1
     for session in windowed_sessions:
         if session.opened_at is not None:
             sessions_by_day[_utc_day(session.opened_at)] += 1
@@ -2309,10 +2603,32 @@ def build_study_summary(
         for day in sorted(days)
     ]
 
+    # Top tools table from streamed tool_groups.
+    top_tools_rows: list[dict[str, Any]] = []
+    for (name, _kind), group in tool_groups.items():
+        kind = sorted(group["kinds"].items(), key=lambda item: (-item[1], item[0]))[0][0]
+        top_tools_rows.append(
+            {
+                "tool_name": name,
+                "tool_kind": kind,
+                "calls": group["calls"],
+                "failures": group["failures"],
+                "median_duration_ms": _r1(median(group["durations"])),
+                "by_arm": {arm_id: group["by_arm"].get(arm_id, 0) for arm_id in arm_ids},
+            }
+        )
+    top_tools_rows.sort(
+        key=lambda row: (
+            -row["calls"],
+            row["tool_name"] is None,
+            row["tool_name"] or "",
+            row["tool_kind"] or "",
+        )
+    )
+
     # Coverage of the fields the arm comparison depends on.
-    prompts_total = [prompt for analysis in analyses.values() for prompt in analysis.prompts]
     if usage_coverage is not None:
-        usage_state = _coverage_state(len(turns_with_usage), len(completed_turns))
+        usage_state = _coverage_state(turns_with_usage_count, completed_turns_count)
         if usage_state == "UNAVAILABLE" and usage_total is not None:
             usage_state = "PARTIAL"
     else:
@@ -2320,12 +2636,9 @@ def build_study_summary(
     coverage = {
         "usage_tokens": usage_state,
         "turn_correlation": _coverage_state(
-            sum(1 for prompt in prompts_total if prompt.turn_id is not None),
-            len(prompts_total),
+            prompts_with_turn_id_count, prompts_total_count
         ),
-        "tool_kind": _coverage_state(
-            sum(1 for call, _ in all_calls if call.tool_kind is not None), len(all_calls)
-        ),
+        "tool_kind": _coverage_state(calls_with_tool_kind_count, tool_calls_total),
     }
 
     if spend is not None:
@@ -2334,6 +2647,28 @@ def build_study_summary(
         totals["metered_calls"] = int(spend.get("metered_calls", 0))
         totals["metered_reserved_micro_usd"] = int(spend.get("reserved_micro_usd", 0))
 
+    chat_history_block = {
+        "by_ordinal": [
+            {
+                "profile_id": arm_id,
+                "bucket": bucket,
+                **_chat_group_row(chat_by_ordinal[(arm_id, bucket)]),
+            }
+            for arm_id in arm_ids
+            for bucket in CHAT_ORDINAL_BUCKETS
+            if (arm_id, bucket) in chat_by_ordinal
+        ],
+        "by_previous_end": [
+            {
+                "profile_id": arm_id,
+                "previous_end_reason": reason,
+                **_chat_group_row(chat_by_previous[(arm_id, reason)]),
+            }
+            for arm_id in arm_ids
+            for reason in sorted({key[1] for key in chat_by_previous if key[0] == arm_id})
+        ],
+    }
+
     return {
         "study_id": study_id,
         "generated_at": iso(now),
@@ -2341,10 +2676,10 @@ def build_study_summary(
         "totals": totals,
         "arms": arms_out,
         "daily": daily_rows,
-        "tool_kinds": tool_kind_rows(call for call, _ in all_calls),
-        "tools": tool_rows(all_calls, limit=TOP_TOOLS_STUDY, arm_ids=arm_ids),
+        "tool_kinds": _tool_kind_rows_from_stats(study_tool_kind_stats),
+        "tools": top_tools_rows[:TOP_TOOLS_STUDY],
         "stop_reasons": _counter_rows(stop_reasons, "stop_reason"),
         "permission_decisions": _counter_rows(decisions, "decision"),
         "coverage": coverage,
-        "chat_history": chat_history(analyses, arm_of, arm_ids),
+        "chat_history": chat_history_block,
     }

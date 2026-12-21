@@ -187,7 +187,25 @@ test("opens a participant's telemetry dashboard in a drawer", async () => {
       health: "ACTIVE",
       activity: { prompts: 2 },
       metrics: { prompts: 2, tool_calls_per_prompt: 1.5, tool_failure_rate: 0.25 },
-      daily: [{ date: "2026-09-10", prompts: 2, tool_calls: 3, errors: 0, ide_edits: 4, session_seconds: 600 }],
+      daily: [
+        {
+          date: "2026-09-10", prompts: 2, tool_calls: 3, errors: 0, ide_edits: 4,
+          ide_edits_by_actor: { participant: 4, study_agent: 2, other_agent: 0, unknown: 1, unmarked: 0 },
+          session_seconds: 600,
+        },
+        {
+          // Only unmarked edits that day (an IDE plugin that does not mark them).
+          date: "2026-09-11", prompts: 0, tool_calls: 0, errors: 0, ide_edits: null,
+          ide_edits_by_actor: { participant: 0, study_agent: 0, other_agent: 0, unknown: 0, unmarked: 5 },
+          session_seconds: 60,
+        },
+        {
+          // The day the participant updated the plugin: marked and unmarked edits.
+          date: "2026-09-12", prompts: 0, tool_calls: 0, errors: 0, ide_edits: null,
+          ide_edits_by_actor: { participant: 2, study_agent: 0, other_agent: 0, unknown: 0, unmarked: 1 },
+          session_seconds: 60,
+        },
+      ],
       tool_kinds: [{ tool_kind: "read", calls: 2, failures: 0 }, { tool_kind: "edit", calls: 1, failures: 1 }],
       tools: [],
       stop_reasons: [{ stop_reason: "end_turn", count: 1 }, { stop_reason: "cancelled", count: 1 }],
@@ -213,6 +231,22 @@ test("opens a participant's telemetry dashboard in a drawer", async () => {
   expect(within(drawer).getByText("Tool failed")).toBeInTheDocument();
   // Metadata only: the timeline never renders prompt or code content.
   expect(within(drawer).getByText(/metadata only/i)).toBeInTheDocument();
+
+  // IDE edits are split by who made them; only the participant's own are "Participant edits".
+  const dailyCard = within(drawer).getByText("Prompts per day").closest("figure");
+  fireEvent.click(within(dailyCard).getByRole("button", { name: "Show table" }));
+  const table = within(dailyCard).getByRole("table", { name: "Daily activity" });
+  const headers = within(table).getAllByRole("columnheader").map((cell) => cell.textContent);
+  expect(headers.slice(4, 9)).toEqual([
+    "Participant edits", "Study agent edits", "Other agent edits", "Edits by unknown", "Unmarked edits",
+  ]);
+  const [, marked, unmarked, mixed] = within(table).getAllByRole("row");
+  const cells = (row) => within(row).getAllByRole("cell").map((cell) => cell.textContent);
+  expect(cells(marked).slice(4, 9)).toEqual(["4", "2", "0", "1", "0"]);
+  // Not attributable: a dash, never 0 — also when only some edits are unmarked.
+  expect(cells(unmarked).slice(4, 9)).toEqual(["—", "0", "0", "0", "5"]);
+  // (its two participant-marked edits are not shown as a count: one edit has no mark)
+  expect(cells(mixed).slice(4, 9)).toEqual(["—", "0", "0", "0", "1"]);
 });
 
 test("a participant's chat opens as a turn-by-turn trace inside the drawer", async () => {

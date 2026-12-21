@@ -101,6 +101,8 @@ def _record_from_event(
     context: IngestionContext,
     digest: str,
     accepted_at: datetime,
+    *,
+    envelope: Optional[dict] = None,
 ) -> ResearchEventRecord:
     """Build the stored record from the *authorized* context.
 
@@ -123,7 +125,7 @@ def _record_from_event(
         occurred_at=event.occurred_at,
         # The complete validated envelope is the stored authority; the scalar
         # fields above are searchable projections derived from it.
-        envelope=event.model_dump(mode="json"),
+        envelope=envelope if envelope is not None else event.model_dump(mode="json"),
         digest=digest,
         accepted_at=accepted_at,
         retention_state="RETAINED",
@@ -211,7 +213,7 @@ def _finalize(
     try:
         if records:
             store.insert_events(records)
-        store.record_batch_receipt(receipt)
+        inserted_receipt = store.record_batch_receipt(receipt)
         store.commit()
     except ReceiptConflictError:
         # A concurrent submission already committed a receipt for this batch:
@@ -271,8 +273,10 @@ def _finalize(
         store.rollback()
         return _retryable_ack(ack)
 
-    # The unique ``batch_id`` guarantees one owner. If a concurrent submission
-    # won, return its stored receipt rather than this (unstored) ACK.
+    # When the store confirms our INSERT won the unique batch_id (True), skip
+    # the extra post-commit SELECT + Pydantic re-validation on the hot path.
+    if inserted_receipt is True:
+        return ack
     stored = store.get_receipt(batch_id)
     if stored is not None and stored.receipt_id != ack.receipt_id:
         return stored.ack
@@ -336,11 +340,13 @@ def _anchor_context(
     for event in request.events:
         if event.research_session_id is None or event.enrollment_id is None:
             continue
-        session = session_resolver(event.research_session_id)
-        if session is None:
-            continue
+        # Lock enrollment BEFORE session to match lifecycle/adapters lock order
+        # and avoid PostgreSQL deadlocks on concurrent study-stop/revocation.
         enrollment = enrollment_resolver(event.enrollment_id)
         if enrollment is None:
+            continue
+        session = session_resolver(event.research_session_id)
+        if session is None:
             continue
         if session.enrollment_id != enrollment.enrollment_id:
             continue
@@ -378,6 +384,8 @@ def _late_acceptance_deadline(
         return None
     if closed_at.tzinfo is None:
         closed_at = closed_at.replace(tzinfo=timezone.utc)
+    # The plugin's quarantine restore after a re-sign-in relies on this deadline (closed_at is
+    # the lazy close time, plus the late grace); pinned by test_session_tail_after_relogin_http.py.
     return closed_at + timedelta(seconds=grace_seconds)
 
 
@@ -466,6 +474,7 @@ def ingest_batch(
     continuity_required: bool = False,
     retry_hint: int = DEFAULT_RETRY_HINT_SECONDS,
     kill_switch_check: Optional[Callable[[], bool]] = None,
+    context_kill_switch_check: Optional[Callable[[IngestionContext], bool]] = None,
     privacy_policy_resolver: Optional[Callable[[Enrollment], PrivacyPolicy]] = None,
     receipt_capability_verifier: Optional[CapabilityVerifier] = None,
     late_event_grace_seconds: int = DEFAULT_LATE_EVENT_GRACE_SECONDS,
@@ -564,6 +573,25 @@ def ingest_batch(
             server_time=server_time,
             retry_hint=retry_hint,
             session_resolver=session_resolver,
+        )
+
+    # Scoped operator kill switch evaluated against the locked anchor context
+    # so callers avoid duplicate unlocked pre-lock lookups of session/enrollment.
+    if context_kill_switch_check is not None and context_kill_switch_check(context):
+        store.rollback()
+        kill_switch_group = [
+            EventAck(
+                event_id=event.event_id,
+                disposition=EventDisposition.RETRYABLE,
+                reason=IngestionReasonCode.KILL_SWITCH_ENGAGED,
+            )
+            for event in request.events
+        ]
+        return _ack(
+            request.batch_id,
+            server_time,
+            retryable=kill_switch_group,
+            retry_hint=retry_hint,
         )
 
     late_deadline = _late_acceptance_deadline(session, late_event_grace_seconds)
@@ -698,7 +726,7 @@ def _ingest_authorized_events(
     rejected: list[EventAck] = list(pre_rejected)
     retryable: list[EventAck] = []
     diagnostics: dict[str, str] = {}
-    candidates: list[tuple[CanonicalEventV1, str]] = []
+    candidates: list[tuple[CanonicalEventV1, str, dict]] = []
 
     # An event id may appear more than once in one request (a producer retry
     # folded into a batch). The first occurrence wins; the repeats are not a
@@ -758,7 +786,8 @@ def _ingest_authorized_events(
                 ))
                 continue
 
-        digest = compute_event_digest(event)
+        envelope = event.model_dump(mode="json")
+        digest = canonical_hash(envelope)
         existing_digest = stored.get(event.event_id)
         if existing_digest is not None:
             if existing_digest == digest:
@@ -780,15 +809,19 @@ def _ingest_authorized_events(
                 )
             continue
 
-        candidates.append((event, digest))
+        candidates.append((event, digest, envelope))
 
     # Sequence continuity: a gap is accepted with a coverage diagnostic unless
-    # the protocol declares continuity required.
-    sequenced: list[tuple[CanonicalEventV1, str]] = []
+    # the protocol declares continuity required. Cache emitter cursors per
+    # (emitter_id, session_id) so a 500-event batch runs 1 query instead of 500.
+    sequenced: list[tuple[CanonicalEventV1, str, dict]] = []
+    cursor_cache: dict[tuple[str, Optional[uuid.UUID]], Optional[int]] = {}
     in_batch_last: dict[tuple[str, Optional[uuid.UUID]], int] = {}
-    for event, digest in candidates:
+    for event, digest, envelope in candidates:
         key = (event.emitter_id, event.research_session_id or context.research_session_id)
-        cursor = store.get_emitter_cursor(key[0], key[1])
+        if key not in cursor_cache:
+            cursor_cache[key] = store.get_emitter_cursor(key[0], key[1])
+        cursor = cursor_cache[key]
         last = max(cursor or 0, in_batch_last.get(key, 0))
         expected = last + 1
         if event.emitter_sequence != expected:
@@ -823,7 +856,7 @@ def _ingest_authorized_events(
                 )
             )
         in_batch_last[key] = max(last, event.emitter_sequence)
-        sequenced.append((event, digest))
+        sequenced.append((event, digest, envelope))
 
     # A repeated id's single ack is a DUPLICATE: the first occurrence is the
     # stored fact, the repeats add no second ack (TI-02).
@@ -841,8 +874,8 @@ def _ingest_authorized_events(
         )
 
     records = [
-        _record_from_event(event, context, digest, server_time)
-        for event, digest in sequenced
+        _record_from_event(event, context, digest, server_time, envelope=envelope)
+        for event, digest, envelope in sequenced
     ]
     ack = _ack(
         batch_id,

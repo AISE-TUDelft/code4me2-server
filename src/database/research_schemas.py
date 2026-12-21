@@ -91,10 +91,10 @@ class StudyAgentProfile(Base):
 
     __tablename__ = "study_agent_profile"
     __table_args__ = (
-        Index("idx_study_agent_profile_profile_id", "profile_id"),
         UniqueConstraint(
             "study_id", "profile_id", name="uq_study_agent_profile_selection"
         ),
+        Index("idx_study_agent_profile_profile_id", "profile_id"),
         {"schema": "public"},
     )
 
@@ -163,7 +163,7 @@ class ResearchParticipant(Base):
 
     __tablename__ = "research_participant"
     __table_args__ = (
-        Index("idx_research_participant_account_id", "account_id"),
+        # account_id has unique=True, which already creates a unique btree index.
         {"schema": "public"},
     )
 
@@ -182,7 +182,6 @@ class ResearchEnrollment(Base):
 
     __tablename__ = "research_enrollment"
     __table_args__ = (
-        Index("idx_research_enrollment_participant_id", "participant_id"),
         Index("idx_research_enrollment_study_id", "study_id"),
         Index("idx_research_enrollment_participant_code", "participant_code"),
         Index("idx_research_enrollment_status", "status"),
@@ -237,7 +236,6 @@ class StudyAssignment(Base):
 
     __tablename__ = "study_assignment"
     __table_args__ = (
-        Index("idx_study_assignment_enrollment_id", "enrollment_id"),
         Index("idx_study_assignment_study_id", "study_id"),
         Index("idx_study_assignment_agent_profile_id", "agent_profile_id"),
         UniqueConstraint("enrollment_id", name="uq_study_assignment_enrollment"),
@@ -384,6 +382,17 @@ class InferenceReservation(Base):
         UniqueConstraint("request_id", name="uq_inference_reservation_request_id"),
         Index("idx_inference_reservation_enrollment_state", "enrollment_id", "state"),
         Index(
+            "idx_inference_reservation_enrollment_reserved_at",
+            "enrollment_id",
+            "reserved_at",
+        ),
+        Index(
+            "idx_inference_reservation_enrollment_open_deadline",
+            "enrollment_id",
+            "deadline_at",
+            postgresql_where=text("state = 'RESERVED'"),
+        ),
+        Index(
             "idx_inference_reservation_open_deadline",
             "deadline_at",
             postgresql_where=text("state = 'RESERVED'"),
@@ -492,7 +501,7 @@ class ResearchSessionV1(Base):
     __tablename__ = "research_session"
     __table_args__ = (
         Index("idx_research_session_enrollment_id", "enrollment_id"),
-        Index("idx_research_session_study_id", "study_id"),
+        Index("idx_research_session_study_state", "study_id", "state"),
         Index("idx_research_session_state", "state"),
         Index("idx_research_session_context_id", "context_id"),
         Index(
@@ -591,12 +600,18 @@ class ResearchEvent(Base):
     __tablename__ = "research_event"
     __table_args__ = (
         Index("idx_research_event_enrollment_id", "enrollment_id"),
-        Index("idx_research_event_session_id", "research_session_id"),
         Index("idx_research_event_emitter_id", "emitter_id"),
         Index("idx_research_event_occurred_at", "occurred_at"),
         Index("idx_research_event_event_type", "event_type"),
         Index("idx_research_event_digest", "digest"),
-        Index("idx_research_event_study_id", "study_id"),
+        Index("idx_research_event_study_occurred_at", "study_id", "occurred_at"),
+        Index(
+            "idx_research_event_study_enrollment_occurred_at",
+            "study_id",
+            "enrollment_id",
+            "occurred_at",
+            postgresql_where=text("retention_state <> 'DELETED'"),
+        ),
         Index("idx_research_event_agent_run_id", "agent_run_id"),
         Index("idx_research_event_retention_state", "retention_state"),
         Index(
@@ -652,6 +667,7 @@ class TelemetryBatchReceipt(Base):
     __tablename__ = "telemetry_batch_receipt"
     __table_args__ = (
         Index("idx_telemetry_batch_receipt_session_id", "research_session_id"),
+        Index("idx_telemetry_batch_receipt_enrollment_id", "enrollment_id"),
         {"schema": "public"},
     )
 
@@ -704,7 +720,8 @@ class ResearchRecord(Base):
 
     __tablename__ = "research_record"
     __table_args__ = (
-        Index("idx_research_record_kind", "kind"),
+        Index("idx_research_record_kind_scope", "kind", "scope_type", "scope_id"),
+        Index("idx_research_record_kind_study_occurred_at", "kind", "study_id", "occurred_at"),
         Index("idx_research_record_scope", "scope_type", "scope_id"),
         Index("idx_research_record_study_id", "study_id"),
         Index("idx_research_record_occurred_at", "occurred_at"),
@@ -737,7 +754,6 @@ class ResearchRetentionJob(Base):
 
     __tablename__ = "research_retention_job"
     __table_args__ = (
-        Index("idx_research_retention_job_enrollment", "enrollment_id"),
         Index("idx_research_retention_job_state", "state"),
         UniqueConstraint(
             "enrollment_id",

@@ -144,7 +144,7 @@ def study_participants_analytics(
         _authorize(db, current_user, study_id)
         body = analytics.build_participants(
             analytics_store.load_study_frame(db, study_id),
-            analytics_store.load_events(db, study_id),
+            (),
             analytics_store.load_daily_event_counts(db, study_id),
             study_id=str(study_id),
             now=_now(),
@@ -152,6 +152,7 @@ def study_participants_analytics(
                 str(view.enrollment_id): budget_ledger.balance_summary(view)
                 for view in budget_ledger.list_study_balances(db, study_id)
             },
+            events_by_enrollment=analytics_store.iter_events_by_enrollment(db, study_id),
         )
         _mark_reassignable(db, study_id, body)
         return JsonResponseWithStatus(status_code=200, content=body)
@@ -225,7 +226,7 @@ def study_analytics_summary(
         scoped = [uuid.UUID(item) for item in enrollment_ids] if enrollment_ids is not None else None
         body = analytics.build_study_summary(
             frame,
-            analytics_store.load_events(db, study_id, enrollment_ids=scoped, window=window) if scan else [],
+            (),
             (
                 analytics_store.load_daily_event_counts(
                     db, study_id, enrollment_ids=scoped, window=window
@@ -237,6 +238,13 @@ def study_analytics_summary(
             now=_now(),
             window=window,
             spend=budget_ledger.study_spend_summary(db, study_id, enrollment_ids=scoped),
+            events_by_enrollment=(
+                analytics_store.iter_events_by_enrollment(
+                    db, study_id, enrollment_ids=scoped, window=window
+                )
+                if scan
+                else ()
+            ),
         )
         body["filters"] = applied
         body["filter_options"] = analytics.filter_options(full_frame)

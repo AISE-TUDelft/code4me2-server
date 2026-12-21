@@ -203,7 +203,20 @@ class SqlAlchemyIngestionStore:
         try:
             values = [
                 {
-                    **record.model_dump(exclude={"envelope"}),
+                    "event_id": record.event_id,
+                    "schema_version": record.schema_version,
+                    "event_type": record.event_type,
+                    "source": record.source,
+                    "study_id": record.study_id,
+                    "enrollment_id": record.enrollment_id,
+                    "research_session_id": record.research_session_id,
+                    "agent_run_id": record.agent_run_id,
+                    "emitter_id": record.emitter_id,
+                    "emitter_sequence": record.emitter_sequence,
+                    "occurred_at": record.occurred_at,
+                    "digest": record.digest,
+                    "accepted_at": record.accepted_at,
+                    "retention_state": record.retention_state,
                     "envelope_json": record.envelope,
                 }
                 for record in records
@@ -223,12 +236,11 @@ class SqlAlchemyIngestionStore:
             raise StoreUnavailable("event store is unavailable") from error
         return [record.event_id for record in records]
 
-    def record_batch_receipt(self, receipt: BatchReceipt) -> None:
+    def record_batch_receipt(self, receipt: BatchReceipt) -> bool:
         """Stage a receipt if the batch has none (immutable, retry-safe).
 
-        ``ON CONFLICT DO NOTHING`` on the unique ``batch_id`` means a concurrent
-        commit for the same batch never replaces the winner's receipt; the
-        service re-reads the stored receipt after commit and returns that one.
+        Returns ``True`` when this call inserted the receipt and ``False`` when
+        a concurrent submission already owned ``batch_id``.
         """
         try:
             statement = (
@@ -242,8 +254,10 @@ class SqlAlchemyIngestionStore:
                     receipt_json=receipt.ack.model_dump(mode="json"),
                 )
                 .on_conflict_do_nothing(index_elements=["batch_id"])
+                .returning(TelemetryBatchReceipt.receipt_id)
             )
-            self.session.execute(statement)
+            inserted = self.session.execute(statement).scalar_one_or_none()
+            return inserted is not None
         except SQLAlchemyError as error:
             raise StoreUnavailable("receipt store is unavailable") from error
 

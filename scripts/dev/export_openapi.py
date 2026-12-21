@@ -2,7 +2,7 @@
 """Export the curated plugin-facing OpenAPI snapshot from the FastAPI routers.
 
 The tracked ``openapi.json`` is **not** a full API dump: it is a curated
-18-path snapshot of the plugin-facing routes. Before this script the generation
+11-path snapshot of the plugin-facing routes. Before this script the generation
 invocation was uncommitted, so the snapshot drifted from the source. This
 exporter is that invocation, and it is deterministic:
 
@@ -50,13 +50,6 @@ CURATED_PATHS: tuple[str, ...] = (
     "/api/user/verify/check",
     "/api/user/verify/resend",
     "/api/user/verify/",
-    "/api/completion/request",
-    "/api/completion/feedback",
-    "/api/completion/{query_id}",
-    "/api/completion/multi-file-context/update",
-    "/api/chat/request",
-    "/api/chat/get/{page_number}",
-    "/api/chat/delete/{chat_id}",
     "/api/ping",
 )
 

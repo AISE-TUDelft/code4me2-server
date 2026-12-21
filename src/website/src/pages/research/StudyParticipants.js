@@ -77,7 +77,10 @@ const CSV_COLUMNS = [
   { label: "permission_denials", value: (row) => row.activity?.permission_denials },
   { label: "errors", value: (row) => row.activity?.errors },
   { label: "agent_file_writes", value: (row) => row.activity?.agent_file_writes },
-  { label: "ide_edits", value: (row) => row.activity?.ide_edits },
+  // The participant's own IDE edits; empty when any of their edits carries no
+  // mark (an IDE plugin that does not mark edits), then see ide_edits_unmarked.
+  { label: "participant_ide_edits", value: (row) => row.activity?.ide_edits },
+  { label: "ide_edits_unmarked", value: (row) => row.activity?.ide_edits_by_actor?.unmarked },
   { label: "usage_tokens", value: (row) => row.activity?.usage_tokens },
   { label: "active_days", value: (row) => row.activity?.active_days },
   { label: "first_event_at", value: (row) => row.activity?.first_event_at },

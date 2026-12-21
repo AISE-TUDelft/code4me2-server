@@ -168,16 +168,22 @@ def get_active_session_for_context(
     return session.execute(statement).scalars().first()
 
 
-def update_session(
-    session: Session, research_session: ResearchSessionV1, *, commit: bool = True
+def persist_session_update(
+    session: Session,
+    research_session: ResearchSessionV1,
+    transition: Optional[SessionTransition] = None,
+    *,
+    commit: bool = True,
 ) -> Optional[ResearchSessionRow]:
-    """Persist a state/timestamp/close change onto an existing session row.
-
-    ``commit=False`` stages the change for a caller-owned unit of work.
-    """
+    """Persist a session update and optional transition in a single UPDATE/commit."""
     row = session.get(ResearchSessionRow, research_session.research_session_id)
     if row is None:
         return None
+    if transition is not None:
+        existing = row.transitions_json
+        serialized = list(existing) if isinstance(existing, list) else []
+        serialized.append(transition.model_dump(mode="json"))
+        row.transitions_json = serialized
     row.state = research_session.state.value
     row.opened_at = research_session.opened_at
     row.last_heartbeat_at = research_session.last_heartbeat_at
@@ -193,10 +199,19 @@ def update_session(
     row.environment_json = {"environment_ref": research_session.environment_ref}
     if commit:
         session.commit()
-        session.refresh(row)
     else:
         session.flush()
     return row
+
+
+def update_session(
+    session: Session, research_session: ResearchSessionV1, *, commit: bool = True
+) -> Optional[ResearchSessionRow]:
+    """Persist a state/timestamp/close change onto an existing session row.
+
+    ``commit=False`` stages the change for a caller-owned unit of work.
+    """
+    return persist_session_update(session, research_session, commit=commit)
 
 
 def insert_transition(
@@ -218,7 +233,6 @@ def insert_transition(
     session.add(row)
     if commit:
         session.commit()
-        session.refresh(row)
     else:
         session.flush()
     return transition
@@ -255,11 +269,13 @@ def resolve_open_context_session(
     if policy is None:
         return row
     model = row_to_session(row)
+    # The plugin's quarantine restore after a re-sign-in relies on closed_at being this lazy close
+    # time (not the last heartbeat) plus the late grace; pinned by
+    # test_session_tail_after_relogin_http.py.
     idle = expire_if_idle(model, now, policy=policy, kill_switch_check=kill_switch_check)
     if not idle.accepted or idle.transition is None:
         return row
-    insert_transition(session, idle.transition, commit=commit)
-    update_session(session, idle.session, commit=commit)
+    persist_session_update(session, idle.session, idle.transition, commit=commit)
     return None
 
 

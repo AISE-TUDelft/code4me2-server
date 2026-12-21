@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from . import browser, native_agents, prereqs, report, stack, ui, workflow
+from .faults import FAULT_LAYER_STEPS
 from .steps import STEP_ORDER, StepResult
 
 #: Layers a full gate attempts, in execution order. ``plugin`` and ``backend``
@@ -24,6 +25,10 @@ DEPENDENT_LAYERS = frozenset({"plugin", "backend"})
 #: The report step id each layer records, when it has one.
 LAYER_STEP_IDS = {"ui": "ui_test", "plugin": "plugin_test", "agents": "agents_test", "browser": browser.BROWSER_STEP_ID}
 
+#: Layers judged by a set of workflow steps of their own (default: ``STEP_ORDER``).
+#: ``faults`` is opt-in: ``--layer faults`` only, never part of ``all``.
+LAYER_STEP_SETS = {"faults": tuple(FAULT_LAYER_STEPS)}
+
 
 def plan_layers(layer: str) -> Tuple[str, ...]:
     """The layers one invocation attempts, in execution order."""
@@ -33,7 +38,7 @@ def plan_layers(layer: str) -> Tuple[str, ...]:
         # ``plugin`` keeps its historical meaning: plugin test plus the backend
         # workflow it depends on (the IDE layer is only part of ``all``).
         return ("plugin", "backend")
-    if layer in ("backend", "browser", "agents"):
+    if layer in ("backend", "browser", "agents", "faults"):
         return (layer,)
     raise ValueError(f"unknown layer {layer!r}")
 
@@ -65,7 +70,8 @@ def _read_report(run_path: Path) -> Dict[str, Any]:
     return built if isinstance(built, dict) else {}
 
 
-def layer_outcome(run_path: Path, *, step_id: Optional[str], rc: int) -> Tuple[str, str]:
+def layer_outcome(run_path: Path, *, step_id: Optional[str], rc: int,
+                  step_ids: Optional[Sequence[str]] = None) -> Tuple[str, str]:
     """Map one layer's exit code (plus its recorded step) to a gate status.
 
     A layer that recorded a BLOCKED step is reported as BLOCKED with its
@@ -86,7 +92,8 @@ def layer_outcome(run_path: Path, *, step_id: Optional[str], rc: int) -> Tuple[s
         return "FAIL", ""
     # The HTTP workflow layer has no single step: judge it by the workflow's own
     # steps only, so another layer's blocked prerequisite cannot relabel it.
-    statuses = {item.get("status") for item in built.get("steps", []) if item.get("id") in STEP_ORDER}
+    judged = set(step_ids) if step_ids else set(STEP_ORDER)
+    statuses = {item.get("status") for item in built.get("steps", []) if item.get("id") in judged}
     if rc == 0 and statuses == {"PASS"}:
         return "PASS", ""
     if "FAIL" in statuses:
@@ -101,9 +108,15 @@ PREREQUISITES_STEP_ID = "prerequisites"
 
 
 def _run_layer(name: str, scenario, run_path: Path,
-               executables: Optional[Dict[str, str]] = None) -> int:
+               executables: Optional[Dict[str, str]] = None, *,
+               ide_version: Optional[str] = None, ide_steps: Sequence[str] = (),
+               ide_repeat: Optional[Dict[str, int]] = None) -> int:
     if name == "ui":
-        return ui.run_ui_test(scenario, run_dir=str(run_path), keep_stack=True)
+        if ide_version is None and not ide_steps:
+            return ui.run_ui_test(scenario, run_dir=str(run_path), keep_stack=True)
+        return ui.run_ui_test(scenario, run_dir=str(run_path), keep_stack=True,
+                              ide_version=ide_version, ide_steps=ide_steps,
+                              **({"ide_repeat": ide_repeat} if ide_repeat else {}))
     if name == "plugin":
         print("Testing live Kotlin plugin workflow", file=sys.stderr)
         return workflow.run_plugin_test(scenario, run_dir=str(run_path), keep_stack=True)
@@ -114,6 +127,10 @@ def _run_layer(name: str, scenario, run_path: Path,
         return browser.run(scenario, run_path)
     if name == "agents":
         return native_agents.run(scenario, run_path, executables=executables)
+    if name == "faults":
+        print("Testing exactly-once telemetry delivery through the fault proxy", file=sys.stderr)
+        return workflow.run_workflow(scenario, only=",".join(FAULT_LAYER_STEPS),
+                                     run_dir=str(run_path), keep_stack=True)
     raise ValueError(f"unknown layer {name!r}")
 
 
@@ -156,7 +173,8 @@ def _record_prerequisites(run_path: Path, scenario, prerequisites: prereqs.Prere
 
 
 def run(scenario, *, run_dir=None, keep_stack=False, as_json=False, layer="all",
-        provision: bool = True) -> int:
+        provision: bool = True, ide_version: Optional[str] = None,
+        ide_steps: Sequence[str] = (), ide_repeat: Optional[Dict[str, int]] = None) -> int:
     """Run every planned layer; missing prerequisites are provisioned first.
 
     With ``provision=False`` nothing is installed or started and a missing
@@ -193,7 +211,12 @@ def run(scenario, *, run_dir=None, keep_stack=False, as_json=False, layer="all",
                     if layer == "backend":
                         layer_rc = workflow.run_workflow(scenario, run_dir=str(run_path), keep_stack=True)
                     else:
-                        layer_rc = _run_layer(name, scenario, run_path, prerequisites.executables)
+                        if name == "ui" and (ide_version is not None or ide_steps):
+                            layer_rc = _run_layer(name, scenario, run_path, prerequisites.executables,
+                                                  ide_version=ide_version, ide_steps=ide_steps,
+                                                  **({"ide_repeat": ide_repeat} if ide_repeat else {}))
+                        else:  # the default gate calls every layer exactly as before
+                            layer_rc = _run_layer(name, scenario, run_path, prerequisites.executables)
                 except Exception as error:
                     result.status = "FAIL"
                     result.reason = str(error)
@@ -205,7 +228,8 @@ def run(scenario, *, run_dir=None, keep_stack=False, as_json=False, layer="all",
                     prior.append(result)
                     continue
                 result.status, result.reason = layer_outcome(
-                    run_path, step_id=LAYER_STEP_IDS.get(name), rc=layer_rc
+                    run_path, step_id=LAYER_STEP_IDS.get(name), rc=layer_rc,
+                    step_ids=LAYER_STEP_SETS.get(name),
                 )
                 prior.append(result)
             rc = 0 if all(item.status == "PASS" for item in layers.values()) else 1

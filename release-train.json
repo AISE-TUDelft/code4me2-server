@@ -1,0 +1,26 @@
+{
+  "schema": "code4me-release-train/1",
+  "about": "The versions that belong together across code4me2-server and code4me2. Change a pin here and in every source the lint names, then run `python3 -m code4me_e2e.release_train` from e2e/ (README 'Lanes and readiness').",
+  "runtime_tag": "runtime-v0.0.8-rc.2",
+  "min_plugin_version": "0.0.2-rc.1",
+  "managed_protocol_version": "1",
+  "spool_protocol_version": "1",
+  "runtime_repository": "AISE-TUDelft/code4me2-server",
+  "ide": {
+    "platform_version": "2026.2.2",
+    "system_name": "IntelliJIdea2026.2"
+  },
+  "agents": {
+    "goose": {
+      "version": "1.51.0",
+      "sha256": "de5bf71c6bf470fbb55276de871bbbd65c844aa066d3b09b1552da83f8e367e2"
+    }
+  },
+  "python": {
+    "runtime": "3.13",
+    "proxy": {
+      "pyinstaller": "3.12",
+      "embedded_windows": "3.13"
+    }
+  }
+}

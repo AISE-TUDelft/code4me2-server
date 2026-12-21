@@ -1,0 +1,14 @@
+{
+  "id": "cloudflare-1010",
+  "status": 403,
+  "headers": {
+    "Content-Type": "text/plain; charset=UTF-8"
+  },
+  "body": "error code: 1010",
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; meaning (browser signature banned, Python urllib's default User-Agent as the example) per https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1010/ (read 2026-12-19, page modified 2026-10-24)",
+    "date": "2026-12-19",
+    "notes": "Status 403 and code 1010 are what the production edge returned to Python-urllib (src/code4me2_agent/tls.py). That response was not kept; the plain-text body follows public reports of non-browser clients and is not documented by Cloudflare. Not a capture."
+  }
+}

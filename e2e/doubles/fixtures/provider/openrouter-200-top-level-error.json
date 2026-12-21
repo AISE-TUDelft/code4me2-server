@@ -1,0 +1,22 @@
+{
+  "id": "openrouter-200-top-level-error",
+  "status": 200,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 502,
+      "message": "Provider returned error",
+      "metadata": {
+        "error_type": "provider_unavailable"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; the documentation (read 2026-12-19, https://openrouter.ai/docs/api-reference/errors) says the status stays 200 once a provider accepted the request and that a non-streaming request then receives an error body",
+    "date": "2026-12-19",
+    "notes": "The page's literal 200 example carries the error inside choices[0]; this top-level variant is written here so a client that only checks choices is caught. Not a capture."
+  }
+}

@@ -37,7 +37,9 @@ config = context.config
 
 # Interpret the config file for Python logging
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # Keep loggers created before the migration (e.g. by a test run that imports the
+    # app first) working; the default disables every logger alembic.ini does not name.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
 def get_database_url():

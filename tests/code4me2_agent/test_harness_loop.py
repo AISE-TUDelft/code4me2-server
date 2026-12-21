@@ -611,8 +611,28 @@ def test_without_a_command_the_model_is_nudged_once_to_verify(tmp_path):
 
     assert "ran no command since your last change" in loop.request_text(3)
     assert "If a test, build or lint command applies, run it now" in loop.request_text(3)
+    assert "was not shown to the user" in loop.request_text(3)
     assert result.final_response == "Done; run pytest to check."
     assert len(loop.provider.calls) == 4
+    # The answer given before the nudge is restated after it: the user reads one of them.
+    assert [(e.text, e.final) for e in loop.sink.texts] == [("Done; run pytest to check.", True)]
+    held = [m for m in loop.memory.snapshot() if m.get("code4me_runtime") == "provisional"]
+    assert [m["content"] for m in held] == ["Done."]
+
+
+def test_an_answer_held_for_the_verify_nudge_stands_when_the_model_then_says_nothing(tmp_path):
+    loop = Loop(
+        tmp_path,
+        [*_edit_script("Done."), {}, {}],
+        harness=HarnessOptions(self_review=False, instruction_reminders=False),
+    )
+    (loop.workspace / "a.py").write_text("x = 1\n")
+
+    result = loop.run()
+
+    assert result.run_status == "completed" and result.stop_reason == "end_turn"
+    assert result.final_response == "Done."
+    assert [(e.text, e.final) for e in loop.sink.texts] == [("Done.", True)]
 
 
 def test_status_says_whether_the_runtime_will_run_the_verify_command(tmp_path):

@@ -1,0 +1,27 @@
+{
+  "id": "provider-5xx-burst",
+  "description": "A 502 with provider metadata, then a 503 with no provider available, then an answer.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Answered after two server errors. ${answer_token}",
+      "faults": [
+        {
+          "attempts": [
+            1
+          ],
+          "fixture": "provider/openrouter-502-provider-error"
+        },
+        {
+          "attempts": [
+            2
+          ],
+          "fixture": "provider/openrouter-503-no-provider"
+        }
+      ]
+    }
+  ]
+}

@@ -23,9 +23,14 @@ from fastapi.concurrency import run_in_threadpool
 
 from . import ledger, pricing
 from .errors import BalanceMissing, BudgetRefused, PriceMissing
-from .models import ModelPrice, Reservation
+from .models import ModelPrice, Reservation, SettlementOutcome
 from .settings import BudgetSettings
-from .usage import extract_usage_from_json, extract_usage_from_sse
+from .usage import (
+    extract_usage_from_json,
+    extract_usage_from_sse,
+    failed_without_output,
+    stream_failed_without_output,
+)
 
 __all__ = [
     "AVAILABLE_HEADER",
@@ -39,7 +44,11 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+# The balance the call leaves: limit - settled - reserved after the hold, and,
+# once the call is resolved (non-streaming answers), after its actual charge.
 AVAILABLE_HEADER = "X-Inference-Budget-Available-Micro-USD"
+# A 200 whose body was only the provider's explicit error: nothing generated, nothing billed.
+_ERROR_BODY_REASON = "upstream_error_body"
 
 # Nothing was sent to the provider, so nothing can have been billed.
 _VOID_TRANSPORT_ERRORS = (
@@ -148,6 +157,7 @@ class InferenceMeter:
         self._price = price
         self._reservation: Optional[Reservation] = None
         self._resolved = False
+        self._outcome: Optional[SettlementOutcome] = None
 
     # -- state -------------------------------------------------------------
 
@@ -163,8 +173,22 @@ class InferenceMeter:
     def available_after_reserve(self) -> Optional[int]:
         return None if self._reservation is None else self._reservation.available_after_micro_usd
 
-    def response_headers(self) -> dict[str, str]:
+    @property
+    def available_now(self) -> Optional[int]:
+        """What the participant has left: after the hold, then after the call's charge.
+
+        A released hold gives the whole hold back (a voided call shows the real
+        balance); a settled call shows the balance minus its actual charge. Other
+        calls of the same participant in flight are not re-read.
+        """
         available = self.available_after_reserve
+        outcome = self._outcome
+        if available is None or outcome is None or not outcome.applied:
+            return available
+        return max(available + self._reservation.hold_micro_usd - outcome.charged_micro_usd, 0)
+
+    def response_headers(self) -> dict[str, str]:
+        available = self.available_now
         return {} if available is None else {AVAILABLE_HEADER: str(available)}
 
     # -- reserve -----------------------------------------------------------
@@ -242,7 +266,9 @@ class InferenceMeter:
         self._resolved = True
         with anyio.CancelScope(shield=True):
             try:
-                await run_in_threadpool(fn)
+                outcome = await run_in_threadpool(fn)
+                if isinstance(outcome, SettlementOutcome):
+                    self._outcome = outcome
             except Exception:  # noqa: BLE001 - never let bookkeeping break the response
                 logger.exception(
                     "[Budget] %s failed for reservation %s; lazy expiry will charge the hold",
@@ -260,9 +286,29 @@ class InferenceMeter:
 
         return run
 
-    async def resolve_usage(self, usage, *, upstream_status: Optional[int], missing_reason: str) -> None:
+    async def resolve_usage(
+        self,
+        usage,
+        *,
+        upstream_status: Optional[int],
+        missing_reason: str,
+        failed_without_output: bool = False,
+    ) -> None:
+        """Settle reported usage; without it, void an explicit failure that delivered
+        nothing (``failed_without_output``) and forfeit anything else (outcome unknown)."""
         reservation = self._reservation
         if reservation is None:
+            return
+        if (usage is None or not usage.has_tokens) and failed_without_output:
+            await self._run_resolution(
+                self._with_session(
+                    lambda db: ledger.void(
+                        db, reservation.reservation_id, reason=_ERROR_BODY_REASON,
+                        upstream_status=upstream_status,
+                    )
+                ),
+                "void",
+            )
             return
         if usage is None or not usage.has_tokens:
             await self._run_resolution(
@@ -287,17 +333,24 @@ class InferenceMeter:
         )
 
     async def resolve_stream(self, raw_sse: str, *, upstream_status: Optional[int]) -> None:
-        """Settle from the buffered stream; no usage chunk means the hold is forfeited."""
+        """Settle from the buffered stream. Without a usage chunk the hold is
+        forfeited, unless the stream carried nothing but the provider's error."""
         await self.resolve_usage(
             extract_usage_from_sse(raw_sse or ""),
             upstream_status=upstream_status,
             missing_reason="usage_missing",
+            failed_without_output=stream_failed_without_output(raw_sse or ""),
         )
 
     async def resolve_response(self, body: Any, *, upstream_status: Optional[int]) -> None:
+        """A 2xx body: settle its usage; without usage, void a body that is only the
+        provider's explicit error (nothing generated) and forfeit any other (an
+        unreadable body, or one with generated output: the provider may have billed,
+        whether or not the relay passes that output on)."""
         await self.resolve_usage(
             extract_usage_from_json(body), upstream_status=upstream_status,
             missing_reason="usage_missing",
+            failed_without_output=failed_without_output(body),
         )
 
     async def resolve_transport_error(self, error: BaseException) -> None:

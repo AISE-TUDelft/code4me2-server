@@ -1,0 +1,19 @@
+{
+  "id": "provider-402-quota",
+  "description": "The provider account is out of credits (402) on every attempt; it never recovers.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Never served: the account has no credits. ${answer_token}",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-402-insufficient-credits"
+        }
+      ]
+    }
+  ]
+}

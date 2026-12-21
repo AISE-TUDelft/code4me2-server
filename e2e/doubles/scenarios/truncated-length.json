@@ -1,0 +1,23 @@
+{
+  "id": "truncated-length",
+  "description": "The first answer stops at the output limit (finish_reason length); asked to continue, the model finishes it.",
+  "variables": {
+    "cut_token": "C4M-CUT-SAMPLE",
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "cut-off",
+      "text": "The answer starts here ${cut_token} and stops at the output lim",
+      "finish_reason": "length",
+      "usage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 16
+      }
+    },
+    {
+      "id": "answer",
+      "text": "Continuing where it stopped: the answer is complete. ${answer_token}"
+    }
+  ]
+}

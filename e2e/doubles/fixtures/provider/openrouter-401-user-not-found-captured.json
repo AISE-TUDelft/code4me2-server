@@ -1,0 +1,14 @@
+{
+  "id": "openrouter-401-user-not-found-captured",
+  "status": 401,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": "{\"error\":{\"message\":\"User not found.\",\"code\":401}}",
+  "provenance": {
+    "kind": "captured",
+    "source": "code4me2-server/benchmarks/swebench/runs/verify1014-or-badkey/instances/django__django-11790/trace.jsonl:4 (the runtime's error_message quotes the body)",
+    "date": "2026-10-14",
+    "notes": "Body bytes as OpenRouter answered a request with an unknown API key. The response headers were not recorded; Content-Type is assumed."
+  }
+}

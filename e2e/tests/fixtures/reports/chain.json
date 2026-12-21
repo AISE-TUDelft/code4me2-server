@@ -1,0 +1,814 @@
+{
+ "leg": "chain",
+ "source": "pr lane run 20261219T100433Z-07628b (2026-12-19, macOS arm64, frozen trees after issue 20 and the review repairs): chain leg",
+ "assertions": [
+  {
+   "name": "setup.host_platform",
+   "status": "INFO"
+  },
+  {
+   "name": "setup.agent_launch",
+   "status": "PASS"
+  },
+  {
+   "name": "setup.proxy_resolved",
+   "status": "PASS"
+  },
+  {
+   "name": "proxy.no_undeclared_files",
+   "status": "PASS"
+  },
+  {
+   "name": "paths.runtime_longest",
+   "status": "INFO"
+  },
+  {
+   "name": "paths.proxy_longest",
+   "status": "INFO"
+  },
+  {
+   "name": "setup.workspace",
+   "status": "INFO"
+  },
+  {
+   "name": "edge.ua_block_armed",
+   "status": "PASS"
+  },
+  {
+   "name": "initialize.ok",
+   "status": "PASS"
+  },
+  {
+   "name": "session.created",
+   "status": "PASS"
+  },
+  {
+   "name": "windows.image_names",
+   "status": "SKIP"
+  },
+  {
+   "name": "processes.images",
+   "status": "INFO"
+  },
+  {
+   "name": "answer.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.list_files",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.read_file",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.edit_file",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.write_file",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.git_version",
+   "status": "PASS"
+  },
+  {
+   "name": "tool.cmd_shim",
+   "status": "SKIP"
+  },
+  {
+   "name": "tool.bat_relative",
+   "status": "SKIP"
+  },
+  {
+   "name": "tool.system_command",
+   "status": "SKIP"
+  },
+  {
+   "name": "answer.token",
+   "status": "PASS"
+  },
+  {
+   "name": "permission.round_trip",
+   "status": "PASS"
+  },
+  {
+   "name": "acp.no_unexpected_host_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "backend.research_attribution",
+   "status": "PASS"
+  },
+  {
+   "name": "backend.bridge_grant",
+   "status": "PASS"
+  },
+  {
+   "name": "backend.tool_policy",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.tools.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.tools.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.tools.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.tools.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.tools.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "processes.loaded_modules",
+   "status": "SKIP"
+  },
+  {
+   "name": "end.graceful_exit",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.capability_header",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.spool_accepts_every_event",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.agent_run_id",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.required_events",
+   "status": "PASS"
+  },
+  {
+   "name": "end.graceful_telemetry",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.nothing_dropped_session1",
+   "status": "PASS"
+  },
+  {
+   "name": "end.hard_kill.posix_observation",
+   "status": "INFO"
+  },
+  {
+   "name": "end.hard_kill",
+   "status": "PASS"
+  },
+  {
+   "name": "chat.hang.invariants",
+   "status": "INFO"
+  },
+  {
+   "name": "telemetry.nothing_dropped_session2",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.spool_accepts_every_event_session2",
+   "status": "PASS"
+  },
+  {
+   "name": "scenarios.selected",
+   "status": "INFO"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.verify-first-single-answer.tool_verdicts",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-429-then-ok.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-5xx-burst.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-402-quota.no_futile_resend_advice",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-403-refused.no_futile_resend_advice",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-404-model-gone.no_futile_resend_advice",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.truncated-length.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.tool_verdicts",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.reasoning-fields.reasoning_hidden",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.malformed-tool-arguments.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.parallel-tool-calls.tool_verdicts",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.provider-malformed-body.no_rejected_wording",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-524-timeout.origin_completed",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-502-burst.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.single_answer",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.tool_results",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.bound",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.no_raw_markup",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.spool_events_bind",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.nothing_dropped",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.model_requests",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.outcome",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.stop_reason",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.edge_path",
+   "status": "PASS"
+  },
+  {
+   "name": "scenario.edge-drop-response.lost_response_handled",
+   "status": "PASS"
+  },
+  {
+   "name": "scenarios.session3.graceful_exit",
+   "status": "PASS"
+  },
+  {
+   "name": "telemetry.nothing_dropped_scenarios",
+   "status": "PASS"
+  },
+  {
+   "name": "edge.runtime_not_blocked",
+   "status": "PASS"
+  },
+  {
+   "name": "roots.runtime_unchanged",
+   "status": "PASS"
+  },
+  {
+   "name": "roots.proxy_unchanged",
+   "status": "PASS"
+  },
+  {
+   "name": "workspace.final_entries",
+   "status": "INFO"
+  }
+ ]
+}

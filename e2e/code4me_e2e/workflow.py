@@ -17,7 +17,13 @@ from . import report, stack
 from .config import Scenario
 from .http import HttpError
 from .paths import E2E_DIR, require_workspace
+from .fault_proxy import PluginHop
+from .faults import FAULT_STEP_ORDER, FAULT_STEPS
 from .steps import STEP_ORDER, STEPS, Ctx, StepBlocked, StepFailure, StepResult
+
+#: Steps that run only when named with ``--only`` (or by ``--layer faults``),
+#: never by default, by ``--from`` or by another layer.
+OPTIONAL_STEP_ORDER: List[str] = list(FAULT_STEP_ORDER)
 
 #: Steps that leave an ACTIVE enrollment the plugin test can bootstrap.
 PLUGIN_PREFIX_STEPS: List[str] = STEP_ORDER[: STEP_ORDER.index("plugin_join") + 1]
@@ -43,11 +49,14 @@ def _select_steps(only: Optional[str], from_step: Optional[str]) -> List[str]:
     if only:
         requested = [item.strip() for item in only.split(",") if item.strip()]
         for step in requested:
-            if step not in STEP_ORDER:
+            if step not in STEP_ORDER and step not in OPTIONAL_STEP_ORDER:
                 raise WorkflowError(
-                    f"unknown step {step!r}; known steps: {', '.join(STEP_ORDER)}"
+                    f"unknown step {step!r}; known steps: "
+                    f"{', '.join(STEP_ORDER + OPTIONAL_STEP_ORDER)}"
                 )
         steps = [step for step in steps if step in requested]
+        # Optional steps run after the regular ones, in their own order.
+        steps += [step for step in OPTIONAL_STEP_ORDER if step in requested]
     return steps
 
 
@@ -80,7 +89,8 @@ def _run_one(ctx: Ctx, step_id: str) -> StepResult:
     details: Dict[str, Any] = {}
     fix_hint = ""
     try:
-        details = STEPS[step_id](ctx) or {}
+        step = STEPS[step_id] if step_id in STEPS else FAULT_STEPS[step_id]
+        details = step(ctx) or {}
     except StepBlocked as error:
         status = "BLOCKED"
         details = {**error.details, "message": error.message}
@@ -441,15 +451,16 @@ def run_plugin_test(scenario: Scenario, *, run_dir: Optional[str] = None,
                 raise RuntimeError("Workflow prefix failed; see report.json")
             state = report.read_state(run_path)
         restore_accounts(scenario, state)
-        env = {**os.environ, "CODE4ME_E2E_BASE_URL": scenario.base_url,
-               "CODE4ME_E2E_EMAIL": scenario.participant.email,
-               "CODE4ME_E2E_PASSWORD": scenario.participant.password,
-               "CODE4ME_E2E_JOIN_CODE": state["join_code"]}
-        xml_path = plugin / "integration-tests/build/test-results/test/TEST-integration.LiveStudyWorkflowPluginTest.xml"
-        xml_path.unlink(missing_ok=True)
-        rc = process.run([str(plugin / "gradlew"), PLUGIN_TEST_TASK, "--tests", PLUGIN_TEST_CLASS,
-                          "--rerun", "--console=plain"], cwd=plugin, env=env,
-                         log_path=run_path / "plugin-test.log", timeout=600)
+        with PluginHop(scenario) as hop:  # off by default: base_url, nothing started
+            env = {**os.environ, "CODE4ME_E2E_BASE_URL": hop.url,
+                   "CODE4ME_E2E_EMAIL": scenario.participant.email,
+                   "CODE4ME_E2E_PASSWORD": scenario.participant.password,
+                   "CODE4ME_E2E_JOIN_CODE": state["join_code"]}
+            xml_path = plugin / "integration-tests/build/test-results/test/TEST-integration.LiveStudyWorkflowPluginTest.xml"
+            xml_path.unlink(missing_ok=True)
+            rc = process.run([str(plugin / "gradlew"), PLUGIN_TEST_TASK, "--tests", PLUGIN_TEST_CLASS,
+                              "--rerun", "--console=plain"], cwd=plugin, env=env,
+                             log_path=run_path / "plugin-test.log", timeout=600)
         details = {"exit_code": rc, "junit": parse_gradle_xml(xml_path)}
         require_test_evidence(rc, details["junit"])
         status = "PASS"

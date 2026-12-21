@@ -1,0 +1,19 @@
+{
+  "id": "provider-404-model-gone",
+  "description": "The model has no endpoints any more (404) on every attempt; it never recovers.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Never served: the model is gone. ${answer_token}",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-404-no-endpoints"
+        }
+      ]
+    }
+  ]
+}

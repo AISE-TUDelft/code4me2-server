@@ -37,9 +37,11 @@ from code4me2_agent.mcp_tools import (
     serialize_mcp_servers,
 )
 from code4me2_agent.runtime_auth import (
+    LOGIN_EXPIRED,
     AcpAuthorizationFailure,
     AcpBackendAuthorization,
     ManagedBridgeAuthorization,
+    login_expired_message,
 )
 
 logger = logging.getLogger(__name__)
@@ -726,6 +728,19 @@ def create_acp_agent(
             "Install this package from source with agent-client-protocol available."
         ) from exc
 
+    def _login_expired_error(exc: AcpAuthorizationFailure) -> RequestError | None:
+        """The client's error for a grant refused because the login has expired, else None.
+
+        Uses ``RequestError.internal_error``'s code (-32603) instead of
+        ``auth_required`` (-32000): ACP authentication cannot renew a Code4Me login,
+        so clients must display the message as an ordinary error rather than looping
+        through ``authenticate`` and retrying.
+        """
+        message = login_expired_message(exc)
+        if message is None:
+            return None
+        return RequestError(RequestError.internal_error().code, message, {"reason": LOGIN_EXPIRED})
+
     class Code4MeEchoAgent:
         _conn: Client
         _client_capabilities: object | None
@@ -773,9 +788,9 @@ def create_acp_agent(
                 cancel_event=cancel_event,
                 elicitation_form=_supports_form_elicitation(self._client_capabilities),
             )
-            core = EchoAgentCore(session_config, event_sink=event_sink)
-            event_sink._telemetry = core._telemetry
-            core.rebuild_tools(
+            core = EchoAgentCore(
+                session_config,
+                event_sink=event_sink,
                 acp_file_backend=build_acp_file_system_backend(
                     client=self._conn,
                     session_id=session_id,
@@ -790,6 +805,7 @@ def create_acp_agent(
                 ),
                 mcp_tools=mcp_tools,
             )
+            event_sink._telemetry = core._telemetry
             return AgentSession(
                 session_id=session_id,
                 core=core,
@@ -888,6 +904,7 @@ def create_acp_agent(
             session_id: str,
             event_type: str,
             mcp_servers: list[Any] | None,
+            load_persisted_memory: bool = True,
         ) -> AgentSession:
             workspace_root = _resolve_session_cwd(cwd)
             session_authorization = self._authorization
@@ -896,8 +913,11 @@ def create_acp_agent(
                 try:
                     await asyncio.to_thread(session_authorization.prepare_workspace, workspace_root)
                     scope = await asyncio.to_thread(session_authorization.authenticate)
-                except AcpAuthorizationFailure:
-                    raise RequestError.auth_required({"reason": "authorization_rejected"}) from None
+                except AcpAuthorizationFailure as exc:
+                    raise (
+                        _login_expired_error(exc)
+                        or RequestError.auth_required({"reason": "authorization_rejected"})
+                    ) from None
                 if _resolve_session_cwd(scope.workspace) != workspace_root:
                     raise RequestError.auth_required({"reason": "workspace_not_authorized"})
             else:
@@ -984,7 +1004,8 @@ def create_acp_agent(
                 if mcp_tools is not None:
                     await asyncio.to_thread(mcp_tools.close)
                 raise
-            await asyncio.to_thread(self._load_persisted_memory, session)
+            if load_persisted_memory:
+                await asyncio.to_thread(self._load_persisted_memory, session)
             previous_session = self._sessions.get(session_id)
             if previous_session is not None:
                 await self._stop_session(previous_session)
@@ -1284,14 +1305,14 @@ def create_acp_agent(
                 mcp_servers=mcp_servers,
                 additional_directories=additional_directories,
             )
-            session_id = str(
-                kwargs.get("session_id") or kwargs.get("sessionId") or uuid4().hex
-            )
+            supplied_id = kwargs.get("session_id") or kwargs.get("sessionId")
+            session_id = str(supplied_id or uuid4().hex)
             await self._create_or_resume_session(
                 cwd=cwd,
                 session_id=session_id,
                 event_type="agent.acp.session_created",
                 mcp_servers=mcp_servers,
+                load_persisted_memory=bool(supplied_id),
             )
             self._announce_commands_soon(session_id)
             return NewSessionResponse(session_id=session_id)
@@ -1453,9 +1474,10 @@ def create_acp_agent(
                         )
                         await asyncio.to_thread(session_authorization.authenticate)
                         reauthenticated = True
-                    except AcpAuthorizationFailure:
-                        raise RequestError.auth_required(
-                            {"reason": "authorization_rejected"}
+                    except AcpAuthorizationFailure as exc:
+                        raise (
+                            _login_expired_error(exc)
+                            or RequestError.auth_required({"reason": "authorization_rejected"})
                         ) from None
                 else:
                     self._authorized_workspace = None
@@ -1502,11 +1524,18 @@ def create_acp_agent(
                     logger.info("Prompt received (%d characters).", len(prompt_text))
                     run_id = uuid4().hex
                     if config.managed_mode:
-                        run_payload = await asyncio.to_thread(
-                            session_authorization.create_managed_run,
-                            run_id=run_id,
-                            session_id=session_id,
-                        )
+                        try:
+                            # A refused token is renewed through the IDE bridge here too.
+                            run_payload = await asyncio.to_thread(
+                                session_authorization.create_managed_run,
+                                run_id=run_id,
+                                session_id=session_id,
+                            )
+                        except AcpAuthorizationFailure as exc:
+                            expired = _login_expired_error(exc)
+                            if expired is None:
+                                raise
+                            raise expired from None
                         from code4me2_agent.config import ServerAgentConfig
 
                         try:
@@ -1687,8 +1716,47 @@ async def run_acp_stdio(config: AgentConfig) -> None:
             "The ACP SDK is required to run stdio mode. "
             "Install this package from source with agent-client-protocol available."
         ) from exc
+    import signal
 
-    await run_agent(
-        create_acp_agent(config),
-        use_unstable_protocol=_ENABLE_STABLE_SESSION_ROUTE_WORKAROUND,
-    )
+    from code4me2_agent.telemetry import flush_upload_sinks_at_exit
+
+    terminated = _end_this_task_on_sigterm()
+    try:
+        await run_agent(
+            create_acp_agent(config),
+            use_unstable_protocol=_ENABLE_STABLE_SESSION_ROUTE_WORKAROUND,
+        )
+    except asyncio.CancelledError:
+        if not terminated.is_set():
+            raise
+    finally:
+        # Every way out the runtime controls (end of the ACP stream, SIGTERM, an
+        # unhandled error) gives queued telemetry one bounded last upload.
+        flush_upload_sinks_at_exit()
+    if terminated.is_set():
+        raise SystemExit(128 + signal.SIGTERM)
+
+
+def _end_this_task_on_sigterm() -> Event:
+    """Turn SIGTERM into a cancellation of the running task, so its ``finally`` runs.
+
+    Python's default SIGTERM handling ends the process at once, losing queued
+    telemetry. Where the event loop cannot handle signals (Windows, whose
+    TerminateProcess cannot be caught anyway), the default is left in place.
+    """
+    import signal
+
+    terminated = Event()
+    task = asyncio.current_task()
+    if task is None:
+        return terminated
+
+    def on_sigterm() -> None:
+        terminated.set()
+        task.cancel()
+
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, on_sigterm)
+    except (NotImplementedError, RuntimeError, ValueError, AttributeError):
+        pass
+    return terminated

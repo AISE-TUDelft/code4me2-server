@@ -1,0 +1,20 @@
+{
+  "id": "gateway-402-quota-exhausted",
+  "status": 402,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "message": "Your study's AI budget is used up (available $0.00; this request needs at least $0.01). Ask the study team for a top-up.",
+      "type": "insufficient_quota",
+      "code": "quota_exhausted"
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "e2e/code4me_e2e/agent_provider.py::quota_refusal (the research gateway's refusal as the native-agent fake serves it; the server's own body is src/research/budget/meter.py::quota_refusal_response)",
+    "date": "2026-12-19",
+    "notes": "Copied from the existing fake. The server's body also carries available_micro_usd and needed_micro_usd, which this fixture omits as the fake does. Not a capture."
+  }
+}

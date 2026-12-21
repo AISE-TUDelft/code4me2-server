@@ -1,0 +1,35 @@
+{
+  "id": "malformed-tool-arguments",
+  "description": "A tool call whose arguments are not valid JSON, then a valid call, then an answer.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "broken",
+      "tool_calls": [
+        {
+          "id": "malformed-read",
+          "name": "read_file",
+          "raw_arguments": "{\"path\": \"notes.txt\""
+        }
+      ]
+    },
+    {
+      "id": "valid",
+      "tool_calls": [
+        {
+          "id": "malformed-read-again",
+          "name": "read_file",
+          "arguments": {
+            "path": "notes.txt"
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "text": "Read notes.txt on the second try. ${answer_token}"
+    }
+  ]
+}

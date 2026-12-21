@@ -57,6 +57,72 @@ const forgetUser = () => {
   }
 };
 
+// Hoisted route shells (module scope so App state updates never remount the
+// routed subtree or lose local state).
+const ProtectedRoute = ({ user, children }) => {
+  if (!user) return <Navigate to="/login" replace />;
+  return children;
+};
+
+const ShellLayout = ({ user, onLogout }) => {
+  const navigate = useNavigate();
+  const onLogoutWrapped = async () => {
+    await onLogout();
+    navigate("/", { replace: true });
+  };
+  return (
+    <AppShell user={user} onLogout={onLogoutWrapped}>
+      <Outlet />
+    </AppShell>
+  );
+};
+
+// The join page must stay reachable without a session: a visitor enters a
+// join code first and is sent to login (intent preserved) only when the
+// server asks for authentication.
+const PublicJoinLayout = () => (
+  <div className="shell public-shell">
+    <main className="public-shell-main">
+      <div className="public-shell-brand">
+        <span className="shell-logo" aria-hidden="true">
+          C4
+        </span>
+        <span className="shell-brand-name">Code4Me research</span>
+      </div>
+      <Outlet />
+    </main>
+  </div>
+);
+
+const JoinLayout = ({ user, onLogout }) =>
+  user ? <ShellLayout user={user} onLogout={onLogout} /> : <PublicJoinLayout />;
+
+// A deleted account has no session to log out of: the delete response
+// cleared the auth cookies, so only the local cleanup runs.
+const PrivacyPage = ({ onClearLocalSession }) => {
+  const navigate = useNavigate();
+  const onAccountDeleted = () => {
+    // The router applies navigations as transitions (v7_startTransition).
+    // Clearing the user in the same transition renders both at once;
+    // otherwise the signed-out shell would redirect to /login first.
+    startTransition(() => {
+      onClearLocalSession();
+      navigate("/", { replace: true });
+    });
+  };
+  return <PrivacySettings onAccountDeleted={onAccountDeleted} />;
+};
+
+const AuthPage = ({ mode, onAuthenticated }) => {
+  const navigate = useNavigate();
+  const onAuth = (userData) => {
+    onAuthenticated(userData);
+    const pendingJoin = sessionStorage.getItem(RESEARCH_JOIN_INTENT_KEY);
+    navigate(pendingJoin ? "/research/join" : homePath(userData.user), { replace: true });
+  };
+  return <Auth onAuthenticated={onAuth} initialMode={mode} />;
+};
+
 function App() {
   const [user, setUser] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -109,70 +175,6 @@ function App() {
     clearLocalSession();
   };
 
-  const ProtectedRoute = ({ children }) => {
-    if (!user) return <Navigate to="/login" replace />;
-    return children;
-  };
-
-  // Every signed-in page renders inside the same shell (header + sidebar).
-  const ShellLayout = () => {
-    const navigate = useNavigate();
-    const onLogoutWrapped = async () => {
-      await handleLogout();
-      navigate("/", { replace: true });
-    };
-    return (
-      <AppShell user={user} onLogout={onLogoutWrapped}>
-        <Outlet />
-      </AppShell>
-    );
-  };
-
-  // The join page must stay reachable without a session: a visitor enters a
-  // join code first and is sent to login (intent preserved) only when the
-  // server asks for authentication.
-  const PublicJoinLayout = () => (
-    <div className="shell public-shell">
-      <main className="public-shell-main">
-        <div className="public-shell-brand">
-          <span className="shell-logo" aria-hidden="true">
-            C4
-          </span>
-          <span className="shell-brand-name">Code4Me research</span>
-        </div>
-        <Outlet />
-      </main>
-    </div>
-  );
-
-  const JoinLayout = () => (user ? <ShellLayout /> : <PublicJoinLayout />);
-
-  // A deleted account has no session to log out of: the delete response
-  // cleared the auth cookies, so only the local cleanup runs.
-  const PrivacyPage = () => {
-    const navigate = useNavigate();
-    const onAccountDeleted = () => {
-      // The router applies navigations as transitions (v7_startTransition).
-      // Clearing the user in the same transition renders both at once;
-      // otherwise the signed-out shell would redirect to /login first.
-      startTransition(() => {
-        clearLocalSession();
-        navigate("/", { replace: true });
-      });
-    };
-    return <PrivacySettings onAccountDeleted={onAccountDeleted} />;
-  };
-
-  const AuthPage = ({ mode }) => {
-    const navigate = useNavigate();
-    const onAuth = (userData) => {
-      handleAuthenticated(userData);
-      const pendingJoin = sessionStorage.getItem(RESEARCH_JOIN_INTENT_KEY);
-      navigate(pendingJoin ? "/research/join" : homePath(userData.user), { replace: true });
-    };
-    return <Auth onAuthenticated={onAuth} initialMode={mode} />;
-  };
-
   if (isLoading) {
     return (
       <ThemeProvider>
@@ -195,24 +197,24 @@ function App() {
               path="/"
               element={user ? <Navigate to={homePath(user)} replace /> : <Start isAuthenticated={!!user} />}
             />
-            <Route path="/login" element={<AuthPage mode="login" />} />
-            <Route path="/signup" element={<AuthPage mode="signup" />} />
+            <Route path="/login" element={<AuthPage mode="login" onAuthenticated={handleAuthenticated} />} />
+            <Route path="/signup" element={<AuthPage mode="signup" onAuthenticated={handleAuthenticated} />} />
             <Route
               element={
-                <ProtectedRoute>
-                  <ShellLayout />
+                <ProtectedRoute user={user}>
+                  <ShellLayout user={user} onLogout={handleLogout} />
                 </ProtectedRoute>
               }
             >
               <Route path="/dashboard" element={<Dashboard user={user} />} />
               <Route path="/research" element={<Navigate to="/research/studies" replace />} />
-              <Route path="/research/studies" element={<ResearchStudies />} />
-              <Route path="/research/studies/:studyId" element={<ResearchStudies />} />
+              <Route path="/research/studies" element={<ResearchStudies user={user} />} />
+              <Route path="/research/studies/:studyId" element={<ResearchStudies user={user} />} />
               <Route path="/research/studies/:studyId/editor" element={<ResearchStudyEditor />} />
               <Route path="/research/my-studies" element={<ResearchJoin user={user} />} />
-              <Route path="/settings/privacy" element={<PrivacyPage />} />
+              <Route path="/settings/privacy" element={<PrivacyPage onClearLocalSession={clearLocalSession} />} />
             </Route>
-            <Route path="/research/join" element={<JoinLayout />}>
+            <Route path="/research/join" element={<JoinLayout user={user} onLogout={handleLogout} />}>
               <Route index element={<ResearchJoin user={user} />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

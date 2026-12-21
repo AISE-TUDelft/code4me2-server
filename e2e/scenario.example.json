@@ -15,7 +15,11 @@
     "db_password": "postgres",
     "db_name": "code4me_e2e",
     "db_user": "postgres",
-    "stub_port": 28999
+    "stub_port": 28999,
+    "_fault_proxy_comment": "0 = off. A free port puts the fault proxy between the plugin (UI and plugin layers) and the backend.",
+    "fault_proxy_port": 0,
+    "_auth_token_comment": "Login lifetime of the stack's backend in seconds (60-86400); the login-expiry IDE step needs <= 600.",
+    "auth_token_seconds": 86400
   },
 
   "admin": {

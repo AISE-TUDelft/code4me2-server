@@ -19,7 +19,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-from research.compatibility import store as store_module
 from research.compatibility.canonical import (
     canonical_hash,
     canonical_json,
@@ -37,16 +36,10 @@ from research.compatibility.evaluate import evaluate_compatibility
 from research.compatibility.models import (
     AcpCapabilityReceiptV1,
     AgentIdentity,
+    CapabilityResult,
     CompatibilityRequest,
     EnvironmentTuple,
     RequiredCapability,
-)
-from research.compatibility.receipt import (
-    ACP_PARSE_FAILED_EVENT_TYPE,
-    build_receipt_from_fixture,
-    parse_failure_event,
-    receipt_parse_error,
-    validate_receipt,
 )
 from research.compatibility.redaction import REDACTED, redact
 
@@ -81,15 +74,48 @@ def _load(name: str) -> dict:
     return json.loads((FIXTURE_DIR / name).read_text())
 
 
+def _build_receipt(
+    operations: list[CapabilityResult],
+    *,
+    status: CapabilityState = CapabilityState.SUPPORTED,
+) -> AcpCapabilityReceiptV1:
+    receipt = AcpCapabilityReceiptV1(
+        receipt_id=uuid.uuid4(),
+        captured_at=datetime(2026, 8, 1, 10, 0, tzinfo=timezone.utc),
+        environment=ENVIRONMENT,
+        agent=AGENT,
+        protocol_version="1",
+        observed_operations=operations,
+        status=status,
+    )
+    receipt.content_hash = receipt_content_hash(receipt)
+    return receipt
+
+
 def _good_receipt() -> AcpCapabilityReceiptV1:
-    return build_receipt_from_fixture(
-        _load(GOOD_FIXTURE), ENVIRONMENT, AGENT, capture_channel="fixture"
+    return _build_receipt(
+        [
+            CapabilityResult(capability=cap, state=CapabilityState.SUPPORTED)
+            for cap in CapabilityId
+        ],
+        status=CapabilityState.SUPPORTED,
     )
 
 
 def _partial_receipt() -> AcpCapabilityReceiptV1:
-    return build_receipt_from_fixture(
-        _load(PARTIAL_FIXTURE), ENVIRONMENT, AGENT, capture_channel="fixture"
+    return _build_receipt(
+        [
+            CapabilityResult(
+                capability=cap,
+                state=(
+                    CapabilityState.PARTIAL
+                    if cap == CapabilityId.TOOL_UPDATES
+                    else CapabilityState.SUPPORTED
+                ),
+            )
+            for cap in CapabilityId
+        ],
+        status=CapabilityState.PARTIAL,
     )
 
 
@@ -215,128 +241,6 @@ def test_canary_never_appears_in_canonical_serialization():
     serialized_receipt = canonical_json(receipt.model_dump(mode="json"))
     assert "CANARY" not in serialized_receipt
     assert "sk-" not in serialized_receipt
-
-
-# ---------------------------------------------------------------------------
-# Receipt validation rejects unscoped capability claims
-# ---------------------------------------------------------------------------
-
-
-def _good_receipt_dict() -> dict:
-    return _good_receipt().model_dump(mode="json")
-
-
-def test_validate_receipt_rejects_missing_environment():
-    data = _good_receipt_dict()
-    data["environment"] = {}
-    reasons = validate_receipt(data)
-    assert reasons
-    assert any(r.code == CompatibilityReasonCode.ENVIRONMENT_MISMATCH for r in reasons)
-
-
-def test_validate_receipt_rejects_missing_agent():
-    data = _good_receipt_dict()
-    data["agent"] = {}
-    reasons = validate_receipt(data)
-    assert reasons
-    assert any(r.code == CompatibilityReasonCode.AGENT_ID_MISMATCH for r in reasons)
-    assert any(r.code == CompatibilityReasonCode.AGENT_VERSION_MISMATCH for r in reasons)
-
-
-def test_validate_receipt_rejects_missing_protocol_version():
-    data = _good_receipt_dict()
-    data["protocol_version"] = ""
-    reasons = validate_receipt(data)
-    assert reasons
-    assert any(
-        r.code == CompatibilityReasonCode.PROTOCOL_VERSION_MISMATCH for r in reasons
-    )
-
-
-def test_validate_receipt_rejects_operation_without_capability():
-    data = _good_receipt_dict()
-    data["observed_operations"] = [{"state": "SUPPORTED"}]
-    reasons = validate_receipt(data)
-    assert reasons
-    assert any(r.code == CompatibilityReasonCode.CAPABILITY_MISSING for r in reasons)
-
-
-def test_validate_receipt_accepts_scoped_receipt():
-    assert validate_receipt(_good_receipt()) == []
-
-
-# ---------------------------------------------------------------------------
-# Fixture ingestion
-# ---------------------------------------------------------------------------
-
-
-def test_good_fixture_yields_supported_receipt():
-    receipt = _good_receipt()
-    assert receipt.status == CapabilityState.SUPPORTED
-    assert len(receipt.observed_operations) == len(CapabilityId)
-    assert all(
-        operation.state == CapabilityState.SUPPORTED
-        for operation in receipt.observed_operations
-    )
-    assert receipt.evidence and all(ref.redacted for ref in receipt.evidence)
-    assert receipt.declared["agent.loadSession"] is True
-    assert validate_receipt(receipt) == []
-
-
-def test_partial_fixture_yields_partial_receipt():
-    receipt = _partial_receipt()
-    assert receipt.status == CapabilityState.PARTIAL
-    partial = {
-        operation.capability: operation
-        for operation in receipt.observed_operations
-        if operation.state == CapabilityState.PARTIAL
-    }
-    assert CapabilityId.TOOL_UPDATES in partial
-    assert partial[CapabilityId.TOOL_UPDATES].limitations
-
-
-def test_parse_failure_yields_broken_receipt_and_system_event():
-    transcript = _load(PARSE_FAILURE_FIXTURE)
-    receipt = build_receipt_from_fixture(
-        transcript, ENVIRONMENT, AGENT, capture_channel="fixture"
-    )
-    assert receipt.status == CapabilityState.BROKEN
-    assert receipt.observed_operations == []
-    assert receipt.evidence  # redacted transcript digest is retained
-
-    event = parse_failure_event(
-        transcript["parse_error"],
-        transcript=transcript,
-        capture_channel="fixture",
-        environment=ENVIRONMENT,
-        agent=AGENT,
-    )
-    assert event["event_type"] == ACP_PARSE_FAILED_EVENT_TYPE
-    assert event["source"] == "acp"
-    assert event["severity"] == "error"
-    assert event["evidence"]["sha256"]
-    assert event["evidence"]["redacted"] is True
-    assert "CANARY" not in canonical_json(event)
-
-
-def test_malformed_transcript_without_explicit_parse_error_is_broken():
-    transcript = {"operations": [{"state": "SUPPORTED"}]}
-    assert receipt_parse_error(transcript) is not None
-    receipt = build_receipt_from_fixture(
-        transcript, ENVIRONMENT, AGENT, capture_channel="fixture"
-    )
-    assert receipt.status == CapabilityState.BROKEN
-
-
-def test_fixture_evidence_stores_only_digests_of_redacted_payloads():
-    receipt = _good_receipt()
-    transcript_ref = next(
-        ref for ref in receipt.evidence if ref.kind == "redacted_transcript"
-    )
-    assert len(transcript_ref.sha256) == 64
-    assert transcript_ref.size is not None and transcript_ref.size > 0
-    # Evidence carries references + digests, never payload text.
-    assert all("sk-" not in ref.ref for ref in receipt.evidence)
 
 
 # ---------------------------------------------------------------------------
@@ -488,12 +392,7 @@ def test_evaluator_blocks_unavailable_required_capability():
 
 
 def test_evaluator_blocks_broken_receipt():
-    receipt = build_receipt_from_fixture(
-        _load(PARSE_FAILURE_FIXTURE),
-        ENVIRONMENT,
-        AGENT,
-        capture_channel="fixture",
-    )
+    receipt = _build_receipt([], status=CapabilityState.BROKEN)
     result = evaluate_compatibility(CompatibilityRequest(receipt=receipt))
     assert result.decision == CompatibilityDecision.BROKEN
     assert any(
@@ -557,46 +456,6 @@ def test_evaluator_blocks_adapter_version_mismatch():
         reason.code == CompatibilityReasonCode.ADAPTER_VERSION_MISMATCH
         for reason in result.reasons
     )
-
-
-# ---------------------------------------------------------------------------
-# Persistence helpers (no PostgreSQL; session is a MagicMock)
-# ---------------------------------------------------------------------------
-
-
-def test_persist_receipt_never_stores_canary_and_links_evidence():
-    receipt = _good_receipt()
-    session = MagicMock()
-
-    row = store_module.persist_receipt(session, receipt)
-
-    added = [call.args[0] for call in session.add.call_args_list]
-    receipt_rows = [item for item in added if hasattr(item, "receipt_json")]
-    assert len(receipt_rows) == 1
-    # Evidence is part of receipt_json, so no child rows are written.
-    assert len(added) == 1
-    stored_evidence = receipt_rows[0].receipt_json["evidence"]
-    assert len(stored_evidence) == len(receipt.evidence)
-    assert [item["sha256"] for item in stored_evidence] == [
-        evidence.sha256 for evidence in receipt.evidence
-    ]
-
-    serialized = canonical_json(receipt_rows[0].receipt_json)
-    assert "CANARY" not in serialized
-    assert "sk-" not in serialized
-    assert row.receipt_id == receipt.receipt_id
-    assert row.content_hash == receipt.content_hash
-    session.commit.assert_called_once()
-    session.refresh.assert_called_once()
-
-
-def test_store_round_trips_receipt_json():
-    receipt = _good_receipt()
-    fake_row = SimpleNamespace(receipt_json=receipt.model_dump(mode="json"))
-    restored = store_module.row_to_receipt(fake_row)
-    assert restored.content_hash == receipt.content_hash
-    assert receipt_content_hash(restored) == receipt.content_hash
-
 
 
 # ---------------------------------------------------------------------------

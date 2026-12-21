@@ -156,7 +156,6 @@ def create_release_evidence(
     )
     session.add(row)
     session.commit()
-    session.refresh(row)
     return evidence
 
 
@@ -182,8 +181,8 @@ def list_release_evidence(
         select(ResearchRecord)
         .where(
             ResearchRecord.kind == RECORD_KIND_RELEASE_EVIDENCE,
-            ResearchRecord.payload_json["study_id"].astext
-            == str(study_id),
+            ResearchRecord.scope_type == "study",
+            ResearchRecord.scope_id == study_id,
         )
         .order_by(ResearchRecord.occurred_at.asc())
     )
@@ -226,7 +225,6 @@ def create_pilot_run(session: Session, run: PilotRunV1) -> PilotRunV1:
     )
     session.add(row)
     session.commit()
-    session.refresh(row)
     return run
 
 
@@ -283,7 +281,6 @@ def engage_kill_switch(
     )
     session.add(row)
     session.commit()
-    session.refresh(row)
     return record
 
 

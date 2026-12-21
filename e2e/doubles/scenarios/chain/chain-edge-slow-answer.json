@@ -1,0 +1,14 @@
+{
+  "id": "chain-edge-slow-answer",
+  "description": "One answer that takes 3 seconds. The chain's edge-524-timeout chat arms the edge with a 1-second timeout rule, so the edge answers 524 while the origin still finishes the model call (as production's edge did after its read timeout).",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "The answer arrived after the edge gave up. ${answer_token}",
+      "delay_seconds": 3
+    }
+  ]
+}

@@ -1,4 +1,7 @@
 import logging
+import os
+import re
+from typing import Mapping, Optional
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import text
@@ -10,12 +13,9 @@ from backend.Responses import JsonResponseWithStatus
 from .acp import router as acp_router
 from .agent import router as agent_router
 from .agents import router as agent_tasks_router
-from .chat import router as chat_router
-from .completion import router as completion_router
 from .project import router as project_router
 from .session import router as session_router
 from .user import router as user_router
-from .ws import router as ws_routers
 from .analytics import router as analytics_router
 from .config import router as config_router
 from .research import router as research_router
@@ -34,15 +34,6 @@ router.include_router(user_router, prefix="/user", tags=["User"])
 
 # Include config management endpoints (admin only)
 router.include_router(config_router, prefix="/config", tags=["Config"])
-
-# Include code completion endpoints (no tags assigned here)
-router.include_router(completion_router, prefix="/completion")
-
-# Include chat-related endpoints
-router.include_router(chat_router, prefix="/chat", tags=["Chat"])
-
-# Include WebSocket-based endpoints (e.g., completions, chat)
-router.include_router(ws_routers, prefix="/ws", tags=["WebSocket"])
 
 # Include analytics and monitoring endpoints
 router.include_router(analytics_router, prefix="/analytics", tags=["Analytics"])
@@ -74,6 +65,22 @@ def ping():
     return {"Status": "Ok"}
 
 
+#: Set by the deployment (``docker-compose.prod.yml``) to the commit the image was built from.
+BUILD_SHA_ENV = "CODE4ME_BUILD_SHA"
+_BUILD_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def build_identity(environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """The deployed server commit (40 hex, lower-cased), or None when unset or malformed.
+
+    The image carries no Git metadata (``.dockerignore``), so only the deployment
+    can say what it built. Anything that is not a commit is reported as None,
+    never echoed.
+    """
+    value = str((os.environ if environ is None else environ).get(BUILD_SHA_ENV) or "").strip().lower()
+    return value if _BUILD_SHA.fullmatch(value) else None
+
+
 @router.api_route("/health", methods=["GET", "HEAD"])
 def health(app: App = Depends(App.get_instance)):
     """Dependency-aware health: the database and Redis must answer.
@@ -81,6 +88,10 @@ def health(app: App = Depends(App.get_instance)):
     `/api/ping` only proves the process is up; a study server whose database
     is down would still pass the container health check while every telemetry
     batch is refused. This route is what the production compose polls.
+
+    ``build`` is the deployed commit (``CODE4ME_BUILD_SHA``) or null. The route
+    declares no response model and is outside the curated ``openapi.json``, so
+    the field leaves the contract snapshot unchanged.
     """
     checks: dict[str, str] = {}
     db = app.get_db_session()
@@ -99,5 +110,5 @@ def health(app: App = Depends(App.get_instance)):
     healthy = all(value == "ok" for value in checks.values())
     return JsonResponseWithStatus(
         status_code=200 if healthy else 503,
-        content={"status": "ok" if healthy else "degraded", "checks": checks},
+        content={"status": "ok" if healthy else "degraded", "checks": checks, "build": build_identity()},
     )

@@ -105,8 +105,7 @@ class User(Base):
 
     __tablename__ = "user"
     __table_args__ = (
-        # Index on email for fast login lookups
-        Index("idx_user_email", "email"),
+        # email already has a unique constraint (creates a unique btree index)
         # Index on config_id for efficient joins
         Index("idx_user_config_id", "config_id"),
         # Index on admin status for efficient filtering
@@ -354,8 +353,7 @@ class ProjectUser(Base):
 
     __tablename__ = "project_users"
     __table_args__ = (
-        # Indexes for efficient membership queries
-        Index("idx_project_users_project_id", "project_id"),
+        # project_id is the leading column of the composite PK (project_id, user_id)
         Index("idx_project_users_user_id", "user_id"),
         {"schema": "public"},
     )
@@ -421,8 +419,7 @@ class SessionProject(Base):
 
     __tablename__ = "session_projects"
     __table_args__ = (
-        # Indexes for efficient session-project queries
-        Index("idx_session_projects_session_id", "session_id"),
+        # session_id is the leading column of the composite PK (session_id, project_id)
         Index("idx_session_projects_project_id", "project_id"),
         {"schema": "public"},
     )
@@ -619,8 +616,6 @@ class HadGeneration(Base):
     __table_args__ = (
         # Composite primary key for query-model combinations
         PrimaryKeyConstraint("meta_query_id", "model_id"),
-        # Index for efficient query-model lookups
-        Index("idx_had_generation_meta_query_model", "meta_query_id", "model_id"),
         Index("idx_had_generation_confidence", "confidence"),
         Index("idx_had_generation_model_id", "model_id"),
         Index("idx_had_generation_was_accepted", "was_accepted"),
@@ -659,14 +654,8 @@ class GroundTruth(Base):
 
     __tablename__ = "ground_truth"
     __table_args__ = (
-        # Composite primary key for completion-timestamp combinations
+        # Composite primary key covers (completion_query_id, truth_timestamp)
         PrimaryKeyConstraint("completion_query_id", "truth_timestamp"),
-        # Index for efficient completion-timestamp queries
-        Index(
-            "idx_ground_truth_completion_query_timestamp",
-            "completion_query_id",
-            "truth_timestamp",
-        ),
         {"schema": "public"},
     )
 
@@ -680,8 +669,6 @@ class GroundTruth(Base):
         DateTime(timezone=True), nullable=False
     )  # When ground truth was captured
     ground_truth = Column(Text, nullable=False)  # Actual code written by user
-    truth_timestamp = Column(DateTime(timezone=True), nullable=False)
-    ground_truth = Column(Text, nullable=False)
 
 
 class Documentation(Base):
@@ -924,8 +911,9 @@ class AgentProfile(Base):
     __tablename__ = "agent_profile"
     __table_args__ = (
         Index("idx_agent_profile_is_active", "is_active"),
-        Index("idx_agent_profile_owner_user_id", "owner_user_id"),
-        # Profile names are unique per researcher, never globally.
+        Index("idx_agent_profile_release_id", "release_id"),
+        Index("idx_agent_profile_connection_id", "connection_id"),
+        # Profile names are unique per researcher, never globally; leading column covers owner_user_id.
         UniqueConstraint("owner_user_id", "name", name="uq_agent_profile_owner_name"),
         {"schema": "public"},
     )
@@ -1032,7 +1020,9 @@ class AgentTask(Base):
     __table_args__ = (
         Index("idx_agent_task_status", "status"),
         Index("idx_agent_task_session_id", "session_id"),
-        Index("idx_agent_task_owner_user_id", "owner_user_id"),
+        Index("idx_agent_task_owner_created_at", "owner_user_id", "created_at"),
+        Index("idx_agent_task_created_at", "created_at"),
+        Index("idx_agent_task_funding_owner_user_id", "funding_owner_user_id"),
         Index("idx_agent_task_study_id", "study_id"),
         Index("idx_agent_task_study_assignment_id", "study_assignment_id"),
         Index("idx_agent_task_profile_id", "profile_id"),
@@ -1147,7 +1137,7 @@ class AgentEvent(Base):
 
     __tablename__ = "agent_event"
     __table_args__ = (
-        Index("idx_agent_event_task_id", "task_id"),
+        # task_id is the leading column of uq_agent_event_task_event_index
         Index("idx_agent_event_event_type", "event_type"),
         Index("idx_agent_event_created_at", "created_at"),
         UniqueConstraint("task_id", "event_index", name="uq_agent_event_task_event_index"),
@@ -1296,35 +1286,6 @@ class AgentMemory(Base):
     memory_json = Column(Text, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.now)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.now)
-
-
-#
-# class SessionQuery(Base):
-#     __tablename__ = "session_queries"
-#     session_id = Column(
-#         UUID(as_uuid=True),
-#         ForeignKey("session.session_id", ondelete="CASCADE"),
-#         primary_key=True,
-#         nullable=False,
-#     )
-#     query_id = Column(
-#         UUID(as_uuid=True),
-#         ForeignKey("query.query_id", ondelete="CASCADE"),
-#         primary_key=True,
-#         nullable=False,
-#     )
-#     multi_file_context_changes_indexes = Column(
-#         Text, default="{}"
-#     )  # JSON string of the upper limit indexes of context changes used for the query in the session
-#
-#     # Relationships
-#     session = relationship("Session", back_populates="session_queries")
-#     query = relationship("Query", back_populates="session_queries")
-#
-#     __table_args__ = (
-#         UniqueConstraint("session_id", "query_id", name="unique_session_query"),
-#         Index("idx_session_queries_query_id", "query_id"),
-#     )
 
 
 # ``AgentProfile.release_id`` references the research ``agent_release`` table by

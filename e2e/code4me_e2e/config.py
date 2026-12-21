@@ -67,6 +67,17 @@ class StackConfig:
     #: to the host's loopback, but a Linux Docker engine maps it to the bridge
     #: gateway, which reaches the stub only when it listens on ``0.0.0.0``.
     stub_host: str = "127.0.0.1"
+    #: Optional fault-proxy hop (issue 11) between the IDE/plugin layers and the
+    #: backend: 0 (default) is off and the plugin talks to the backend directly.
+    #: A port puts :class:`~code4me_e2e.fault_proxy.FaultProxy` there, and the
+    #: plugin gets its URL instead of ``base_url``; the harness's own HTTP steps
+    #: always use ``base_url``.
+    fault_proxy_port: int = 0
+    #: Login lifetime of the stack's backend (``AUTHENTICATION_TOKEN_EXPIRES_IN_SECONDS``), passed to compose as
+    #: ``E2E_AUTH_TOKEN_SECONDS``. The default is the backend's own day; the login-expiry IDE step needs <= 600.
+    #: A harness value, not a host variable: compose_env blanks every host variable (no provider key may reach the
+    #: stack), so an exported ``E2E_AUTH_TOKEN_SECONDS`` never arrived (issue 21's real run).
+    auth_token_seconds: int = 86400
 
 
 @dataclass
@@ -285,6 +296,12 @@ def _validate(scenario: Scenario) -> None:
     ports = [getattr(scenario.stack, name) for name in ("backend_port", "db_port", "redis_port", "stub_port")]
     if any(type(port) is not int or not 1 <= port <= 65535 for port in ports) or len(set(ports)) != len(ports):
         raise ScenarioError("stack ports must be distinct integers from 1 to 65535")
+    lifetime = scenario.stack.auth_token_seconds
+    if type(lifetime) is not int or not 60 <= lifetime <= 86400:
+        raise ScenarioError("stack.auth_token_seconds must be a whole number of seconds from 60 to 86400")
+    hop = scenario.stack.fault_proxy_port
+    if type(hop) is not int or not (hop == 0 or (1 <= hop <= 65535 and hop not in ports)):
+        raise ScenarioError("stack.fault_proxy_port must be 0 (off) or a free port distinct from the stack ports")
     try:
         ipaddress.IPv4Address(scenario.stack.stub_host if type(scenario.stack.stub_host) is str else "")
     except ValueError:

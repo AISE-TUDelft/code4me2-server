@@ -1,0 +1,13 @@
+{
+  "id": "chain-edge-answer",
+  "description": "One plain answer, at once. The chain's edge chats (edge-502-burst, edge-drop-response) arm the edge double with rules before the prompt; the model itself does nothing unusual.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "The answer came through the edge. ${answer_token}"
+    }
+  ]
+}

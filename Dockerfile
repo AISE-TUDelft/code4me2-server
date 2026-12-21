@@ -32,8 +32,10 @@ ENV PATH=/opt/conda/bin:$PATH
 # Create a Conda environment with Python 3.10
 RUN conda create -y -n myenv python=3.10 && conda clean -a -y
 
-# install hugggingfacehub cli for logging in to the huggingface hub
-RUN /bin/bash -c "source activate myenv && conda install -y -c conda-forge huggingface_hub[cli] && conda clean -a -y"
+# The huggingface hub cli (for logging in to the hub) comes from
+# requirements.txt. No conda-forge install into this env: it lets the solver
+# replace the env's interpreter, and since late 2026 it picks GraalPy (no `ssl`
+# module, so every pip step below fails).
 
 # set the working directory
 WORKDIR /app

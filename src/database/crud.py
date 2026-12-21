@@ -4,14 +4,13 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import List, Optional, Tuple, Type, Union
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 import Queries as Queries
 from database import db_schemas
 from database.db_schemas import DEFAULT_USER_PREFERENCE
-from database.embedding_service import encode_text
 from utils import hash_password, verify_password
 from research.canonical import canonical_hash, canonical_json
 from database.research_schemas import (
@@ -34,10 +33,12 @@ class ProfileReleaseError(ValueError):
         self.code = code
 
 
-def validate_profile_release(session: Session, release_id: Optional[str]) -> None:
+def validate_profile_release(
+    session: Session, release_id: Optional[str]
+) -> Optional[AgentRelease]:
     """Validate a supplied profile release without changing registry rows."""
     if release_id is None:
-        return
+        return None
     release = session.get(AgentRelease, release_id)
     if release is None:
         raise ProfileReleaseError(
@@ -52,6 +53,7 @@ def validate_profile_release(session: Session, release_id: Optional[str]) -> Non
         raise ProfileReleaseError(
             "RELEASE_NOT_QUALIFIED", f"release {release_id!r} is not qualified"
         )
+    return release
 
 
 def _validate_profile_configuration(
@@ -70,25 +72,14 @@ def _validate_profile_configuration(
     commands_denylist: Optional[list] = None,
     command_timeout_seconds: Optional[int] = None,
     harness_options: Optional[dict] = None,
+    release_row: Optional[AgentRelease] = None,
 ) -> None:
-    """Enforce the shared profile↔release executable contract (ISSUE-03/17).
-
-    The candidate fields are validated together against the rehydrated release
-    and its stored conformance evidence, so a profile that cannot execute is
-    rejected at create/update time with a typed reason. ``model`` /
-    ``temperature`` / ``max_steps`` participate in the BYOA field-coverage
-    check and ``max_context_tokens`` / ``system_prompt`` and the built-in
-    runtime's command/harness settings (``commands_denylist`` /
-    ``command_timeout_seconds`` / ``harness_options``) in the BYOA
-    unsupported-field check; omitting them would let an ungoverned field
-    through until study creation. The command/harness settings are also
-    checked together (a verify command may not run a blocked program).
-    """
+    """Enforce the shared profile↔release executable contract (ISSUE-03/17)."""
     if release_id is None:
         raise ProfileReleaseError(
             "RELEASE_UNRESOLVED", "a profile must pin a registered release"
         )
-    row = db.get(AgentRelease, release_id)
+    row = release_row if release_row is not None else db.get(AgentRelease, release_id)
     if row is None:
         raise ProfileReleaseError(
             "RELEASE_UNRESOLVED", f"release {release_id!r} is not registered"
@@ -285,13 +276,11 @@ def create_completion_query(
         meta_query_id=db_meta_query.meta_query_id
     )
 
-    # Set the fields specific to CompletionQuery
+    # Persist MetaQuery and CompletionQuery atomically in one transaction.
     db.add(db_meta_query)
-    db.commit()
+    db.flush()
     db.add(db_completion_query)
     db.commit()
-    db.refresh(db_meta_query)
-    db.refresh(db_completion_query)
     return db_completion_query
 
 
@@ -325,13 +314,11 @@ def create_chat_query(
         web_enabled=query.web_enabled,
     )
 
-    # Step 3: Save both to database
+    # Persist MetaQuery and ChatQuery atomically in one transaction.
     db.add(db_meta_query)
-    db.commit()
+    db.flush()
     db.add(db_chat_query)
     db.commit()
-    db.refresh(db_meta_query)
-    db.refresh(db_chat_query)
     return db_chat_query
 
 
@@ -392,20 +379,6 @@ def create_generation(
     db.commit()
     # db.refresh(db_generation)
     return db_generation
-
-
-# def update_generation_acceptance(
-#     db: Session, update_data: Queries.UpdateGenerationAcceptance
-# ) -> Optional[db_schemas.HadGeneration]:
-#     """Update generation acceptance status"""
-#     generation = get_generation_by_meta_query_and_model(
-#         db, update_data.meta_query_id, update_data.model_id
-#     )
-#     if generation:
-#         setattr(generation, "was_accepted", update_data.was_accepted)
-#         db.commit()
-#         db.refresh(generation)
-#     return generation
 
 
 def get_generation_by_meta_query_and_model(
@@ -475,8 +448,7 @@ def get_all_model_names(db: Session) -> list[db_schemas.ModelName]:
     return db.query(db_schemas.ModelName).all()
 
 
-def get_all_models(db: Session) -> list[db_schemas.ModelName]:
-    return db.query(db_schemas.ModelName).all()
+get_all_models = get_all_model_names
 
 
 # Chat operations
@@ -534,12 +506,15 @@ def get_project_chat_history(
 ) -> list[
     tuple[
         db_schemas.Chat,
-        tuple[db_schemas.MetaQuery, db_schemas.Context, list[db_schemas.HadGeneration]],
+        list[
+            tuple[db_schemas.MetaQuery, db_schemas.Context, list[db_schemas.HadGeneration]]
+        ],
     ]
 ]:
     """
-    Get the chat history for a specific project and user.
-    Returns a list of chats ordered by creation date.
+    Get the chat history for a specific project and user in 3 batched queries
+    (instead of N+1 per chat and per message).
+    Returns a list of (chat, messages) ordered by chat creation date descending.
     """
     chats = (
         db.query(db_schemas.Chat)
@@ -555,15 +530,43 @@ def get_project_chat_history(
     if not chats:
         return []
 
-    history_page = []
+    chat_ids = [chat.chat_id for chat in chats]
+    rows = (
+        db.query(db_schemas.ChatQuery.chat_id, db_schemas.MetaQuery, db_schemas.Context)
+        .join(
+            db_schemas.MetaQuery,
+            db_schemas.ChatQuery.meta_query_id == db_schemas.MetaQuery.meta_query_id,
+        )
+        .join(
+            db_schemas.Context,
+            db_schemas.MetaQuery.context_id == db_schemas.Context.context_id,
+        )
+        .filter(db_schemas.ChatQuery.chat_id.in_(chat_ids))
+        .order_by(db_schemas.MetaQuery.timestamp.asc())
+        .all()
+    )
+    if not rows:
+        return []
 
-    # per chat, get the entire chat history
-    for chat in chats:
-        information = get_chat_history(db, chat.chat_id)
-        if information:
-            history_page.append((chat, information))
+    meta_query_ids = [meta_query.meta_query_id for _, meta_query, _ in rows]
+    gens_by_query: dict[uuid.UUID, list[db_schemas.HadGeneration]] = {}
+    for gen in (
+        db.query(db_schemas.HadGeneration)
+        .filter(db_schemas.HadGeneration.meta_query_id.in_(meta_query_ids))
+        .all()
+    ):
+        gens_by_query.setdefault(gen.meta_query_id, []).append(gen)
 
-    return history_page
+    by_chat: dict[
+        uuid.UUID,
+        list[tuple[db_schemas.MetaQuery, db_schemas.Context, list[db_schemas.HadGeneration]]],
+    ] = {}
+    for chat_id, meta_query, context in rows:
+        by_chat.setdefault(chat_id, []).append(
+            (meta_query, context, gens_by_query.get(meta_query.meta_query_id, []))
+        )
+
+    return [(chat, by_chat[chat.chat_id]) for chat in chats if chat.chat_id in by_chat]
 
 
 def get_chats_for_user(db: Session, user_id: uuid.UUID) -> list[db_schemas.Chat]:
@@ -576,43 +579,40 @@ def get_chat_history(
     tuple[db_schemas.MetaQuery, db_schemas.Context, list[db_schemas.HadGeneration]]
 ]:
     """
-    Get the complete chat history for a specific chat ID.
+    Get the complete chat history for a specific chat ID in 2 batched queries.
     Returns a list of tuples containing (meta_query, context, generations)
     ordered by timestamp.
     """
-    # Get all chat queries for this chat
-    chat_queries = get_chat_queries_for_chat(db, chat_id)
-
-    # Get the chat metadata
-    chat = get_chat_by_id(db, chat_id)
-    if not chat:
+    rows = (
+        db.query(db_schemas.MetaQuery, db_schemas.Context)
+        .join(
+            db_schemas.ChatQuery,
+            db_schemas.ChatQuery.meta_query_id == db_schemas.MetaQuery.meta_query_id,
+        )
+        .join(
+            db_schemas.Context,
+            db_schemas.MetaQuery.context_id == db_schemas.Context.context_id,
+        )
+        .filter(db_schemas.ChatQuery.chat_id == chat_id)
+        .order_by(db_schemas.MetaQuery.timestamp.asc())
+        .all()
+    )
+    if not rows:
         return []
 
-    # Build the history
-    history = []
-    for chat_query in chat_queries:
-        # Get the meta query
-        meta_query = get_meta_query_by_id(db, chat_query.meta_query_id)
-        if not meta_query:
-            continue
+    meta_query_ids = [meta_query.meta_query_id for meta_query, _ in rows]
+    gens_by_query: dict[uuid.UUID, list[db_schemas.HadGeneration]] = {}
+    for gen in (
+        db.query(db_schemas.HadGeneration)
+        .filter(db_schemas.HadGeneration.meta_query_id.in_(meta_query_ids))
+        .all()
+    ):
+        gens_by_query.setdefault(gen.meta_query_id, []).append(gen)
 
-        # Get the context (contains user message)
-        context = get_context_by_id(db, meta_query.context_id)
-        if not context:
-            continue
-
-        # Get all generations for this query
-        generations = get_generations_by_meta_query_id(
-            db, str(meta_query.meta_query_id)
-        )
-
-        # Add to history
-        history.append((meta_query, context, generations))
-
-    # Sort by timestamp
-    history.sort(key=lambda x: x[0].timestamp)
-
-    return history
+    return [
+        (meta_query, context, gens_by_query.get(meta_query.meta_query_id, []))
+        for meta_query, context in rows
+    ]
 
 
 def delete_chat_cascade(db: Session, chat_id: uuid.UUID) -> bool:
@@ -955,6 +955,12 @@ def get_plugin_version_by_id(
 
 
 # Documentation Operations
+def encode_text(content: str):
+    from database.embedding_service import encode_text as _encode_text
+
+    return _encode_text(content)
+
+
 def create_documentation(
     db: Session, doc: Queries.CreateDocumentation
 ) -> db_schemas.Documentation:
@@ -1111,24 +1117,19 @@ def search_similar_documentation(
 
 
 def get_documentation_stats(db: Session) -> dict:
-    """Get statistics about documentation entries."""
-    total_docs = db.query(db_schemas.Documentation).count()
-
-    docs_with_embeddings = (
-        db.query(db_schemas.Documentation)
-        .filter(db_schemas.Documentation.embedding.isnot(None))
-        .count()
-    )
-
-    # Get language distribution
-    language_stats = (
+    """Get statistics about documentation entries in a single grouped scan."""
+    rows = (
         db.query(
             db_schemas.Documentation.language,
             func.count(db_schemas.Documentation.documentation_id),
+            func.count(db_schemas.Documentation.embedding),
         )
         .group_by(db_schemas.Documentation.language)
         .all()
     )
+    total_docs = sum(int(count) for _, count, _ in rows)
+    docs_with_embeddings = sum(int(emb_count) for _, _, emb_count in rows)
+    languages = {lang: int(count) for lang, count, _ in rows}
 
     return {
         "total_documents": total_docs,
@@ -1136,7 +1137,7 @@ def get_documentation_stats(db: Session) -> dict:
         "embedding_coverage": (
             docs_with_embeddings / total_docs if total_docs > 0 else 0
         ),
-        "languages": dict(language_stats),
+        "languages": languages,
     }
 
 
@@ -1233,7 +1234,7 @@ def create_agent_profile(
     a profile never stores a URL or a secret reference. ``commands_denylist``
     and ``harness_options`` are stored as canonical JSON text.
     """
-    validate_profile_release(db, release_id)
+    release_row = validate_profile_release(db, release_id)
     _validate_profile_configuration(
         db,
         name=name,
@@ -1249,6 +1250,7 @@ def create_agent_profile(
         commands_denylist=commands_denylist,
         command_timeout_seconds=command_timeout_seconds,
         harness_options=harness_options,
+        release_row=release_row,
     )
     profile = db_schemas.AgentProfile(
         profile_id=uuid.uuid4(),
@@ -1342,8 +1344,7 @@ def update_agent_profile(
     if profile is None:
         return None
     _assert_agent_profile_editable(db, profile_id)
-    if update_release_id:
-        validate_profile_release(db, release_id)
+    release_row = validate_profile_release(db, release_id) if update_release_id else None
     effective_temperature = (
         temperature
         if update_temperature or temperature is not None
@@ -1395,6 +1396,7 @@ def update_agent_profile(
         commands_denylist=effective_commands_denylist,
         command_timeout_seconds=effective_command_timeout_seconds,
         harness_options=effective_harness_options,
+        release_row=release_row,
     )
     if name is not None:
         profile.name = name
@@ -2188,6 +2190,8 @@ def append_agent_event(
         payload_json=payload_json,
     )
     if ignore_duplicate_source and source is not None and source_event_id is not None:
+        if event.created_at is None:
+            event.created_at = datetime.now()
         values = {
             column.name: getattr(event, column.name)
             for column in db_schemas.AgentEvent.__table__.columns
@@ -2210,6 +2214,40 @@ def append_agent_event(
     else:
         db.flush()
     return event
+
+
+def append_agent_events_bulk(
+    db: Session,
+    rows: List[dict],
+    *,
+    ignore_duplicate_source: bool = False,
+    commit: bool = False,
+) -> List[Optional[str]]:
+    """Bulk-insert ``agent_event`` rows in a single round-trip.
+
+    Returns the ``source_event_id`` of every row actually inserted; with
+    ``ignore_duplicate_source`` a row that collided with an existing source
+    identity is left out, so callers can tell exactly which ones were skipped.
+    """
+    if not rows:
+        return []
+    now = datetime.now()
+    valid_cols = {column.name for column in db_schemas.AgentEvent.__table__.columns}
+    prepared = []
+    for row in rows:
+        item = {k: v for k, v in row.items() if k in valid_cols}
+        item.setdefault("event_id", uuid.uuid4())
+        item.setdefault("created_at", now)
+        prepared.append(item)
+    stmt = pg_insert(db_schemas.AgentEvent).values(prepared)
+    if ignore_duplicate_source:
+        stmt = stmt.on_conflict_do_nothing(constraint="uq_agent_event_source_identity")
+    inserted_source_ids = list(
+        db.execute(stmt.returning(db_schemas.AgentEvent.source_event_id)).scalars().all()
+    )
+    if commit:
+        db.commit()
+    return inserted_source_ids
 
 
 # ── Agent edits (human-in-the-loop decisions) ───────────────────────────────
@@ -2240,10 +2278,10 @@ def upsert_agent_memory(
     session.
     """
     memory_json = json.dumps({"messages": messages}, sort_keys=True)
-    existing_memory = get_agent_memory_by_session_id(db, session_id)
     now = datetime.now()
-    if existing_memory is None:
-        agent_memory = db_schemas.AgentMemory(
+    stmt = (
+        pg_insert(db_schemas.AgentMemory)
+        .values(
             session_id=session_id,
             owner_user_id=owner_user_id,
             owner_project_id=owner_project_id,
@@ -2251,15 +2289,20 @@ def upsert_agent_memory(
             created_at=now,
             updated_at=now,
         )
-        db.add(agent_memory)
-    else:
-        existing_memory.owner_user_id = owner_user_id
-        existing_memory.owner_project_id = owner_project_id
-        existing_memory.memory_json = memory_json
-        existing_memory.updated_at = now
-        agent_memory = existing_memory
+        .on_conflict_do_update(
+            index_elements=["session_id"],
+            set_={
+                "owner_user_id": owner_user_id,
+                "owner_project_id": owner_project_id,
+                "memory_json": memory_json,
+                "updated_at": now,
+            },
+        )
+    )
+    db.execute(stmt)
     db.commit()
-    db.refresh(agent_memory)
+    agent_memory = db.get(db_schemas.AgentMemory, session_id)
+    assert agent_memory is not None
     return agent_memory
 
 

@@ -5,8 +5,8 @@ name: E2E harness
 # workspace with CODE4ME_E2E_WORKSPACE.
 #
 # Layers:
-#   backend  - 17 HTTP workflow steps against the disposable Compose stack
-#   browser  - 37 headless Chromium website checks + persisted read models
+#   backend  - 20 HTTP workflow steps against the disposable Compose stack
+#   browser  - 40 headless Chromium website checks + persisted read models
 #   plugin   - Kotlin IntelliJ fixture + HTTP workflow
 #   agents   - real Goose/Codex ACP probes (only inside `all`, which installs a
 #              pinned Goose; the harness itself never installs agents)
@@ -18,6 +18,17 @@ name: E2E harness
 #
 # The full IDE layer runs under Xvfb on a Linux runner. Pin the plugin ref for
 # that manual gate so its result identifies the exact pair of source commits.
+#
+# Lanes (`python -m code4me_e2e test --lane ...`, README "Lanes and readiness"):
+# a pull request here runs the `pr` lane on its head commit and the plugin's
+# same-named branch (the plugin's default branch when none exists). Other
+# workflows call this one (workflow_call) with serverRef, pluginRef and a lane:
+# the plugin repository's pull requests (`pr`), readiness-nightly.yml
+# (`nightly`) and readiness-candidate.yml (`candidate`, with the results of its
+# Windows chain and online release-train jobs as gates). Each lane run records
+# both commits and uploads its lane.json as the artifact lane-<lane>. A pull
+# request's commit is checked out through refs/pull/<number>/head (that ref also
+# carries a fork's commit) and must equal the pull request's head commit.
 
 on:
   workflow_dispatch:
@@ -34,12 +45,60 @@ on:
       pluginRef:
         description: Exact plugin commit SHA to test (required for plugin/all)
         required: false
+  workflow_call:
+    inputs:
+      serverRef:
+        description: Ref (branch, tag or 40-hex commit) of AISE-TUDelft/code4me2-server to test
+        type: string
+        required: true
+      pluginRef:
+        description: Ref of AISE-TUDelft/code4me2 to test (empty - the same-named branch, else the default branch)
+        type: string
+        required: false
+        default: ""
+      pluginCommit:
+        description: When set (40 hex), the plugin checkout of pluginRef must be exactly this commit
+        type: string
+        required: false
+        default: ""
+      lane:
+        description: Lane to run (pr, nightly or candidate)
+        type: string
+        required: false
+        default: pr
+      gates:
+        description: >-
+          Candidate lane only, and required there: the recorded gates, space-separated
+          (windows_chain=PASS|FAIL release_train_online=PASS|FAIL), passed as --gate arguments
+        type: string
+        required: false
+        default: ""
+      ideVersion:
+        description: >-
+          Nightly and candidate lanes only: the IDE version the UI layer launches (2026.2.2 or
+          2026.3.2), passed as --ide-version; the lane record names it and proves that version's
+          IDE claims only. Empty: the harness default. The artifacts get the version as a suffix.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      PLUGIN_CHECKOUT_TOKEN:
+        description: Optional token for a private AISE-TUDelft/code4me2 (public repositories need none)
+        required: false
+    outputs:
+      server_commit:
+        description: The code4me2-server commit the lane tested
+        value: ${{ jobs.lane.outputs.server_commit }}
+      plugin_commit:
+        description: The code4me2 commit the lane tested
+        value: ${{ jobs.lane.outputs.plugin_commit }}
   # The harness unit tests run whenever the harness or the backend it drives
   # changes; the `layer` job limits the Docker stack to the integration
   # branches, pull requests and manual runs.
   push:
     paths:
       - e2e/**
+      - release-train.json
       - .github/workflows/e2e.yml
       - src/**
       - "!src/website/**"
@@ -51,6 +110,7 @@ on:
   pull_request:
     paths:
       - e2e/**
+      - release-train.json
       - .github/workflows/e2e.yml
       - src/**
       - "!src/website/**"
@@ -60,13 +120,29 @@ on:
       - pyproject.toml
       - alembic.ini
 
+# A pull request, including one from a fork, gets read access only; nothing here
+# publishes, tags or deploys.
+permissions:
+  contents: read
+
+# The workflow's name keeps a called run (named after its caller) out of the
+# caller's own group.
 concurrency:
-  group: e2e-${{ github.ref }}
+  group: e2e-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # The Goose release the agents layer and the long lanes install, checked against
+  # the digest GitHub publishes for it. release-train.json (agents.goose) names the
+  # same pin; `python3 -m code4me_e2e.release_train` fails when they differ.
+  GOOSE_VERSION: "1.51.0"
+  GOOSE_SHA256: de5bf71c6bf470fbb55276de871bbbd65c844aa066d3b09b1552da83f8e367e2
 
 jobs:
   harness-tests:
     name: Harness unit tests
+    # A called run tests another commit: its lane runs these tests as its first leg.
+    if: ${{ !inputs.serverRef }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,8 +158,9 @@ jobs:
   layer:
     name: ${{ inputs.layer || 'backend' }} layer
     # Feature-branch pushes stop at the unit tests; dispatch the workflow (or
-    # open a pull request) to run the stack there.
-    if: github.event_name != 'push' || github.ref_name == 'test_draft' || github.ref_name == 'main'
+    # open a pull request) to run the stack there. A pull request runs the `pr`
+    # lane instead, whose backend leg is this layer.
+    if: ${{ !inputs.serverRef && github.event_name != 'pull_request' && (github.event_name != 'push' || github.ref_name == 'test_draft' || github.ref_name == 'main') }}
     runs-on: ubuntu-latest
     needs: harness-tests
     steps:
@@ -131,10 +208,8 @@ jobs:
       # targets (Goose 1.51), checked against the digest GitHub publishes for it.
       - name: Install the pinned Goose for the agents layer
         if: ${{ inputs.layer == 'all' }}
-        env:
-          GOOSE_URL: https://github.com/aaif-goose/goose/releases/download/v1.51.0/goose-x86_64-unknown-linux-gnu.tar.bz2
-          GOOSE_SHA256: de5bf71c6bf470fbb55276de871bbbd65c844aa066d3b09b1552da83f8e367e2
         run: |
+          GOOSE_URL="https://github.com/aaif-goose/goose/releases/download/v${GOOSE_VERSION}/goose-x86_64-unknown-linux-gnu.tar.bz2"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/goose.tar.bz2" "$GOOSE_URL"
           echo "$GOOSE_SHA256  $RUNNER_TEMP/goose.tar.bz2" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/goose"
@@ -202,4 +277,268 @@ jobs:
         with:
           name: code4me-e2e-report
           path: code4me2-server/e2e/runs/*/report.json
+          if-no-files-found: warn
+
+  lane:
+    # A pull request here: the `pr` lane on its head commit and the plugin's
+    # same-named branch (else the plugin's default branch). A caller names the
+    # refs and the lane. No secret beyond the default token is used.
+    name: ${{ inputs.lane || 'pr' }} lane
+    if: ${{ inputs.serverRef || github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    # The long lanes end with the IDE-layer steps (four more sandbox IDEs; parallel chats twenty times, a
+    # 10-minute login expiry and a 16-minute capability expiry), so they get most of a hosted job's 6 hours.
+    timeout-minutes: ${{ (inputs.lane || 'pr') == 'pr' && 150 || 330 }}
+    outputs:
+      server_commit: ${{ steps.commits.outputs.server_commit }}
+      plugin_commit: ${{ steps.commits.outputs.plugin_commit }}
+    env:
+      SERVER_REPOSITORY: AISE-TUDelft/code4me2-server
+      PLUGIN_REPOSITORY: AISE-TUDelft/code4me2
+      LANE: ${{ inputs.lane || 'pr' }}
+      IDE_VERSION: ${{ inputs.ideVersion }}
+    steps:
+      - name: Resolve the pair of refs
+        id: refs
+        env:
+          INPUT_SERVER_REF: ${{ inputs.serverRef }}
+          INPUT_PLUGIN_REF: ${{ inputs.pluginRef }}
+          INPUT_PLUGIN_COMMIT: ${{ inputs.pluginCommit }}
+          INPUT_GATES: ${{ inputs.gates }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          # Public repositories work with the default token; private ones need a
+          # PLUGIN_CHECKOUT_TOKEN repository secret (as in the layer job).
+          TOKEN: ${{ secrets.PLUGIN_CHECKOUT_TOKEN != '' && secrets.PLUGIN_CHECKOUT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          case "$LANE" in
+            pr|nightly|candidate) ;;
+            *) echo "::error::lane must be pr, nightly or candidate, not '$LANE'"; exit 1 ;;
+          esac
+          # Gates: only the candidate lane takes them, and it needs both. Each item is
+          # checked against the fixed pattern before it reaches a command line.
+          read -r -a items <<< "${INPUT_GATES:-}"
+          gates=""
+          seen=" "
+          for item in "${items[@]}"; do
+            if ! [[ "$item" =~ ^(windows_chain|release_train_online)=(PASS|FAIL)$ ]]; then
+              echo "::error::a gate must be windows_chain=PASS|FAIL or release_train_online=PASS|FAIL, not '$item'"
+              exit 1
+            fi
+            name="${item%%=*}"
+            if [[ "$seen" == *" $name "* ]]; then
+              echo "::error::gate $name given twice"
+              exit 1
+            fi
+            seen+="$name "
+            gates+="${gates:+ }$item"
+          done
+          if [ "$LANE" = candidate ]; then
+            if [[ "$seen" != *" windows_chain "* || "$seen" != *" release_train_online "* ]]; then
+              echo "::error::the candidate lane needs both gates (windows_chain and release_train_online)"
+              exit 1
+            fi
+          elif [ -n "$gates" ]; then
+            echo "::error::gates are accepted only with the candidate lane, not '$LANE'"
+            exit 1
+          fi
+          if [ -n "$INPUT_SERVER_REF" ]; then
+            server_ref="$INPUT_SERVER_REF"
+            server_commit=""
+          else
+            # This repository's own pull request: the pull ref also carries a fork's
+            # commit; the checkout must then be exactly the pull request's head.
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::no serverRef input and no pull request to test"
+              exit 1
+            fi
+            server_ref="refs/pull/$PR_NUMBER/head"
+            server_commit="$PR_HEAD_SHA"
+          fi
+          plugin_commit="${INPUT_PLUGIN_COMMIT,,}"
+          if [ -n "$plugin_commit" ] && ! [[ "$plugin_commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::pluginCommit must be 40 hex, not '$INPUT_PLUGIN_COMMIT'"
+            exit 1
+          fi
+          plugin_ref="$INPUT_PLUGIN_REF"
+          if [ -z "$plugin_ref" ]; then
+            remote="https://x-access-token:${TOKEN}@github.com/${PLUGIN_REPOSITORY}.git"
+            # --exit-code: 0 the branch exists, 2 it does not; anything else (auth,
+            # network, rate limit) is an error, never a reason to test another branch.
+            status=0
+            git ls-remote --exit-code --heads "$remote" "refs/heads/${BRANCH}" >/dev/null 2>"$RUNNER_TEMP/ls-remote.err" || status=$?
+            case "$status" in
+              0) plugin_ref="$BRANCH" ;;
+              2) plugin_ref="$(git ls-remote --symref "$remote" HEAD | awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2 }')" ;;
+              *)
+                sed -E 's#x-access-token:[^@]*@#x-access-token:***@#g' "$RUNNER_TEMP/ls-remote.err" >&2 || true
+                echo "::error::Could not check $PLUGIN_REPOSITORY for a branch named $BRANCH (git ls-remote exit code $status)"
+                exit 1
+                ;;
+            esac
+          fi
+          for ref in "$server_ref" "$plugin_ref"; do
+            if ! [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]]; then
+              echo "::error::not a usable ref: '$ref'"
+              exit 1
+            fi
+          done
+          {
+            echo "server_ref=$server_ref"
+            echo "plugin_ref=$plugin_ref"
+            echo "server_commit=$server_commit"
+            echo "plugin_commit=$plugin_commit"
+            echo "gates=$gates"
+          } >> "$GITHUB_OUTPUT"
+          echo "Server ref: $server_ref; plugin ref: $plugin_ref; lane: $LANE; gates: ${gates:-none}"
+      - name: Check out the server
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SERVER_REPOSITORY }}
+          ref: ${{ steps.refs.outputs.server_ref }}
+          path: code4me2-server
+          persist-credentials: false
+      - name: Check out the plugin as a workspace sibling
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PLUGIN_REPOSITORY }}
+          ref: ${{ steps.refs.outputs.plugin_ref }}
+          path: code4me2
+          token: ${{ secrets.PLUGIN_CHECKOUT_TOKEN != '' && secrets.PLUGIN_CHECKOUT_TOKEN || github.token }}
+          # The plugin's own Gradle build runs in the lane: never leave a token in .git/config.
+          persist-credentials: false
+      - name: Record both commits
+        id: commits
+        env:
+          SERVER_REF: ${{ steps.refs.outputs.server_ref }}
+          PLUGIN_REF: ${{ steps.refs.outputs.plugin_ref }}
+          EXPECTED_SERVER: ${{ steps.refs.outputs.server_commit }}
+          EXPECTED_PLUGIN: ${{ steps.refs.outputs.plugin_commit }}
+        run: |
+          set -euo pipefail
+          server_commit="$(git -C code4me2-server rev-parse HEAD)"
+          plugin_commit="$(git -C code4me2 rev-parse HEAD)"
+          # A ref given as a commit, and a pull request's head commit, must be exactly
+          # what was checked out.
+          check() {
+            if [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]] && [ "${1,,}" != "$2" ]; then
+              echo "::error::asked for $1 but checked out $2"
+              exit 1
+            fi
+          }
+          check "$SERVER_REF" "$server_commit"
+          check "$PLUGIN_REF" "$plugin_commit"
+          check "$EXPECTED_SERVER" "$server_commit"
+          check "$EXPECTED_PLUGIN" "$plugin_commit"
+          echo "server_commit=$server_commit" >> "$GITHUB_OUTPUT"
+          echo "plugin_commit=$plugin_commit" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $LANE lane on the exact pair"
+            echo "- code4me2-server \`$server_commit\` (ref \`$SERVER_REF\`)"
+            echo "- code4me2 \`$plugin_commit\` (ref \`$PLUGIN_REF\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the disposable backend image
+        run: docker build -f code4me2-server/Dockerfile.cpu -t code4me2-server-backend:latest code4me2-server
+      # The long lanes add the plugin, browser, agents and IDE legs. Nothing here
+      # installs into the two checkouts: the candidate lane refuses a dirty tree,
+      # so the harness provisions its native Python in e2e/.venv (ignored by Git).
+      - name: Install Xvfb and Playwright for the long lanes
+        if: ${{ env.LANE != 'pr' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          python -m venv "$RUNNER_TEMP/browser-venv"
+          "$RUNNER_TEMP/browser-venv/bin/python" -m pip install --quiet playwright
+          "$RUNNER_TEMP/browser-venv/bin/python" -m playwright install --with-deps chromium
+      - uses: actions/setup-node@v4
+        if: ${{ env.LANE != 'pr' }}
+        with:
+          node-version: "22"
+      - name: Install the pinned Goose for the agents leg
+        if: ${{ env.LANE != 'pr' }}
+        run: |
+          GOOSE_URL="https://github.com/aaif-goose/goose/releases/download/v${GOOSE_VERSION}/goose-x86_64-unknown-linux-gnu.tar.bz2"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/goose.tar.bz2" "$GOOSE_URL"
+          echo "$GOOSE_SHA256  $RUNNER_TEMP/goose.tar.bz2" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/goose"
+          tar -xjf "$RUNNER_TEMP/goose.tar.bz2" -C "$RUNNER_TEMP/goose"
+          "$RUNNER_TEMP/goose/goose" --version
+          echo "CODE4ME_E2E_GOOSE_EXECUTABLE=$RUNNER_TEMP/goose/goose" >> "$GITHUB_ENV"
+      - name: Run the lane
+        working-directory: code4me2-server/e2e
+        env:
+          CODE4ME_E2E_WORKSPACE: ${{ github.workspace }}
+          # Validated in the first step: windows_chain=... release_train_online=... or empty.
+          GATES: ${{ steps.refs.outputs.gates }}
+          CODE4ME_E2E_BROWSER_PYTHON: ${{ env.LANE != 'pr' && format('{0}/browser-venv/bin/python', runner.temp) || '' }}
+        # As in the layer job: the backend reaches the stub provider only when it
+        # listens on all interfaces. The long lanes open an IDE under Xvfb.
+        run: |
+          set -uo pipefail
+          command=(python -m code4me_e2e test --lane "$LANE" --run-dir "$RUNNER_TEMP/lane-run" --set stack.stub_host=0.0.0.0 --json)
+          case "${IDE_VERSION:-}" in
+            "") ;;
+            2026.2.2|2026.3.2)
+              if [ "$LANE" = pr ]; then
+                echo "::error::ideVersion belongs to the nightly and candidate lanes, not pr"
+                exit 1
+              fi
+              command+=(--ide-version "$IDE_VERSION") ;;
+            *) echo "::error::ideVersion must be 2026.2.2 or 2026.3.2, not '$IDE_VERSION'"; exit 1 ;;
+          esac
+          read -r -a gates <<< "${GATES:-}"
+          for gate in "${gates[@]}"; do
+            command+=(--gate "$gate")
+          done
+          if [ "$LANE" != pr ]; then
+            command=(xvfb-run -a "${command[@]}")
+          fi
+          "${command[@]}"
+      - name: Summarize the legs
+        if: ${{ always() }}
+        run: |
+          python3 - "$RUNNER_TEMP/lane-run/lane.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          if not path.is_file():
+              print("No lane.json was written: the lane refused to start or stopped early (see the log).")
+              raise SystemExit(0)
+          record = json.loads(path.read_text())
+          print("| leg | status | seconds | reason |")
+          print("| --- | --- | ---: | --- |")
+          for leg in record["legs"]:
+              reason = " ".join(str(leg.get("reason") or "").split()).replace("|", "/")
+              print(f"| {leg['id']} | {leg['status']} | {leg['seconds']} | {reason} |")
+          print(f"\nok: {record['ok']}; the tree changed during the run: {record['tree_changed_during_run']}")
+          PY
+      - name: Upload the lane record
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: lane-${{ env.LANE }}${{ inputs.ideVersion && format('-{0}', inputs.ideVersion) || '' }}
+          path: ${{ runner.temp }}/lane-run/lane.json
+          if-no-files-found: warn
+      - name: Upload the legs' reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-lane-${{ env.LANE }}${{ inputs.ideVersion && format('-{0}', inputs.ideVersion) || '' }}
+          path: |
+            ${{ runner.temp }}/lane-run/*/report.json
+            ${{ runner.temp }}/lane-run/chain/chain-report/report.json
+            ${{ runner.temp }}/lane-run/ide_steps/*/run/report.json
+            ${{ runner.temp }}/lane-run/ide_steps/*/run/diagnostics/**
           if-no-files-found: warn

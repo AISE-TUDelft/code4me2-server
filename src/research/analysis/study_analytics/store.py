@@ -10,11 +10,12 @@ joins login identity (``research_participant``/``user``) and nothing writes.
 
 from __future__ import annotations
 
+from itertools import groupby
 import math
 import sys
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import String, and_, cast, func, literal_column, not_, or_, select, text
+from sqlalchemy import String, and_, case, cast, func, literal_column, not_, or_, select, text
 
 from database.research_schemas import (
     ResearchEnrollment,
@@ -23,6 +24,7 @@ from database.research_schemas import (
     StudyAssignment,
 )
 from database.research_schemas import ResearchSessionV1 as ResearchSessionRow
+from research.analysis.ide_actor import ACTOR_KIND_KEY, EDIT_BUCKETS, PARTICIPANT, actor_bucket_sql
 from research.telemetry.chat_lifecycle import REVISE_OPTION_ID
 
 from .metrics import (
@@ -31,6 +33,8 @@ from .metrics import (
     IDE_SOURCE,
     MAX_TIMELINE,
     PERMISSION_DECIDED_EVENT,
+    PERMISSION_REQUESTED_EVENT,
+    PLAN_EVENT,
     PROMPT_EVENT,
     RELAY_SOURCE,
     TIMELINE_EXCLUDED_EVENT_TYPES,
@@ -50,12 +54,14 @@ from .models import (
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Collection
+    from collections.abc import Collection, Iterator
 
     from sqlalchemy.orm import Session
 
 __all__ = [
     "enrollment_study_id",
+    "iter_events",
+    "iter_events_by_enrollment",
     "load_daily_event_counts",
     "load_events",
     "load_study_frame",
@@ -112,16 +118,28 @@ _EVENT_COLUMNS = (
     _metric("latency_ms"),
     _payload("plan_size"),
     # A small list of {"status", "count"} records (plan entry text is never
-    # captured); null on every other event type.
-    _ENVELOPE["payload"]["plan_status_counts"],
+    # captured); gate JSONB extraction to plan.updated events only.
+    case(
+        (ResearchEvent.event_type == PLAN_EVENT, _ENVELOPE["payload"]["plan_status_counts"]),
+        else_=None,
+    ),
     # The ACP chat and its lifecycle (research.telemetry.chat_lifecycle).
     _payload("session_id"),
     _payload("acp_method"),
     _payload("end_reason"),
     _payload("selected_option_id"),
-    func.coalesce(
-        _ENVELOPE["payload"]["options"].contains([{"option_id": REVISE_OPTION_ID}]), False
+    case(
+        (
+            ResearchEvent.event_type == PERMISSION_REQUESTED_EVENT,
+            func.coalesce(
+                _ENVELOPE["payload"]["options"].contains([{"option_id": REVISE_OPTION_ID}]),
+                False,
+            ),
+        ),
+        else_=False,
     ),
+    # Who made an IDE event (research.analysis.ide_actor); read on IDE events only.
+    case((ResearchEvent.source == IDE_SOURCE, _payload(ACTOR_KIND_KEY)), else_=None),
 )
 
 
@@ -214,6 +232,7 @@ def _event_row(row: Any) -> EventRow:
         end_reason,
         selected_option_id,
         offers_revise,
+        actor_kind,
     ) = tuple(row)
     return EventRow(
         event_type=event_type,
@@ -246,6 +265,7 @@ def _event_row(row: Any) -> EventRow:
         end_reason=end_reason,
         selected_option_id=selected_option_id,
         offers_revise=bool(offers_revise),
+        actor_kind=actor_kind,
     )
 
 
@@ -357,24 +377,17 @@ def load_study_frame(
     ]
 
     assignment_snapshot = StudyAssignment.profile_snapshot_json
-    assignment_statement = (
-        select(
-            StudyAssignment.enrollment_id,
-            StudyAssignment.agent_profile_id,
-            StudyAssignment.status,
-            StudyAssignment.assigned_at,
-            assignment_snapshot["name"].astext,
-            assignment_snapshot["model"].astext,
-            assignment_snapshot["framework_version"].astext,
-            assignment_snapshot["max_context_tokens"].astext,
-            StudyAssignment.strategy,
-        )
-        .join(
-            ResearchEnrollment,
-            StudyAssignment.enrollment_id == ResearchEnrollment.enrollment_id,
-        )
-        .where(ResearchEnrollment.study_id == study_id)
-    )
+    assignment_statement = select(
+        StudyAssignment.enrollment_id,
+        StudyAssignment.agent_profile_id,
+        StudyAssignment.status,
+        StudyAssignment.assigned_at,
+        assignment_snapshot["name"].astext,
+        assignment_snapshot["model"].astext,
+        assignment_snapshot["framework_version"].astext,
+        assignment_snapshot["max_context_tokens"].astext,
+        StudyAssignment.strategy,
+    ).where(StudyAssignment.study_id == study_id)
     if enrollment_id is not None:
         assignment_statement = assignment_statement.where(
             StudyAssignment.enrollment_id == enrollment_id
@@ -404,24 +417,17 @@ def load_study_frame(
         ) in session.execute(assignment_statement).all()
     ]
 
-    session_statement = (
-        select(
-            ResearchSessionRow.session_id,
-            ResearchSessionRow.enrollment_id,
-            ResearchSessionRow.state,
-            ResearchSessionRow.opened_at,
-            ResearchSessionRow.closed_at,
-            ResearchSessionRow.last_activity_at,
-            ResearchSessionRow.last_heartbeat_at,
-            ResearchSessionRow.close_reason,
-            ResearchSessionRow.created_at,
-        )
-        .join(
-            ResearchEnrollment,
-            ResearchSessionRow.enrollment_id == ResearchEnrollment.enrollment_id,
-        )
-        .where(ResearchEnrollment.study_id == study_id)
-    )
+    session_statement = select(
+        ResearchSessionRow.session_id,
+        ResearchSessionRow.enrollment_id,
+        ResearchSessionRow.state,
+        ResearchSessionRow.opened_at,
+        ResearchSessionRow.closed_at,
+        ResearchSessionRow.last_activity_at,
+        ResearchSessionRow.last_heartbeat_at,
+        ResearchSessionRow.close_reason,
+        ResearchSessionRow.created_at,
+    ).where(ResearchSessionRow.study_id == study_id)
     if enrollment_id is not None:
         session_statement = session_statement.where(
             ResearchSessionRow.enrollment_id == enrollment_id
@@ -455,15 +461,15 @@ def load_study_frame(
     )
 
 
-def load_events(
+def iter_events(
     session: Session,
     study_id: uuid.UUID,
     *,
     enrollment_id: Optional[uuid.UUID] = None,
     enrollment_ids: Optional[Collection[uuid.UUID]] = None,
     window: Optional[DateWindow] = None,
-) -> list[EventRow]:
-    """The metadata-only events the metric set reads (chunks excluded)."""
+) -> Iterator[EventRow]:
+    """Stream metadata-only analytic events (chunks excluded) in chronological order."""
     statement = _scoped(
         select(*_EVENT_COLUMNS),
         study_id,
@@ -486,7 +492,63 @@ def load_events(
     # study); this query is always read to the end, so plan it as one.
     session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
     result = session.execute(statement.execution_options(yield_per=_EVENT_BATCH_SIZE))
-    return [_event_row(row) for row in result]
+    for row in result:
+        yield _event_row(row)
+
+
+def load_events(
+    session: Session,
+    study_id: uuid.UUID,
+    *,
+    enrollment_id: Optional[uuid.UUID] = None,
+    enrollment_ids: Optional[Collection[uuid.UUID]] = None,
+    window: Optional[DateWindow] = None,
+) -> list[EventRow]:
+    """The metadata-only events the metric set reads (chunks excluded)."""
+    return list(
+        iter_events(
+            session,
+            study_id,
+            enrollment_id=enrollment_id,
+            enrollment_ids=enrollment_ids,
+            window=window,
+        )
+    )
+
+
+def iter_events_by_enrollment(
+    session: Session,
+    study_id: uuid.UUID,
+    *,
+    enrollment_ids: Optional[Collection[uuid.UUID]] = None,
+    window: Optional[DateWindow] = None,
+) -> Iterator[tuple[str, list[EventRow]]]:
+    """Stream analytic events grouped by enrollment_id in one index-ordered scan.
+
+    Holds only one enrollment's events in memory at a time, aligning with
+    ``idx_research_event_study_enrollment_occurred_at`` so longitudinal studies
+    with hundreds of participants stay bounded by the largest single enrollment.
+    """
+    statement = _scoped(
+        select(*_EVENT_COLUMNS),
+        study_id,
+        enrollment_ids=enrollment_ids,
+        window=window,
+    ).where(
+        ResearchEvent.event_type.in_(sorted(ANALYTIC_EVENT_TYPES)),
+        not_(_chunk_clause()),
+    )
+    statement = statement.order_by(
+        ResearchEvent.enrollment_id.asc(),
+        ResearchEvent.occurred_at.asc(),
+        ResearchEvent.emitter_id.asc(),
+        ResearchEvent.emitter_sequence.asc(),
+    )
+    session.execute(text("SET LOCAL cursor_tuple_fraction = 1.0"))
+    result = session.execute(statement.execution_options(yield_per=_EVENT_BATCH_SIZE))
+    for enrollment_key, group in groupby(result, key=lambda r: r[0] or ""):
+        if enrollment_key:
+            yield enrollment_key, [_event_row(row) for row in group]
 
 
 def load_timeline(
@@ -528,37 +590,45 @@ def load_daily_event_counts(
     enrollment_ids: Optional[Collection[uuid.UUID]] = None,
     window: Optional[DateWindow] = None,
 ) -> list[DailyEventCount]:
-    """Per-enrollment, per-UTC-date counts over every retained event."""
+    """Per-enrollment, per-UTC-date counts over every retained event.
+
+    IDE document changes are counted per actor bucket (no valid mark:
+    ``unmarked``); ``ide_edits`` is the participant-marked count.
+    """
     day = func.date(func.timezone(literal_column("'UTC'"), ResearchEvent.occurred_at))
+    ide_edit = and_(
+        ResearchEvent.event_type == DOCUMENT_CHANGED_EVENT,
+        ResearchEvent.source == IDE_SOURCE,
+    )
+    actor = actor_bucket_sql(_payload(ACTOR_KIND_KEY))
     statement = _scoped(
         select(
             ResearchEvent.enrollment_id,
             day,
             func.count(),
-            func.count().filter(
-                and_(
-                    ResearchEvent.event_type == DOCUMENT_CHANGED_EVENT,
-                    ResearchEvent.source == IDE_SOURCE,
-                )
-            ),
             func.min(ResearchEvent.occurred_at),
             func.max(ResearchEvent.occurred_at),
+            *(func.count().filter(and_(ide_edit, actor == bucket)) for bucket in EDIT_BUCKETS),
         ),
         study_id,
         enrollment_id=enrollment_id,
         enrollment_ids=enrollment_ids,
         window=window,
     ).group_by(ResearchEvent.enrollment_id, day)
-    return [
-        DailyEventCount(
-            enrollment_id=str(row_enrollment_id),
-            day=row_day,
-            events=int(events or 0),
-            ide_edits=int(ide_edits or 0),
-            first_at=first_at,
-            last_at=last_at,
+    counts = []
+    for row_enrollment_id, row_day, events, first_at, last_at, *by_actor in session.execute(
+        statement
+    ).all():
+        edits = {bucket: int(count or 0) for bucket, count in zip(EDIT_BUCKETS, by_actor)}
+        counts.append(
+            DailyEventCount(
+                enrollment_id=str(row_enrollment_id),
+                day=row_day,
+                events=int(events or 0),
+                ide_edits=edits[PARTICIPANT],
+                ide_edits_by_actor=edits,
+                first_at=first_at,
+                last_at=last_at,
+            )
         )
-        for row_enrollment_id, row_day, events, ide_edits, first_at, last_at in session.execute(
-            statement
-        ).all()
-    ]
+    return counts

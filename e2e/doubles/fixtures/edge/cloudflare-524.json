@@ -1,0 +1,14 @@
+{
+  "id": "cloudflare-524",
+  "status": 524,
+  "headers": {
+    "Content-Type": "text/html; charset=UTF-8"
+  },
+  "body_file": "cloudflare-524.html",
+  "provenance": {
+    "kind": "constructed",
+    "source": "written for the readiness gate; status and title ('Error 524: a timeout occurred') follow https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-524/ (read 2026-12-19, page modified 2026-07-23)",
+    "date": "2026-12-19",
+    "notes": "The HTML resembles Cloudflare's default error page in structure only; its wording is written here and the Ray ID is a placeholder. Cloudflare serves an HTML page when the client sends no Accept header, */* or text/html (https://developers.cloudflare.com/fundamentals/reference/error-responses/, modified 2026-05-05). Not a capture."
+  }
+}

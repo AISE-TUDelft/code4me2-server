@@ -1,0 +1,21 @@
+{
+  "id": "provider-malformed-body",
+  "description": "The first attempt is an HTTP 200 whose JSON body is cut off; the next attempt answers.",
+  "variables": {
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "answer",
+      "text": "Answered after a broken body. ${answer_token}",
+      "faults": [
+        {
+          "attempts": [
+            1
+          ],
+          "malformed": "truncated_json"
+        }
+      ]
+    }
+  ]
+}

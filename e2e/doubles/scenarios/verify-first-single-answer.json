@@ -1,0 +1,36 @@
+{
+  "id": "verify-first-single-answer",
+  "description": "The dcf4b2d regression. The model writes a file without running a command and answers; asked again (the runtime's verify-first note follows that answer in the request), it answers a second time, restating the first.",
+  "variables": {
+    "file_name": "verified-by-agent.txt",
+    "file_content": "written before any command ran C4M-VERIFY-SAMPLE\n",
+    "first_token": "C4M-FIRST-ANSWER-SAMPLE",
+    "second_token": "C4M-SECOND-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "change",
+      "tool_calls": [
+        {
+          "id": "verify-first-write",
+          "name": "write_file",
+          "arguments": {
+            "path": "${file_name}",
+            "content": "${file_content}"
+          },
+          "expect": {
+            "kind": "success"
+          }
+        }
+      ]
+    },
+    {
+      "id": "first-answer",
+      "text": "Done: I wrote ${file_name}. ${first_token}"
+    },
+    {
+      "id": "second-answer",
+      "text": "Done: I wrote ${file_name}; no test applies, so open it to check. ${second_token}"
+    }
+  ]
+}

@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import ResearchJoin from "../ResearchJoin";
 import * as api from "../../../utils/api";
+import { formatDate } from "../../../utils/format";
 import { RESEARCH_JOIN_INTENT_KEY } from "../ResearchJoin";
 
 jest.mock("../../../utils/api");
@@ -130,6 +131,11 @@ const ACTIVE_ENROLLMENT = {
   activity: { prompts: 12, tool_calls: 40, last_event_at: "2026-09-23T12:00:00Z" },
 };
 
+// Still ACTIVE after its end date: the server does not close it by itself.
+const ENDED_ENROLLMENT = { ...ACTIVE_ENROLLMENT, study: { ...ACTIVE_ENROLLMENT.study, ends_at: "2020-01-01T00:00:00Z" } };
+
+const SECOND_STUDY = { ok: true, data: { study: { studyId: "s-2", name: "Second study" }, consentText: "I agree." } };
+
 test("My studies shows the current study, what it collects and setup steps", async () => {
   api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT] });
 
@@ -146,6 +152,18 @@ test("My studies shows the current study, what it collects and setup steps", asy
   expect(screen.queryByLabelText("Join code")).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: /enter a join code/i }));
   expect(screen.getByLabelText("Join code")).toBeInTheDocument();
+});
+
+test.each([
+  ["a connected IDE without activity", { total: 2, active: 1, last_activity_at: null }, "Connected, no activity yet"],
+  ["no IDE session", { total: 0, active: 0, last_activity_at: null }, "No IDE session yet"],
+])("My studies tells %s apart", async (_label, sessions, detail) => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [{ ...ACTIVE_ENROLLMENT, sessions }] });
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/my-studies");
+
+  expect(await screen.findByText(detail)).toBeInTheDocument();
+  expect(screen.queryByText(/Last active/)).not.toBeInTheDocument();
 });
 
 test("My studies lists content capture whenever the study stores content", async () => {
@@ -224,6 +242,205 @@ test("the join route always shows the join form, even with an active study", asy
 
   expect(await screen.findByText("Context window pilot")).toBeInTheDocument();
   expect(screen.getByLabelText("Join code")).toBeInTheDocument();
+});
+
+test("an active participant entering another study's code is told how to leave, not asked for consent", async () => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT] });
+  api.resolveResearchJoinCode.mockResolvedValue({
+    ok: true,
+    data: { study: { studyId: "s-2", name: "Second study" }, consentText: "I agree." },
+  });
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Context window pilot")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN5678" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  await screen.findByText(/so you can't join “Second study” yet/);
+  // The warning is the only status on the page: the review notice is not shown.
+  expect(screen.getByRole("status")).toHaveTextContent(
+    `You are taking part in “Context window pilot”. You can take part in one study at a time, so you can't join “Second study” yet. Wait until your current study ends on ${formatDate(ACTIVE_ENROLLMENT.study.ends_at)}, or withdraw from it in Privacy & data (you cannot undo this or rejoin it). Withdrawing turns off data collection; turn it back on before you join. Data already collected stays stored unless you erase it.`,
+  );
+  expect(screen.getByRole("link", { name: "Privacy & data" })).toHaveAttribute("href", "/settings/privacy");
+  expect(screen.queryByRole("button", { name: "Accept and join" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  expect(screen.queryByText("I agree.")).not.toBeInTheDocument();
+  expect(api.redeemResearchJoinCode).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Use a different code" }));
+  expect(screen.queryByText(/can't join “Second study”/)).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Join code")).not.toBeDisabled();
+});
+
+test("an active participant entering their own study's code still sees the review", async () => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT] });
+  api.resolveResearchJoinCode.mockResolvedValue({
+    ok: true,
+    data: { study: { studyId: "s-1", name: "Context window pilot" }, consentText: "I agree." },
+  });
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Context window pilot")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN1234" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  expect(await screen.findByRole("button", { name: "Accept and join" })).toBeInTheDocument();
+  expect(screen.getByText("I agree.")).toBeInTheDocument();
+  expect(screen.getByRole("checkbox")).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("Review the study details and accept consent to join.");
+  expect(screen.queryByText(/can't join/)).not.toBeInTheDocument();
+});
+
+test("a current study past its end date must be closed by the research team, not waited out or withdrawn from", async () => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ENDED_ENROLLMENT] });
+  api.resolveResearchJoinCode.mockResolvedValue(SECOND_STUDY);
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Context window pilot")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN5678" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  await screen.findByText(/so you can't join “Second study” yet/);
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "You are taking part in “Context window pilot”. You can take part in one study at a time, so you can't join “Second study” yet. Your current study has passed its end date but is still open on the platform: ask the research team to close it, quoting your participant code P-7F3A.",
+  );
+  expect(screen.getByRole("status")).not.toHaveTextContent(/wait|withdraw/i);
+  expect(screen.queryByRole("link", { name: "Privacy & data" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Accept and join" })).not.toBeInTheDocument();
+});
+
+test("a code for a study taken part in before cannot be joined again, so withdrawing is not suggested", async () => {
+  const earlier = {
+    ...ACTIVE_ENROLLMENT,
+    enrollment_id: "e-0",
+    participant_code: "P-0001",
+    study_id: "s-2",
+    status: "COMPLETED",
+    study: { ...ACTIVE_ENROLLMENT.study, study_id: "s-2", name: "Second study" },
+  };
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT, earlier] });
+  api.resolveResearchJoinCode.mockResolvedValue(SECOND_STUDY);
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Previous studies")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN5678" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  await screen.findByText(/cannot join it again/);
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "You have already taken part in “Second study” and cannot join it again.",
+  );
+  expect(screen.getByRole("status")).not.toHaveTextContent(/wait|withdraw/i);
+  expect(screen.queryByRole("link", { name: "Privacy & data" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Accept and join" })).not.toBeInTheDocument();
+});
+
+test("the enrollment list is refreshed with the code, so a study left since the page loaded no longer blocks", async () => {
+  api.getMyResearchEnrollments
+    .mockResolvedValue({ ok: true, data: [{ ...ACTIVE_ENROLLMENT, status: "WITHDRAWN" }] })
+    .mockResolvedValueOnce({ ok: true, data: [ACTIVE_ENROLLMENT] });
+  api.resolveResearchJoinCode.mockResolvedValue(SECOND_STUDY);
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Install Goose")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN5678" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  expect(await screen.findByRole("button", { name: "Accept and join" })).toBeInTheDocument();
+  expect(screen.queryByText(/can't join/)).not.toBeInTheDocument();
+  expect(api.getMyResearchEnrollments).toHaveBeenCalledTimes(2);
+  // The page shows the fresh list too.
+  expect(screen.getByText("Withdrawn by you")).toBeInTheDocument();
+  expect(screen.queryByText("Install Goose")).not.toBeInTheDocument();
+});
+
+test.each([
+  ["an error", () => api.getMyResearchEnrollments.mockResolvedValueOnce({ ok: false, status: 503, error: "unavailable" })],
+  ["a thrown error", () => api.getMyResearchEnrollments.mockRejectedValueOnce(new Error("network down"))],
+])("when refreshing the enrollment list fails with %s, the review is shown and the server decides", async (_label, fail) => {
+  api.getMyResearchEnrollments.mockResolvedValueOnce({ ok: true, data: [ACTIVE_ENROLLMENT] });
+  fail();
+  api.resolveResearchJoinCode.mockResolvedValue(SECOND_STUDY);
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Install Goose")).toBeInTheDocument();
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN5678" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+
+  expect(await screen.findByRole("button", { name: "Accept and join" })).toBeInTheDocument();
+  expect(screen.getByText("I agree.")).toBeInTheDocument();
+  expect(screen.queryByText(/can't join/)).not.toBeInTheDocument();
+  expect(api.getMyResearchEnrollments).toHaveBeenCalledTimes(2);
+});
+
+test("a blocked code stays remembered for after leaving the current study, and is dropped once it opens the review", async () => {
+  // A join intent saved before the login redirect.
+  sessionStorage.setItem(RESEARCH_JOIN_INTENT_KEY, "JOIN5678");
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT] });
+  api.resolveResearchJoinCode.mockResolvedValue(SECOND_STUDY);
+
+  const { unmount } = renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Install Goose")).toBeInTheDocument();
+  expect(screen.getByLabelText("Join code")).toHaveValue("JOIN5678");
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+  await screen.findByText(/so you can't join “Second study” yet/);
+  expect(sessionStorage.getItem(RESEARCH_JOIN_INTENT_KEY)).toBe("JOIN5678");
+  unmount();
+
+  // Back after withdrawing: the code is filled in again and now opens the review.
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [{ ...ACTIVE_ENROLLMENT, status: "WITHDRAWN" }] });
+  renderJoin({ user: { email: "p@example.com" } }, "/research/join");
+  expect(await screen.findByText("Previous studies")).toBeInTheDocument();
+  expect(screen.getByLabelText("Join code")).toHaveValue("JOIN5678");
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+  expect(await screen.findByRole("button", { name: "Accept and join" })).toBeInTheDocument();
+  expect(sessionStorage.getItem(RESEARCH_JOIN_INTENT_KEY)).toBeNull();
+});
+
+test("the active-enrollment refusal points to Privacy & data", async () => {
+  api.resolveResearchJoinCode.mockResolvedValue({ ok: true, data: { study: { name: "Pilot study" }, consentText: "I agree." } });
+  api.redeemResearchJoinCode.mockResolvedValue({
+    ok: false,
+    status: 409,
+    code: "ACTIVE_ENROLLMENT_EXISTS",
+    error: "an active enrollment already exists",
+  });
+  renderJoin({ user: { email: "p@example.com" } });
+  fireEvent.change(screen.getByLabelText("Join code"), { target: { value: "JOIN1234" } });
+  fireEvent.click(screen.getByRole("button", { name: "Review study" }));
+  fireEvent.click(await screen.findByRole("checkbox"));
+  fireEvent.click(screen.getByRole("button", { name: "Accept and join" }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "You are already taking part in another study, and you can take part in one study at a time. Wait until it ends, or withdraw from it in Privacy & data (you cannot undo this or rejoin it); if its end date has passed, ask the research team to close it instead. Withdrawing turns off data collection; turn it back on before you join. Data already collected stays stored unless you erase it.",
+  );
+  expect(screen.getByRole("link", { name: "Privacy & data" })).toHaveAttribute("href", "/settings/privacy");
+});
+
+test("My studies says the current study must end or be withdrawn from before joining another", async () => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ACTIVE_ENROLLMENT] });
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/my-studies");
+
+  const invitation = await screen.findByText(/To join another, wait until this one ends/);
+  expect(invitation).toHaveTextContent(
+    `You can take part in one study at a time. To join another, wait until this one ends on ${formatDate(ACTIVE_ENROLLMENT.study.ends_at)} or withdraw from it in Privacy & data first (you cannot undo this or rejoin it).`,
+  );
+  expect(screen.getByRole("link", { name: "Privacy & data" })).toHaveAttribute("href", "/settings/privacy");
+  expect(screen.getByRole("button", { name: /enter a join code/i })).toBeInTheDocument();
+});
+
+test("My studies asks for a study past its end date to be closed before joining another", async () => {
+  api.getMyResearchEnrollments.mockResolvedValue({ ok: true, data: [ENDED_ENROLLMENT] });
+
+  renderJoin({ user: { email: "p@example.com" } }, "/research/my-studies");
+
+  const invitation = await screen.findByText(/has passed its end date/);
+  expect(invitation).toHaveTextContent(
+    "You can take part in one study at a time. This one has passed its end date but is still open on the platform: to join another, ask the research team to close it, quoting your participant code P-7F3A.",
+  );
+  expect(invitation).not.toHaveTextContent(/wait|withdraw/i);
+  expect(screen.queryByRole("link", { name: "Privacy & data" })).not.toBeInTheDocument();
 });
 
 test("earlier studies are listed with their final status", async () => {

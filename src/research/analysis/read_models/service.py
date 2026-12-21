@@ -11,6 +11,7 @@ from research.telemetry.projections.service import coverage_by_family, derive_ev
 from .models import (
     DerivedMetricV1,
     EnrollmentCoverageV1,
+    FamilyCoverage,
     ParticipantAssignmentV1,
     ParticipantCoverageRowV1,
     ParticipantEventCoverageV1,
@@ -27,9 +28,12 @@ if TYPE_CHECKING:
 __all__ = [
     "build_derived_metrics",
     "build_enrollment_coverage",
+    "build_enrollment_coverage_from_counts",
     "build_participant_coverage",
+    "build_participant_coverage_from_aggregates",
     "build_study_summary",
     "build_telemetry_coverage",
+    "build_telemetry_coverage_from_counts",
     "population_definition",
 ]
 
@@ -60,6 +64,23 @@ def build_study_summary(study: Any, profiles: Iterable[Any] = ()) -> StudySummar
     )
 
 
+def build_enrollment_coverage_from_counts(
+    status_counts: dict[str, int],
+    *,
+    study_id: UUID,
+    population: str = "enrolled",
+) -> EnrollmentCoverageV1:
+    total = sum(status_counts.values())
+    return EnrollmentCoverageV1(
+        study_id=study_id,
+        population=population,
+        total_enrollments=total,
+        status_counts=dict(status_counts),
+        coverage=CoverageState.AVAILABLE if total else CoverageState.UNAVAILABLE,
+        coverage_reason=None if total else "no enrollments in population",
+    )
+
+
 def build_enrollment_coverage(
     enrollments: Iterable[Any],
     *,
@@ -67,18 +88,47 @@ def build_enrollment_coverage(
     population: str = "enrolled",
 ) -> EnrollmentCoverageV1:
     status_counts: dict[str, int] = {}
-    total = 0
     for enrollment in enrollments:
-        total += 1
         status = _status_value(enrollment.status)
         status_counts[status] = status_counts.get(status, 0) + 1
-    return EnrollmentCoverageV1(
+    return build_enrollment_coverage_from_counts(
+        status_counts, study_id=study_id, population=population
+    )
+
+
+def build_telemetry_coverage_from_counts(
+    rows: Iterable[tuple[str, str, int]],
+    *,
+    study_id: UUID,
+    population: str = "all_events",
+    computed_at: Optional[datetime] = None,
+) -> TelemetryCoverageV1:
+    counts: dict[str, dict[str, int]] = {}
+    total = 0
+    for family, state, count in rows:
+        total += count
+        bucket = counts.setdefault(family, {s.value: 0 for s in CoverageState})
+        bucket[state] = bucket.get(state, 0) + count
+
+    families = [
+        FamilyCoverage(
+            family=family,
+            total=sum(bucket.values()),
+            available=bucket[CoverageState.AVAILABLE.value],
+            unavailable=bucket[CoverageState.UNAVAILABLE.value],
+            partial=bucket[CoverageState.PARTIAL.value],
+            unknown=bucket[CoverageState.UNKNOWN.value],
+            needs_review=bucket[CoverageState.NEEDS_REVIEW.value],
+        )
+        for family, bucket in sorted(counts.items())
+    ]
+    return TelemetryCoverageV1(
         study_id=study_id,
+        coverage_version=COVERAGE_VERSION,
         population=population,
-        total_enrollments=total,
-        status_counts=status_counts,
-        coverage=CoverageState.AVAILABLE if total else CoverageState.UNAVAILABLE,
-        coverage_reason=None if total else "no enrollments in population",
+        families=families,
+        denominators={"events": total, "families": len(families)},
+        computed_at=computed_at,
     )
 
 
@@ -137,73 +187,19 @@ def _later(
     return current
 
 
-def build_participant_coverage(
+def build_participant_coverage_from_aggregates(
     enrollments: Iterable[Any],
     assignments: Iterable[Any],
-    sessions: Iterable[Any],
-    events: Iterable[Any],
+    session_stats: dict[Any, dict[str, Any]],
+    event_stats: dict[Any, dict[str, Any]],
     *,
     study_id: UUID,
     population: str = "enrolled",
 ) -> StudyParticipantCoverageV1:
-    """Build the study-owner-scoped per-participant coverage read model.
-
-    Every input is already study-scoped by the caller, so rows can never mix
-    studies. Rows are keyed by the study-local ``enrollment_id`` /
-    ``participant_code`` only; login identity is never joined. An event whose
-    ``enrollment_id`` is missing (e.g. the enrollment row was removed) is not
-    attributed to a participant row rather than being merged into another.
-    """
+    """Build per-participant coverage from pre-aggregated SQL stats."""
     assignment_by_enrollment: dict[Any, Any] = {}
     for assignment in assignments:
         assignment_by_enrollment.setdefault(assignment.enrollment_id, assignment)
-
-    session_stats: dict[Any, dict[str, Any]] = {}
-    for research_session in sessions:
-        stats = session_stats.setdefault(
-            research_session.enrollment_id,
-            {
-                "total": 0,
-                "active": 0,
-                "terminal": 0,
-                "last_activity_at": None,
-                "last_heartbeat_at": None,
-            },
-        )
-        stats["total"] += 1
-        if research_session.state.is_terminal:
-            stats["terminal"] += 1
-        else:
-            stats["active"] += 1
-        stats["last_activity_at"] = _later(
-            stats["last_activity_at"], research_session.last_activity_at
-        )
-        stats["last_heartbeat_at"] = _later(
-            stats["last_heartbeat_at"], research_session.last_heartbeat_at
-        )
-
-    event_stats: dict[Any, dict[str, Any]] = {}
-    for record in events:
-        enrollment_id = record.enrollment_id
-        if enrollment_id is None:
-            continue
-        stats = event_stats.setdefault(
-            enrollment_id,
-            {
-                "total": 0,
-                "by_event_type": {},
-                "by_source": {},
-                "last_occurred_at": None,
-            },
-        )
-        stats["total"] += 1
-        stats["by_event_type"][record.event_type] = (
-            stats["by_event_type"].get(record.event_type, 0) + 1
-        )
-        stats["by_source"][record.source] = stats["by_source"].get(record.source, 0) + 1
-        stats["last_occurred_at"] = _later(
-            stats["last_occurred_at"], record.occurred_at
-        )
 
     participants: list[ParticipantCoverageRowV1] = []
     for enrollment in sorted(
@@ -260,4 +256,78 @@ def build_participant_coverage(
         participants=participants,
         coverage=CoverageState.AVAILABLE if total else CoverageState.UNAVAILABLE,
         coverage_reason=None if total else "no enrollments in population",
+    )
+
+
+def build_participant_coverage(
+    enrollments: Iterable[Any],
+    assignments: Iterable[Any],
+    sessions: Iterable[Any],
+    events: Iterable[Any],
+    *,
+    study_id: UUID,
+    population: str = "enrolled",
+) -> StudyParticipantCoverageV1:
+    """Build the study-owner-scoped per-participant coverage read model.
+
+    Every input is already study-scoped by the caller, so rows can never mix
+    studies. Rows are keyed by the study-local ``enrollment_id`` /
+    ``participant_code`` only; login identity is never joined. An event whose
+    ``enrollment_id`` is missing (e.g. the enrollment row was removed) is not
+    attributed to a participant row rather than being merged into another.
+    """
+    session_stats: dict[Any, dict[str, Any]] = {}
+    for research_session in sessions:
+        stats = session_stats.setdefault(
+            research_session.enrollment_id,
+            {
+                "total": 0,
+                "active": 0,
+                "terminal": 0,
+                "last_activity_at": None,
+                "last_heartbeat_at": None,
+            },
+        )
+        stats["total"] += 1
+        if research_session.state.is_terminal:
+            stats["terminal"] += 1
+        else:
+            stats["active"] += 1
+        stats["last_activity_at"] = _later(
+            stats["last_activity_at"], research_session.last_activity_at
+        )
+        stats["last_heartbeat_at"] = _later(
+            stats["last_heartbeat_at"], research_session.last_heartbeat_at
+        )
+
+    event_stats: dict[Any, dict[str, Any]] = {}
+    for record in events:
+        enrollment_id = record.enrollment_id
+        if enrollment_id is None:
+            continue
+        stats = event_stats.setdefault(
+            enrollment_id,
+            {
+                "total": 0,
+                "by_event_type": {},
+                "by_source": {},
+                "last_occurred_at": None,
+            },
+        )
+        stats["total"] += 1
+        stats["by_event_type"][record.event_type] = (
+            stats["by_event_type"].get(record.event_type, 0) + 1
+        )
+        stats["by_source"][record.source] = stats["by_source"].get(record.source, 0) + 1
+        stats["last_occurred_at"] = _later(
+            stats["last_occurred_at"], record.occurred_at
+        )
+
+    return build_participant_coverage_from_aggregates(
+        enrollments,
+        assignments,
+        session_stats,
+        event_stats,
+        study_id=study_id,
+        population=population,
     )

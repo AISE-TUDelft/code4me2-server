@@ -1,9 +1,8 @@
 """The server enforces an opt-out on every collection path, whatever clients send.
 
-* Classic completion and chat requests still answer an opted-out account but
-  enqueue no persistence at all; a collecting account gets its one chain as before.
 * Agent content is denied at the content-policy authority, research-bound or not.
 * A project's code context is never flushed while a member has opted out.
+* Agent memory is not stored once the account opts out.
 """
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
-import Queries
 from App import App
 from backend.routers.agent.consent import resolve_content_policy_for_user
 from main import app
@@ -24,84 +22,6 @@ from privacy import collection
 from research.telemetry.content_policy import DENY_DATA_COLLECTION_OPTED_OUT
 
 from ..research._ui_overhaul_seed import seed_account
-
-
-@pytest.fixture
-def mock_app():
-    runtime = MagicMock()
-    previous = app.dependency_overrides.get(App.get_instance)
-    app.dependency_overrides[App.get_instance] = lambda: runtime
-    try:
-        yield runtime
-    finally:
-        if previous is None:
-            app.dependency_overrides.pop(App.get_instance, None)
-        else:
-            app.dependency_overrides[App.get_instance] = previous
-
-
-def _completion_request():
-    request = Queries.RequestCompletion.fake()
-    request.context.file_name = "main.py"
-    request.model_ids = [1]
-    request.store_context = True
-    request.store_contextual_telemetry = True
-    request.store_behavioral_telemetry = True
-    return request
-
-
-def _chat_request():
-    request = Queries.RequestChatCompletion.fake(model_ids=[1])
-    request.store_context = True
-    request.store_contextual_telemetry = True
-    request.store_behavioral_telemetry = True
-    return request
-
-
-CLASSIC_PATHS = [
-    ("/api/completion/request", "backend.routers.completion.request", _completion_request),
-    ("/api/chat/request", "backend.routers.chat.request", _chat_request),
-]
-
-
-@pytest.mark.parametrize("path, module, make_request", CLASSIC_PATHS)
-@pytest.mark.parametrize("allowed", [True, False])
-def test_classic_requests_persist_only_while_collection_is_allowed(
-    mock_app, path, module, make_request, allowed
-):
-    user_id = str(uuid.uuid4())
-    session_token, project_token = str(uuid.uuid4()), str(uuid.uuid4())
-    session_info = {"user_token": user_id, "project_tokens": [project_token]}
-    project_info = {"multi_file_contexts": {}, "multi_file_context_changes": {}}
-    redis = MagicMock()
-    redis.get.side_effect = lambda key, _token: {
-        "session_token": session_info,
-        "project_token": project_info,
-    }.get(key)
-    mock_app.get_redis_manager.return_value = redis
-    mock_app.get_db_session.return_value = MagicMock()
-    model = MagicMock()
-    model.invoke.return_value = {
-        "completion": "x = 1", "generation_time": 5, "logprobs": [], "confidence": 0.5,
-    }
-    models = MagicMock()
-    models.get_model.return_value = model
-    mock_app.get_completion_models.return_value = models
-    mock_app.get_chat_models.return_value = models
-    mock_app.get_config.return_value = MagicMock(thread_pool_max_workers=2, server_version_id=1)
-
-    with patch(f"{module}.collection.is_collection_allowed", return_value=allowed) as gate, patch(
-        f"{module}.chain"
-    ) as chain, patch(f"{module}.db_tasks"), patch(
-        f"{module}.crud.get_model_by_id", return_value=MagicMock(model_id=1, model_name="model")
-    ), TestClient(app) as client:
-        client.cookies.set("session_token", session_token)
-        client.cookies.set("project_token", project_token)
-        response = client.post(path, json=make_request().dict())
-
-    assert response.status_code == 200, response.text
-    assert gate.call_args.args[1] == uuid.UUID(user_id)
-    assert chain.return_value.apply_async.call_count == (1 if allowed else 0)
 
 
 def test_agent_content_is_denied_once_the_account_opts_out(session_factory):

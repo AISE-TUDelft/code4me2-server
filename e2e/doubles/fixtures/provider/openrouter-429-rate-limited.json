@@ -1,0 +1,27 @@
+{
+  "id": "openrouter-429-rate-limited",
+  "status": 429,
+  "headers": {
+    "Content-Type": "application/json",
+    "Retry-After": "1",
+    "X-RateLimit-Limit": "20",
+    "X-RateLimit-Remaining": "0",
+    "X-RateLimit-Reset": "1798761600000"
+  },
+  "body": {
+    "error": {
+      "code": 429,
+      "message": "Rate limit exceeded",
+      "metadata": {
+        "error_type": "rate_limit_exceeded",
+        "provider_code": "rate_limited"
+      }
+    }
+  },
+  "provenance": {
+    "kind": "documented",
+    "source": "https://openrouter.ai/docs/api-reference/errors (body: the provider error example) and https://openrouter.ai/docs/api-reference/limits (X-RateLimit-* on a 429) (read 2026-12-19)",
+    "date": "2026-12-19",
+    "notes": "The body is the documented provider-error example. Retry-After (seconds) and X-RateLimit-Limit, -Remaining and -Reset (milliseconds since the epoch) are documented header names; their values are chosen here (Retry-After 1 keeps retrying tests fast). Not a capture."
+  }
+}

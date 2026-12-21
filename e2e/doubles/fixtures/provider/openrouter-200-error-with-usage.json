@@ -1,0 +1,26 @@
+{
+  "id": "openrouter-200-error-with-usage",
+  "status": 200,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "body": {
+    "error": {
+      "code": 502,
+      "message": "Provider returned error",
+      "metadata": {
+        "error_type": "provider_unavailable"
+      }
+    },
+    "usage": {
+      "prompt_tokens": 30,
+      "completion_tokens": 20
+    }
+  },
+  "provenance": {
+    "kind": "constructed",
+    "source": "study-hardening issue 20, review round (evidence/20-provider-errors.md rows 200-error-with-usage, 200-error-cost-only-usage, 200-error-responses-usage; bodies as in evidence/scripts/i20_relay_capture_test.py)",
+    "date": "2026-12-19",
+    "notes": "An explicit error in a 200 body that also reports token usage: the provider says it billed the call. Not a capture."
+  }
+}

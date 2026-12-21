@@ -143,22 +143,58 @@ def require_live_enrollment(
             "ACCOUNT_REQUIRED", "funded research use requires an authenticated account"
         )
 
-    participant_row = identity_store.get_participant_by_account(db, account_id)
-    if participant_row is None:
-        raise FundedAccessRefused(
-            "NOT_A_PARTICIPANT", "this account has no research participant mapping"
-        )
+    from database.research_schemas import ResearchEnrollment, ResearchParticipant
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session as SqlAlchemySession
 
-    active = None
-    for row in identity_store.list_enrollments(db, participant_row.participant_id):
-        if row.status == EnrollmentStatus.ACTIVE.value:
-            active = row
-            break
-    if active is None:
-        raise FundedAccessRefused(
-            "ENROLLMENT_NOT_ACTIVE",
-            "this account has no active study enrollment",
+    # Single joined lookup on real SQLAlchemy sessions using
+    # uq_research_enrollment_active_participant; keep the identity_store seam
+    # for unit-test mocks that patch get_participant_by_account / list_enrollments.
+    if isinstance(db, SqlAlchemySession):
+        active = db.execute(
+            select(ResearchEnrollment)
+            .join(
+                ResearchParticipant,
+                ResearchEnrollment.participant_id == ResearchParticipant.participant_id,
+            )
+            .where(
+                ResearchParticipant.account_id == account_id,
+                ResearchEnrollment.status == EnrollmentStatus.ACTIVE.value,
+            )
+        ).scalars().first()
+        if active is None:
+            participant_row = identity_store.get_participant_by_account(db, account_id)
+            if participant_row is None:
+                raise FundedAccessRefused(
+                    "NOT_A_PARTICIPANT", "this account has no research participant mapping"
+                )
+            raise FundedAccessRefused(
+                "ENROLLMENT_NOT_ACTIVE",
+                "this account has no active study enrollment",
+            )
+    else:
+        participant_row = identity_store.get_participant_by_account(db, account_id)
+        if participant_row is None:
+            raise FundedAccessRefused(
+                "NOT_A_PARTICIPANT", "this account has no research participant mapping"
+            )
+        enrollments = identity_store.list_enrollments(
+            db, participant_id=participant_row.participant_id
         )
+        active = next(
+            (
+                row
+                for row in enrollments
+                if str(getattr(row, "status", "")) in (EnrollmentStatus.ACTIVE.value, str(EnrollmentStatus.ACTIVE))
+                or getattr(row, "status", None) == EnrollmentStatus.ACTIVE
+            ),
+            None,
+        )
+        if active is None:
+            raise FundedAccessRefused(
+                "ENROLLMENT_NOT_ACTIVE",
+                "this account has no active study enrollment",
+            )
 
     if study_id is not None and active.study_id != study_id:
         raise FundedAccessRefused(

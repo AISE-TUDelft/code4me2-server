@@ -155,6 +155,12 @@ class _Turn:
         blocks = []
         for block in self.blocks:
             entry = {key: value for key, value in block.items() if not key.startswith("_")}
+            chunks = block.get("_chunks")
+            if chunks is not None:
+                merged = "".join(chunks)
+                entry["text"], entry["truncated"] = _cap(merged or None)
+                if block.get("_overflow"):
+                    entry["truncated"] = True
             at = entry.pop("at")
             entry["at"] = at.isoformat()
             entry["offset_ms"] = _ms(self.started_at, at) or 0
@@ -283,22 +289,34 @@ def _apply(turn: _Turn, row: TraceRow) -> None:
         text, redacted = content_text(value)
         last = turn.blocks[-1] if turn.blocks else None
         if last is not None and last["type"] == block_type and last.get("_message_id") == message_id:
-            merged = (last.get("_raw") or "") + (text or "")
-            last["_raw"] = merged
-            last["text"], last["truncated"] = _cap(merged or None)
+            if text:
+                chunks = last["_chunks"]
+                remaining = MAX_TEXT_CHARS + 1 - last["_len"]
+                if remaining > 0:
+                    piece = text if len(text) <= remaining else text[:remaining]
+                    chunks.append(piece)
+                    last["_len"] += len(piece)
+                    if len(text) > remaining or last["_len"] > MAX_TEXT_CHARS:
+                        last["_overflow"] = True
+                else:
+                    last["_overflow"] = True
             last["redacted"] = last["redacted"] or redacted
             last["chunks"] += 1
             return
-        capped, truncated = _cap(text)
+        initial = text or ""
+        overflow = len(initial) > MAX_TEXT_CHARS
+        kept = initial[: MAX_TEXT_CHARS + 1] if overflow else initial
         turn.block(
             block_type,
             row.occurred_at,
-            text=capped,
+            text=None,
             redacted=redacted,
-            truncated=truncated,
+            truncated=overflow,
             chunks=1,
             _message_id=message_id,
-            _raw=text or "",
+            _chunks=[kept] if kept else [],
+            _len=len(kept),
+            _overflow=overflow,
         )
         return
     if row.event_type in _TOOL_EVENTS:

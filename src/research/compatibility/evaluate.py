@@ -8,7 +8,9 @@ missing, partial, or unverified requirement.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Mapping, Optional
+
+from pydantic import BaseModel
 
 from .canonical import receipt_content_hash
 from .enums import (
@@ -26,7 +28,110 @@ from .models import (
     ReasonDetail,
     RequiredCapability,
 )
-from .receipt import validate_receipt
+
+_REQUIRED_ENVIRONMENT_FIELDS = (
+    "ide_build",
+    "ai_assistant_build",
+    "plugin_version",
+    "os",
+    "arch",
+)
+
+
+def _as_mapping(receipt: AcpCapabilityReceiptV1 | Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(receipt, BaseModel):
+        return receipt.model_dump(mode="json")
+    if isinstance(receipt, Mapping):
+        return receipt
+    return {}
+
+
+def _safe_capability(value: Any) -> Optional[CapabilityId]:
+    if value is None:
+        return None
+    try:
+        return CapabilityId(str(value).strip().upper())
+    except ValueError:
+        return None
+
+
+def validate_receipt(
+    receipt: AcpCapabilityReceiptV1 | Mapping[str, Any],
+) -> list[ReasonDetail]:
+    """Return the reasons a receipt makes an unscoped capability claim."""
+    data = _as_mapping(receipt)
+    reasons: list[ReasonDetail] = []
+
+    environment = data.get("environment")
+    if not isinstance(environment, Mapping):
+        reasons.append(
+            ReasonDetail(
+                code=CompatibilityReasonCode.ENVIRONMENT_MISMATCH,
+                message="receipt environment is missing",
+            )
+        )
+    else:
+        for field in _REQUIRED_ENVIRONMENT_FIELDS:
+            if not environment.get(field):
+                reasons.append(
+                    ReasonDetail(
+                        code=CompatibilityReasonCode.ENVIRONMENT_MISMATCH,
+                        message=f"receipt environment.{field} is missing",
+                    )
+                )
+
+    agent = data.get("agent")
+    if not isinstance(agent, Mapping) or not agent.get("agent_id"):
+        reasons.append(
+            ReasonDetail(
+                code=CompatibilityReasonCode.AGENT_ID_MISMATCH,
+                message="receipt agent.agent_id is missing",
+            )
+        )
+    if not isinstance(agent, Mapping) or not agent.get("agent_version"):
+        reasons.append(
+            ReasonDetail(
+                code=CompatibilityReasonCode.AGENT_VERSION_MISMATCH,
+                message="receipt agent.agent_version is missing",
+            )
+        )
+
+    if not data.get("protocol_version"):
+        reasons.append(
+            ReasonDetail(
+                code=CompatibilityReasonCode.PROTOCOL_VERSION_MISMATCH,
+                message="receipt protocol_version is missing",
+            )
+        )
+
+    operations = data.get("observed_operations")
+    if operations is None:
+        operations = []
+    if not isinstance(operations, list):
+        reasons.append(
+            ReasonDetail(
+                code=CompatibilityReasonCode.PARSE_FAILED,
+                message="receipt observed_operations is not a list",
+            )
+        )
+    else:
+        for index, operation in enumerate(operations):
+            if not isinstance(operation, Mapping) or not operation.get("capability"):
+                reasons.append(
+                    ReasonDetail(
+                        code=CompatibilityReasonCode.CAPABILITY_MISSING,
+                        message=f"observed operation {index} is missing a capability",
+                    )
+                )
+            elif not operation.get("state"):
+                reasons.append(
+                    ReasonDetail(
+                        code=CompatibilityReasonCode.CAPABILITY_UNKNOWN,
+                        capability=_safe_capability(operation.get("capability")),
+                        message=f"observed operation {index} is missing a state",
+                    )
+                )
+    return reasons
 
 _ENVIRONMENT_FIELD_REASONS = {
     "ide_build": CompatibilityReasonCode.IDE_BUILD_MISMATCH,

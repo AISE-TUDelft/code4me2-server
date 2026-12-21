@@ -1,0 +1,238 @@
+{
+  "id": "relay-provider-errors",
+  "description": "The provider failing in every way the fixture library knows, one step each and never recovering: every provider error body, the 200 bodies that carry an error, the three malformed 200 bodies, then a normal answer. A caller reaches step n by quoting step n-1's text as an earlier assistant turn (position is read from the request, SPEC D2), so each case is independent of the others and of retries.",
+  "variables": {
+    "answer_token": "C4M-RELAY-ERRORS-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "openrouter-400-context-length",
+      "text": "Past the provider case openrouter-400-context-length.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-400-context-length"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-401-invalid-key",
+      "text": "Past the provider case openrouter-401-invalid-key.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-401-invalid-key"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-401-user-not-found-captured",
+      "text": "Past the provider case openrouter-401-user-not-found-captured.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-401-user-not-found-captured"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-402-insufficient-credits",
+      "text": "Past the provider case openrouter-402-insufficient-credits.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-402-insufficient-credits"
+        }
+      ]
+    },
+    {
+      "id": "gateway-402-quota-exhausted",
+      "text": "Past the provider case gateway-402-quota-exhausted.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/gateway-402-quota-exhausted"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-403-moderation",
+      "text": "Past the provider case openrouter-403-moderation.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-403-moderation"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-404-no-endpoints",
+      "text": "Past the provider case openrouter-404-no-endpoints.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-404-no-endpoints"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-408-timeout",
+      "text": "Past the provider case openrouter-408-timeout.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-408-timeout"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-429-rate-limited",
+      "text": "Past the provider case openrouter-429-rate-limited.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-429-rate-limited"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-429-free-daily-limit",
+      "text": "Past the provider case openrouter-429-free-daily-limit.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-429-free-daily-limit",
+          "reset_in_seconds": 86400
+        }
+      ]
+    },
+    {
+      "id": "opencode-go-429-usage-limit-captured",
+      "text": "Past the provider case opencode-go-429-usage-limit-captured.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/opencode-go-429-usage-limit-captured"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-500-internal",
+      "text": "Past the provider case openrouter-500-internal.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-500-internal"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-502-provider-error",
+      "text": "Past the provider case openrouter-502-provider-error.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-502-provider-error"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-503-no-provider",
+      "text": "Past the provider case openrouter-503-no-provider.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-503-no-provider"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-200-choice-error",
+      "text": "Past the provider case openrouter-200-choice-error.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-200-choice-error"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-200-top-level-error",
+      "text": "Past the provider case openrouter-200-top-level-error.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-200-top-level-error"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-200-error-with-usage",
+      "text": "Past the provider case openrouter-200-error-with-usage.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-200-error-with-usage"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-200-error-cost-only-usage",
+      "text": "Past the provider case openrouter-200-error-cost-only-usage.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-200-error-cost-only-usage"
+        }
+      ]
+    },
+    {
+      "id": "openrouter-200-error-responses-usage",
+      "text": "Past the provider case openrouter-200-error-responses-usage.",
+      "faults": [
+        {
+          "attempts": "all",
+          "fixture": "provider/openrouter-200-error-responses-usage"
+        }
+      ]
+    },
+    {
+      "id": "malformed-truncated-json",
+      "text": "Past the provider case malformed-truncated-json.",
+      "faults": [
+        {
+          "attempts": "all",
+          "malformed": "truncated_json"
+        }
+      ]
+    },
+    {
+      "id": "malformed-empty-body",
+      "text": "Past the provider case malformed-empty-body.",
+      "faults": [
+        {
+          "attempts": "all",
+          "malformed": "empty_body"
+        }
+      ]
+    },
+    {
+      "id": "malformed-html",
+      "text": "Past the provider case malformed-html.",
+      "faults": [
+        {
+          "attempts": "all",
+          "malformed": "html"
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "usage": {
+        "prompt_tokens": 64,
+        "completion_tokens": 12
+      },
+      "text": "Every provider case is behind us. ${answer_token}"
+    }
+  ]
+}

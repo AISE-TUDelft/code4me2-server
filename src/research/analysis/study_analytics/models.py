@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 __all__ = [
     "ArmRow",
@@ -27,7 +27,7 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ArmRow:
     """One frozen study arm: ``study_agent_profile`` snapshot labels only."""
 
@@ -39,7 +39,7 @@ class ArmRow:
     max_context_tokens: Optional[int] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EnrollmentRow:
     """One study-local enrollment (never joined to a login account)."""
 
@@ -54,7 +54,7 @@ class EnrollmentRow:
     consent_answers: Optional[dict[str, bool]] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AssignmentRow:
     """One sticky assignment with the labels of its own frozen snapshot."""
 
@@ -70,7 +70,7 @@ class AssignmentRow:
     strategy: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SessionRow:
     """One research session's lifecycle timestamps."""
 
@@ -85,7 +85,7 @@ class SessionRow:
     created_at: Optional[datetime] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class EventRow:
     """One metadata-only projection of a retained canonical event.
 
@@ -134,26 +134,32 @@ class EventRow:
     selected_option_id: Optional[str] = None
     #: A ``permission.requested`` that offered the "Revise…" option.
     offers_revise: bool = False
+    #: ``payload.actor_kind`` as stored, on IDE-source events only; read it
+    #: through :func:`research.analysis.ide_actor.actor_kind`.
+    actor_kind: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DailyEventCount:
     """Per-enrollment, per-UTC-date presence over *all* retained events.
 
-    ``ide_edits`` counts ``ide.document.changed`` events from the IDE collector:
-    one event is one document change (its ``payload.count`` is the number of
-    inserted characters, not a number of edits).
+    ``ide_edits_by_actor`` counts the ``ide.document.changed`` events from the
+    IDE collector per actor bucket (:mod:`research.analysis.ide_actor`; an
+    event without a valid mark is ``unmarked``): one event is one document
+    change (its ``payload.count`` is the number of inserted characters, not a
+    number of edits). ``ide_edits`` is the participant-marked count.
     """
 
     enrollment_id: str
     day: date
     events: int
     ide_edits: int = 0
+    ide_edits_by_actor: Mapping[str, int] = field(default_factory=dict)
     first_at: Optional[datetime] = None
     last_at: Optional[datetime] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DateWindow:
     """An inclusive ``[start, end]`` range of UTC dates (either side open)."""
 

@@ -140,12 +140,20 @@ def _detail(code: str, message: str, **extra: Any) -> dict[str, Any]:
 
 
 def _kill_switch_for_session(db: Any, session: ResearchSessionV1) -> Any:
-    """DB-backed kill-switch predicate scoped to this session's subject."""
-    return operations_store.db_kill_switch_check(
+    """Per-request cached DB-backed kill-switch predicate for this session."""
+    check = operations_store.db_kill_switch_check(
         db,
         study_id=session.study_id,
         enrollment_id=session.enrollment_id,
     )
+    cached: list[bool] = []
+
+    def _memoized() -> bool:
+        if not cached:
+            cached.append(bool(check()))
+        return cached[0]
+
+    return _memoized
 
 
 def _authorize(
@@ -209,8 +217,10 @@ def _load_enrollment(db: Any, enrollment_id: uuid.UUID):
     return identity_store.row_to_enrollment(row)
 
 
-def _load_session(db: Any, research_session_id: uuid.UUID) -> ResearchSessionV1:
-    row = session_store.get_session(db, research_session_id)
+def _load_session(
+    db: Any, research_session_id: uuid.UUID, *, for_update: bool = False
+) -> ResearchSessionV1:
+    row = session_store.get_session(db, research_session_id, for_update=for_update)
     if row is None:
         raise HTTPException(status_code=404, detail="Research session not found")
     return session_store.row_to_session(row)
@@ -221,17 +231,9 @@ def _load_policy(db: Any, session: ResearchSessionV1) -> Optional[SessionPolicyV
     return session_policy_from_study(study)
 
 
-def _persist_result(db: Any, result: Any) -> None:
-    """Persist a session result: append the transition (if any) and always
-    update the session row.
-
-    Updating unconditionally is what makes an *ordinary* heartbeat durable: a
-    heartbeat that only refreshes ``last_activity_at`` has no transition, so
-    gating the row update on ``transition is not None`` would silently drop it.
-    """
-    if result.transition is not None:
-        session_store.insert_transition(db, result.transition)
-    session_store.update_session(db, result.session)
+def _persist_result(db: Any, result: Any) -> Any:
+    """Persist a session result atomically in one UPDATE + commit."""
+    return session_store.persist_session_update(db, result.session, result.transition)
 
 
 def _next_actions(
@@ -360,16 +362,18 @@ def create_research_session(
         db.close()
 
 
-@router.post("/heartbeat", summary="Heartbeat / report session activity")
-def heartbeat(
-    payload: HeartbeatRequest,
-    app: App = Depends(App.get_instance),
-):
-    """Update last-activity (or start the session) and return next actions."""
+def _handle_session_signal(
+    payload: Any,
+    app: App,
+    *,
+    is_activity: bool,
+) -> JsonResponseWithStatus:
+    """Shared locked handler for /heartbeat (liveness) and /activity."""
+    rejection_fallback = "activity rejected" if is_activity else "heartbeat rejected"
     now = _now()
     db = app.get_db_session()
     try:
-        session = _load_session(db, payload.research_session_id)
+        session = _load_session(db, payload.research_session_id, for_update=True)
         enrollment = _load_enrollment(db, session.enrollment_id)
         _authorize(
             payload.capability,
@@ -411,13 +415,12 @@ def heartbeat(
                     (
                         idle_result.issue.message
                         if idle_result.issue is not None
-                        else "heartbeat rejected"
+                        else rejection_fallback
                     ),
                 ),
             )
         if idle_result.transition is not None:
-            _persist_result(db, idle_result)
-            row = session_store.get_session(db, session.research_session_id)
+            row = _persist_result(db, idle_result)
             return JsonResponseWithStatus(
                 status_code=200,
                 content={
@@ -428,34 +431,49 @@ def heartbeat(
                 },
             )
 
-        liveness = record_liveness(idle_result.session, now)
-        if not liveness.accepted:
+        if is_activity:
+            outcome = on_qualifying_activity(
+                idle_result.session,
+                now,
+                kill_switch_check=kill_switch_check,
+                idle_timeout_seconds=policy.idle_timeout_seconds,
+            )
+        else:
+            outcome = record_liveness(idle_result.session, now)
+
+        if not outcome.accepted:
             raise HTTPException(
                 status_code=409,
                 detail=_detail(
-                    liveness.reason.value,
+                    outcome.reason.value,
                     (
-                        liveness.issue.message
-                        if liveness.issue is not None
-                        else "heartbeat rejected"
+                        outcome.issue.message
+                        if outcome.issue is not None
+                        else rejection_fallback
                     ),
                 ),
             )
-        _persist_result(db, liveness)
-
-        row = session_store.get_session(db, session.research_session_id)
-        updated = session_store.row_to_session(row)
+        row = _persist_result(db, outcome)
         return JsonResponseWithStatus(
             status_code=200,
             content={
                 "session": session_store.session_summary(row),
-                "next_actions": _next_actions(updated, policy, now),
+                "next_actions": _next_actions(outcome.session, policy, now),
                 "heartbeat_seconds": policy.heartbeat_seconds,
                 "budget": _budget_block(db, session.enrollment_id, now),
             },
         )
     finally:
         db.close()
+
+
+@router.post("/heartbeat", summary="Heartbeat / report session activity")
+def heartbeat(
+    payload: HeartbeatRequest,
+    app: App = Depends(App.get_instance),
+):
+    """Update last-activity (or start the session) and return next actions."""
+    return _handle_session_signal(payload, app, is_activity=False)
 
 
 @router.post("/activity", summary="Report qualifying session activity")
@@ -468,100 +486,7 @@ def report_activity(
     This is the only client-signalled path that updates ``last_activity_at``;
     heartbeats are liveness only (ISSUE-06).
     """
-    now = _now()
-    db = app.get_db_session()
-    try:
-        session = _load_session(db, payload.research_session_id)
-        enrollment = _load_enrollment(db, session.enrollment_id)
-        _authorize(
-            payload.capability,
-            enrollment,
-            scope=_SCOPE_HEARTBEAT,
-            now=now,
-            research_session_id=session.research_session_id,
-            study_id=session.study_id,
-        )
-
-        if session.state.is_terminal:
-            raise HTTPException(
-                status_code=409,
-                detail=_detail(
-                    SessionReasonCode.SESSION_TERMINAL.value,
-                    f"session is {session.state.value}",
-                ),
-            )
-
-        policy = _load_policy(db, session)
-        if policy is None:
-            raise HTTPException(
-                status_code=409,
-                detail=_detail(
-                    SessionReasonCode.POLICY_MISSING.value,
-                    "study does not declare idle/resume session policy",
-                ),
-            )
-
-        kill_switch_check = _kill_switch_for_session(db, session)
-        idle_result = expire_if_idle(
-            session, now, policy=policy, kill_switch_check=kill_switch_check
-        )
-        if not idle_result.accepted:
-            raise HTTPException(
-                status_code=409,
-                detail=_detail(
-                    idle_result.reason.value,
-                    (
-                        idle_result.issue.message
-                        if idle_result.issue is not None
-                        else "activity rejected"
-                    ),
-                ),
-            )
-        if idle_result.transition is not None:
-            _persist_result(db, idle_result)
-            row = session_store.get_session(db, session.research_session_id)
-            return JsonResponseWithStatus(
-                status_code=200,
-                content={
-                    "session": session_store.session_summary(row),
-                    "next_actions": [],
-                    "heartbeat_seconds": policy.heartbeat_seconds,
-                    "budget": _budget_block(db, session.enrollment_id, now),
-                },
-            )
-
-        activity = on_qualifying_activity(
-            idle_result.session,
-            now,
-            kill_switch_check=kill_switch_check,
-            idle_timeout_seconds=policy.idle_timeout_seconds,
-        )
-        if not activity.accepted:
-            raise HTTPException(
-                status_code=409,
-                detail=_detail(
-                    activity.reason.value,
-                    (
-                        activity.issue.message
-                        if activity.issue is not None
-                        else "activity rejected"
-                    ),
-                ),
-            )
-        _persist_result(db, activity)
-
-        row = session_store.get_session(db, session.research_session_id)
-        return JsonResponseWithStatus(
-            status_code=200,
-            content={
-                "session": session_store.session_summary(row),
-                "next_actions": _next_actions(activity.session, policy, now),
-                "heartbeat_seconds": policy.heartbeat_seconds,
-                "budget": _budget_block(db, session.enrollment_id, now),
-            },
-        )
-    finally:
-        db.close()
+    return _handle_session_signal(payload, app, is_activity=True)
 
 
 @router.post("/close", summary="Close a research session")
@@ -573,7 +498,7 @@ def close_research_session(
     now = _now()
     db = app.get_db_session()
     try:
-        session = _load_session(db, payload.research_session_id)
+        session = _load_session(db, payload.research_session_id, for_update=True)
         enrollment = _load_enrollment(db, session.enrollment_id)
         _authorize(
             payload.capability,
@@ -607,8 +532,7 @@ def close_research_session(
                     result.issue.message if result.issue else "close rejected",
                 ),
             )
-        _persist_result(db, result)
-        row = session_store.get_session(db, session.research_session_id)
+        row = _persist_result(db, result)
         return JsonResponseWithStatus(
             status_code=200,
             content={"session": session_store.session_summary(row), "next_actions": []},

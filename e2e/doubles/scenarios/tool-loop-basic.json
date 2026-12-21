@@ -1,0 +1,111 @@
+{
+  "id": "tool-loop-basic",
+  "description": "The chain's five tool steps (list, read, edit, write, git --version) and a final answer carrying a token only the model knows; mirrors chain.fakes.ChainScenario.tool_steps on POSIX, with the same call ids as InferenceScript.",
+  "variables": {
+    "read_marker": "read-marker C4M-CHAIN-SAMPLE",
+    "edit_old": "status: pending C4M-CHAIN-SAMPLE",
+    "edit_new": "status: edited C4M-CHAIN-SAMPLE",
+    "created_name": "created-by-agent.txt",
+    "created_content": "written by the chain agent C4M-CHAIN-SAMPLE\ngrüße ✓ ünïcode\n",
+    "answer_token": "C4M-ANSWER-SAMPLE"
+  },
+  "steps": [
+    {
+      "id": "list_files",
+      "tool_calls": [
+        {
+          "id": "chain-tools-1-list_files",
+          "name": "list_files",
+          "arguments": {
+            "path": "."
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "notes.txt"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "read_file",
+      "tool_calls": [
+        {
+          "id": "chain-tools-2-read_file",
+          "name": "read_file",
+          "arguments": {
+            "path": "notes.txt"
+          },
+          "expect": {
+            "kind": "text",
+            "contains": [
+              "${read_marker}"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "edit_file",
+      "tool_calls": [
+        {
+          "id": "chain-tools-3-edit_file",
+          "name": "edit_file",
+          "arguments": {
+            "path": "notes.txt",
+            "edits": [
+              {
+                "old_text": "${edit_old}",
+                "new_text": "${edit_new}"
+              }
+            ]
+          },
+          "expect": {
+            "kind": "success"
+          }
+        }
+      ]
+    },
+    {
+      "id": "write_file",
+      "tool_calls": [
+        {
+          "id": "chain-tools-4-write_file",
+          "name": "write_file",
+          "arguments": {
+            "path": "${created_name}",
+            "content": "${created_content}"
+          },
+          "expect": {
+            "kind": "success"
+          }
+        }
+      ]
+    },
+    {
+      "id": "git_version",
+      "tool_calls": [
+        {
+          "id": "chain-tools-5-git_version",
+          "name": "run_command",
+          "arguments": {
+            "argv": [
+              "git",
+              "--version"
+            ],
+            "timeout_seconds": 60
+          },
+          "expect": {
+            "kind": "command",
+            "contains": "git version"
+          }
+        }
+      ]
+    },
+    {
+      "id": "answer",
+      "text": "All chain steps are done. ${answer_token}"
+    }
+  ]
+}

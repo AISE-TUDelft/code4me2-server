@@ -670,8 +670,25 @@ def _seed_two_arm_study(client, session_factory, current_user) -> SimpleNamespac
     )
     ide = {"enrollment": p1, "session": s1b, "emitter": "ide:ctx-1", "source": "ide"}
     seed.add(**ide, at=s(240, base_b), type="ide.file.opened", payload={"file_extension": "py", "language": "python"})
-    seed.add(**ide, at=s(300, base_b), type="ide.document.changed", payload={"file_extension": "py", "count": 120})
-    seed.add(**ide, at=s(360, base_b), type="ide.document.changed", payload={"count": 5})
+    seed.add(
+        **ide,
+        at=s(300, base_b),
+        type="ide.document.changed",
+        payload={"file_extension": "py", "count": 120, "actor_kind": "participant", "actor_reason": "typing"},
+    )
+    seed.add(
+        **ide,
+        at=s(360, base_b),
+        type="ide.document.changed",
+        payload={
+            "count": 5,
+            "actor_kind": "study_agent",
+            "actor_reason": "agent_write",
+            "actor_run_id": "run-native-1",
+            "actor_session_id": "chat-1",
+        },
+    )
+    # Stored before the plugin marked its events: reads as unknown.
     seed.add(**ide, at=s(420, base_b), type="ide.document.changed", payload={"count": 0})
     seed.add(
         **ide,
@@ -914,6 +931,7 @@ def test_empty_study_returns_arms_with_nulls_not_zeros(analytics_runtime):
         "errors": 0,
         "agent_file_writes": 0,
         "ide_edits": 0,
+        "ide_edits_by_actor": {"participant": 0, "study_agent": 0, "other_agent": 0, "unknown": 0, "unmarked": 0},
         "usage_tokens": None,
         "usage_coverage": None,
     }
@@ -991,7 +1009,11 @@ def test_participants_table_for_a_seeded_two_arm_study(analytics_runtime):
         "errors": 2,
         # t-edit-1 and the ACP file save in the same turn are one write.
         "agent_file_writes": 1,
-        "ide_edits": 3,
+        # Of the three IDE edits only one is the participant's own; the
+        # study agent made one and one carries no mark (unmarked, read as unknown).
+        # One of the edits is unmarked: the participant's count is not attributable (review M3).
+        "ide_edits": None,
+        "ide_edits_by_actor": {"participant": 1, "study_agent": 1, "other_agent": 0, "unknown": 0, "unmarked": 1},
         "usage_tokens": 5000,
         "active_days": 1,
         "first_event_at": _iso(BASE),
@@ -1048,7 +1070,7 @@ def test_participant_dashboard_for_a_seeded_participant(analytics_runtime):
         "errors_per_prompt": 0.667,
         "agent_writes_per_prompt": 0.333,
         "seconds_to_first_agent_edit": 20.0,
-        "ide_edits_per_session_hour": 2.0,
+        "ide_edits_per_session_hour": None,  # an unmarked edit in the window (review M3)
         "plan_completion_rate": 0.667,
         # Legacy telemetry: one chat id (no lifecycle methods) on two of the three
         # prompts; the decisions carry no chat id, so no reprompt rate, and
@@ -1084,7 +1106,8 @@ def test_participant_dashboard_for_a_seeded_participant(analytics_runtime):
             "prompts": 3,
             "tool_calls": 5,
             "errors": 2,
-            "ide_edits": 3,
+            "ide_edits": None,  # one of the day's edits is unmarked (review M3)
+            "ide_edits_by_actor": {"participant": 1, "study_agent": 1, "other_agent": 0, "unknown": 0, "unmarked": 1},
             "session_seconds": 5400.0,
         }
     ]
@@ -1249,7 +1272,9 @@ def test_study_summary_compares_arms_on_participant_level_values(analytics_runti
         "permission_cancelled": 1,
         "errors": 2,
         "agent_file_writes": 2,
-        "ide_edits": 3,
+        # One of the edits is unmarked: the participant's count is not attributable (review M3).
+        "ide_edits": None,
+        "ide_edits_by_actor": {"participant": 1, "study_agent": 1, "other_agent": 0, "unknown": 0, "unmarked": 1},
         "usage_tokens": 6200,
         "usage_coverage": 0.571,
     }

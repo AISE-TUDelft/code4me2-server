@@ -6,7 +6,7 @@ import {
   resolveResearchJoinCode,
 } from "../../utils/api";
 import Icon from "../../components/common/Icon";
-import { Badge, Card, CopyButton, KpiTile, PageHeader } from "../../components/common/ui";
+import { Alert, Badge, Card, CopyButton, KpiTile, PageHeader } from "../../components/common/ui";
 import { daysUntil, formatDate, formatDateTime, formatNumber, formatRelative, formatUsd } from "../../utils/format";
 import { ConsentReview } from "./ConsentText";
 import { collectedClasses } from "./studyUtils";
@@ -46,12 +46,85 @@ const errorMessage = (result) => {
   if (result.code === "CONSENT_REQUIRED") return "Consent is required before joining this study.";
   if (result.code === "STUDY_STOPPED") return "This study has stopped and cannot accept new participants.";
   if (result.code === "ALREADY_ENROLLED") return "You are already enrolled in this study.";
-  if (result.code === "ACTIVE_ENROLLMENT_EXISTS") return "You already have an active research enrollment.";
+  if (result.code === "ACTIVE_ENROLLMENT_EXISTS") {
+    return (
+      <>
+        You are already taking part in another study, and you can take part in one study at a time. Wait until it
+        ends, or withdraw from it in <Link to={PRIVACY_PATH}>Privacy &amp; data</Link> (you cannot undo this or rejoin
+        it); if its end date has passed, ask the research team to close it instead. Withdrawing turns off data
+        collection; turn it back on before you join. Data already collected stays stored unless you erase it.
+      </>
+    );
+  }
   if (result.status === 401) return "Please sign in to review and join this study.";
   if (result.status === 403) return "Your account is not permitted to join this study.";
   if (result.status === 422) return result.error || "The join request needs correction.";
   if (result.status === 404 || result.missing) return "That join code is invalid or no longer available.";
   return result.error || "The research service is temporarily unavailable. Please try again.";
+};
+
+const quoted = (name, fallback) => (name ? `“${name}”` : fallback);
+
+const enrollmentStudyId = (enrollment) => enrollment.study_id || enrollment.study?.study_id || "";
+
+/**
+ * Why a resolved code cannot be joined, or null: another study is active, and
+ * `rejoin` when the code's study was joined before (the server refuses any
+ * rejoin). Without an enrollment list the review is shown and the server decides.
+ */
+const joinBlock = (enrollments, studyId) => {
+  if (!enrollments || !studyId) return null;
+  const current = enrollments.find((enrollment) => enrollment.status === "ACTIVE");
+  if (!current || !enrollmentStudyId(current) || enrollmentStudyId(current) === studyId) return null;
+  const rejoin = enrollments.some((enrollment) => enrollment !== current && enrollmentStudyId(enrollment) === studyId);
+  return { current, rejoin };
+};
+
+// The server does not complete an enrollment when its study's end date passes
+// (only on a later call from the IDE), so waiting does not end it: the
+// research team has to close it.
+const pastEndDate = (enrollment) => {
+  const days = daysUntil(enrollment.study?.ends_at);
+  return days !== null && days < 0;
+};
+
+const endingOn = (enrollment) =>
+  daysUntil(enrollment.study?.ends_at) === null ? "" : ` on ${formatDate(enrollment.study.ends_at)}`;
+
+const quotingCode = (enrollment) =>
+  enrollment.participant_code ? (
+    <>
+      , quoting your participant code <code>{enrollment.participant_code}</code>
+    </>
+  ) : null;
+
+const JoinBlockNotice = ({ block, name }) => {
+  if (block.rejoin) {
+    return (
+      <Alert tone="warning">
+        You have already taken part in {quoted(name, "this study")} and cannot join it again.
+      </Alert>
+    );
+  }
+  const { current } = block;
+  return (
+    <Alert tone="warning">
+      You are taking part in {quoted(current.study?.name, "another study")}. You can take part in one study at a time,
+      so you can't join {quoted(name, "this study")} yet.{" "}
+      {pastEndDate(current) ? (
+        <>
+          Your current study has passed its end date but is still open on the platform: ask the research team to close
+          it{quotingCode(current)}.
+        </>
+      ) : (
+        <>
+          Wait until your current study ends{endingOn(current)}, or withdraw from it in{" "}
+          <Link to={PRIVACY_PATH}>Privacy &amp; data</Link> (you cannot undo this or rejoin it). Withdrawing turns off
+          data collection; turn it back on before you join. Data already collected stays stored unless you erase it.
+        </>
+      )}
+    </Alert>
+  );
 };
 
 const ENROLLMENT_STATUS = {
@@ -185,7 +258,13 @@ const CurrentStudy = ({ enrollment }) => {
         <KpiTile
           label="Sessions"
           value={formatNumber(sessions.total ?? null)}
-          detail={sessions.last_activity_at ? `Last active ${formatRelative(sessions.last_activity_at)}` : "No IDE session yet"}
+          detail={
+            sessions.last_activity_at
+              ? `Last active ${formatRelative(sessions.last_activity_at)}`
+              : sessions.total > 0
+                ? "Connected, no activity yet"
+                : "No IDE session yet"
+          }
         />
         <KpiTile
           label="Your prompts"
@@ -326,14 +405,20 @@ const ResearchJoin = ({ user }) => {
   const [enrollments, setEnrollments] = useState([]);
   const [joinOpen, setJoinOpen] = useState(false);
 
+  // Returns the loaded list, or null when it could not be loaded.
   const loadEnrollments = useCallback(async () => {
-    if (!user) return;
+    if (!user) return null;
     try {
       const result = await getMyResearchEnrollments();
-      if (result && result.ok) setEnrollments(Array.isArray(result.data) ? result.data : []);
+      if (result && result.ok) {
+        const list = Array.isArray(result.data) ? result.data : [];
+        setEnrollments(list);
+        return list;
+      }
     } catch (_) {
       // The join flow works without the enrollment summary.
     }
+    return null;
   }, [user]);
 
   useEffect(() => {
@@ -358,12 +443,16 @@ const ResearchJoin = ({ user }) => {
     setError("");
     setNotice("");
     const code = joinCode.trim();
-    const result = await resolveResearchJoinCode(code);
+    // The block decision uses a list fetched now: the participant may have
+    // left their study (or it was stopped) since the page loaded.
+    const [result, fresh] = await Promise.all([resolveResearchJoinCode(code), loadEnrollments()]);
     if (result.ok) {
-      clearJoinIntent();
-      setStudy({ ...result.data.study, consent: reviewConsent(result.data) });
+      const block = joinBlock(fresh, result.data.study?.studyId);
+      // A blocked code is kept for when the participant comes back to join.
+      if (!block) clearJoinIntent();
+      setStudy({ ...result.data.study, consent: reviewConsent(result.data), block });
       setAnswers({});
-      setNotice("Review the study details and accept consent to join.");
+      if (!block) setNotice("Review the study details and accept consent to join.");
     } else {
       setStudy(null);
       if (result.status === 401) return rememberJoinIntent(code);
@@ -435,6 +524,9 @@ const ResearchJoin = ({ user }) => {
   // With an active enrollment the join form is secondary: one active study at a
   // time. A visit to /research/join always shows it (that is the intent).
   const showJoinForm = !active || joinFocused || joinOpen || Boolean(study) || Boolean(handoff) || Boolean(error);
+  // A code that cannot be joined now (decided in `resolve`): say why instead
+  // of asking for consent.
+  const block = study?.block || null;
 
   const joinCard = (
     <Card
@@ -442,11 +534,11 @@ const ResearchJoin = ({ user }) => {
       title={
         <span className="ui-row">
           <Icon name="login" size={16} />
-          {study ? "Review and join" : "Join a study"}
+          {study && !block ? "Review and join" : "Join a study"}
         </span>
       }
       subtitle={
-        study
+        study && !block
           ? "Read the study summary and consent notice, then join."
           : "Enter the join code you received from the research team."
       }
@@ -476,7 +568,16 @@ const ResearchJoin = ({ user }) => {
           </div>
         </div>
 
-        {study ? (
+        {block ? (
+          <div className="participant-review">
+            <JoinBlockNotice block={block} name={study.name} />
+            <div className="ui-row">
+              <button type="button" className="ghost-button" onClick={cancelReview} disabled={isBusy}>
+                Use a different code
+              </button>
+            </div>
+          </div>
+        ) : study ? (
           <div className="participant-review">
             <div className="participant-review-head">
               <h3>{study.name || "Research study"}</h3>
@@ -554,7 +655,18 @@ const ResearchJoin = ({ user }) => {
         <Card>
           <div className="ui-row-between">
             <p className="ui-muted" style={{ margin: 0 }}>
-              You can take part in one active study at a time. Have a code for another study?
+              You can take part in one study at a time.{" "}
+              {pastEndDate(active) ? (
+                <>
+                  This one has passed its end date but is still open on the platform: to join another, ask the
+                  research team to close it{quotingCode(active)}.
+                </>
+              ) : (
+                <>
+                  To join another, wait until this one ends{endingOn(active)} or withdraw from it in{" "}
+                  <Link to={PRIVACY_PATH}>Privacy &amp; data</Link> first (you cannot undo this or rejoin it).
+                </>
+              )}
             </p>
             <button type="button" className="secondary-button" onClick={() => setJoinOpen(true)}>
               <Icon name="login" size={15} />

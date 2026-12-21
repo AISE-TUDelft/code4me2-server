@@ -97,9 +97,9 @@ export const METRICS = [
   },
   {
     key: "ide_edits_per_session_hour", category: "engagement",
-    label: "Developer edits per session hour",
+    label: "Participant edits per session hour",
     format: decimal1,
-    help: "The participant's own document edits in the IDE per session hour.",
+    help: "IDE document edits marked as the participant's own (typing or an editor action) per session hour. Edits by an agent or of unknown origin are not counted. Shown as — (not attributable) when any edit in the period carries no mark (an IDE plugin that does not mark them, e.g. before the participant updated the plugin): those may be the participant's own, so a count would be too low. The by-actor breakdown still shows every edit; choose a period that starts after the update to see the rate.",
   },
   {
     key: "plan_completion_rate", category: "autonomy",

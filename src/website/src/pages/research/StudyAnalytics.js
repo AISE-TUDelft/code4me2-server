@@ -22,7 +22,7 @@ import {
   Loading,
   SegmentedControl,
 } from "../../components/common/ui";
-import { formatCompact, formatDate, formatDuration, formatNumber, formatPercent, humanize } from "../../utils/format";
+import { formatCompact, formatDate, formatDuration, formatNumber, formatPercent, humanize, shortDay } from "../../utils/format";
 import AnalyticsFilters, { NO_FILTERS, filterCount } from "./AnalyticsFilters";
 import ParticipantDashboard from "./ParticipantDashboard";
 import StudyExportPanel from "./StudyExportPanel";
@@ -67,13 +67,6 @@ const windowFor = (range, custom) => {
 const isAllTime = (range, custom) => range === "all" || (range === "custom" && !custom.start && !custom.end);
 
 const LOADING = { isLoading: true, error: "", data: null };
-
-const shortDay = (date) => {
-  const parsed = new Date(`${date}T00:00:00Z`);
-  return Number.isNaN(parsed.getTime())
-    ? date
-    : parsed.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
-};
 
 const COVERAGE_TEXT = {
   usage_tokens: "Token usage",
@@ -141,38 +134,53 @@ const StudyAnalytics = ({ study, allTime, onReloadAllTime, refreshToken = 0 }) =
 
   const data = state.data;
   const armById = useMemo(() => new Map((data?.arms || []).map((arm) => [arm.profile_id, arm])), [data]);
+  const allStudyArms = useMemo(() => armsForStudy(study, data?.arms || []), [study, data]);
   // While filtering, arms without a selected participant drop out (colours
   // stay with their arm because they come from the full study list).
-  const arms = useMemo(() => {
-    const all = armsForStudy(study, data?.arms || []);
-    return filtered ? all.filter((arm) => Number(armById.get(arm.profile_id)?.participants ?? 1) > 0) : all;
-  }, [study, data, filtered, armById]);
+  const arms = useMemo(
+    () => (filtered ? allStudyArms.filter((arm) => Number(armById.get(arm.profile_id)?.participants ?? 1) > 0) : allStudyArms),
+    [allStudyArms, filtered, armById],
+  );
   const filterOptions = data?.filter_options || allTime?.data?.filter_options || null;
   const singleParticipant =
     filters.participants.length === 1
       ? (filterOptions?.participants || []).find((row) => row.enrollment_id === filters.participants[0]) || null
       : null;
-  const singleArm = singleParticipant ? armsForStudy(study, data?.arms || []).find((arm) => arm.profile_id === singleParticipant.profile_id) : null;
-  const legendItems = arms.map((arm) => ({ key: arm.profile_id, label: arm.name, color: arm.color }));
+  const singleArm = singleParticipant ? allStudyArms.find((arm) => arm.profile_id === singleParticipant.profile_id) : null;
+  const legendItems = useMemo(
+    () => arms.map((arm) => ({ key: arm.profile_id, label: arm.name, color: arm.color })),
+    [arms],
+  );
+  const series = legendItems;
 
   const totals = data?.totals || {};
-  const daily = Array.isArray(data?.daily) ? data.daily : [];
+  const daily = useMemo(() => (Array.isArray(data?.daily) ? data.daily : []), [data]);
   const noTelemetry = data && !(totals.prompts > 0) && !(totals.tool_calls > 0) && !(totals.sessions > 0);
 
-  const series = arms.map((arm) => ({ key: arm.profile_id, label: arm.name, color: arm.color }));
-  const days = daily.map((day) => ({
-    key: day.date,
-    label: shortDay(day.date),
-    fullLabel: formatDate(day.date),
-    values: Object.fromEntries(arms.map((arm) => [arm.profile_id, Number(day.by_arm?.[arm.profile_id]?.prompts) || 0])),
-  }));
+  const days = useMemo(
+    () =>
+      daily.map((day) => ({
+        key: day.date,
+        label: shortDay(day.date),
+        fullLabel: formatDate(day.date),
+        values: Object.fromEntries(arms.map((arm) => [arm.profile_id, Number(day.by_arm?.[arm.profile_id]?.prompts) || 0])),
+      })),
+    [daily, arms],
+  );
 
   const chatHistory = data?.chat_history || { by_ordinal: [], by_previous_end: [] };
+  const armNameMap = useMemo(() => {
+    const map = new Map();
+    for (const arm of filterOptions?.arms || []) {
+      if (arm.name) map.set(arm.profile_id, arm.name);
+    }
+    for (const arm of allStudyArms) {
+      if (arm.name) map.set(arm.profile_id, arm.name);
+    }
+    return map;
+  }, [allStudyArms, filterOptions]);
   // Every arm of the study, so a filter that matches nobody still shows names.
-  const armName = (profileId) =>
-    armsForStudy(study, data?.arms || []).find((arm) => arm.profile_id === profileId)?.name ||
-    (filterOptions?.arms || []).find((arm) => arm.profile_id === profileId)?.name ||
-    profileId;
+  const armName = (profileId) => armNameMap.get(profileId) || profileId;
 
   const shareCategories = (field, order, labels) => {
     const keys = orderedKeys(

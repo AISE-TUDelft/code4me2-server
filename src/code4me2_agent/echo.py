@@ -37,7 +37,13 @@ class EchoPromptResult:
 
 class EchoAgentCore:
     def __init__(
-        self, config: AgentConfig, *, event_sink: AgentEventSink | None = None
+        self,
+        config: AgentConfig,
+        *,
+        event_sink: AgentEventSink | None = None,
+        acp_file_backend: object | None = None,
+        acp_command_backend: object | None = None,
+        mcp_tools: StdioMcpToolBroker | None = None,
     ) -> None:
         self._config = config
         self._event_sink = event_sink
@@ -45,20 +51,28 @@ class EchoAgentCore:
         # What the model has read and what each turn changed: kept for the
         # whole chat, across the tool rebuilds every policy refresh causes.
         self.session_state = SessionToolState()
+        self._acp_file_backend = acp_file_backend
+        self._acp_command_backend = acp_command_backend
+        self._mcp_tools = mcp_tools
         self.file_tools = WorkspaceFileTools(
-            config, telemetry=self._telemetry, change_observer=self.session_state.record_change
+            config,
+            acp_backend=acp_file_backend,
+            telemetry=self._telemetry,
+            change_observer=self.session_state.record_change,
         )
-        self.command_tools = WorkspaceCommandTools(config, telemetry=self._telemetry)
+        self.command_tools = WorkspaceCommandTools(
+            config,
+            acp_backend=acp_command_backend,
+            telemetry=self._telemetry,
+        )
         self._session_memory = self._build_session_memory()
-        self._acp_file_backend = None
-        self._acp_command_backend = None
-        self._mcp_tools = None
         self._adapter = create_agent_adapter(
             config,
             telemetry=self._telemetry,
             file_tools=self.file_tools,
             command_tools=self.command_tools,
             event_sink=self._event_sink,
+            mcp_tools=mcp_tools,
             session_state=self.session_state,
         )
 

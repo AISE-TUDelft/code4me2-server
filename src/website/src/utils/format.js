@@ -11,12 +11,28 @@ export const formatNumber = (value, { maximumFractionDigits = 1 } = {}) => {
   return Number(value).toLocaleString(undefined, { maximumFractionDigits });
 };
 
+const COMPACT_NUMBER_FORMAT = new Intl.NumberFormat(undefined, {
+  notation: "compact",
+  maximumFractionDigits: 1,
+});
+const RELATIVE_TIME_FORMAT = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+const SHORT_UTC_DAY_FORMAT = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
 // 1,284 / 12.9K / 4.2M for tiles where width matters.
 export const formatCompact = (value) => {
   if (isMissing(value) || Number.isNaN(Number(value))) return DASH;
   const number = Number(value);
   if (Math.abs(number) < 10000) return number.toLocaleString(undefined, { maximumFractionDigits: 1 });
-  return new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 }).format(number);
+  return COMPACT_NUMBER_FORMAT.format(number);
+};
+
+export const shortDay = (date) => {
+  const parsed = new Date(`${date}T00:00:00Z`);
+  return Number.isNaN(parsed.getTime()) ? date : SHORT_UTC_DAY_FORMAT.format(parsed);
 };
 
 export const formatPercent = (value, digits = 0) => {
@@ -80,11 +96,10 @@ export const formatRelative = (value, now = new Date()) => {
     ["hour", 3600],
     ["minute", 60],
   ];
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
   for (const [unit, size] of units) {
-    if (abs >= size) return rtf.format(Math.round(seconds / size), unit);
+    if (abs >= size) return RELATIVE_TIME_FORMAT.format(Math.round(seconds / size), unit);
   }
-  return rtf.format(seconds, "second");
+  return RELATIVE_TIME_FORMAT.format(seconds, "second");
 };
 
 // Seconds → "42s", "3m 05s", "1h 12m", "2d 4h".
