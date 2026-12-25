@@ -775,7 +775,7 @@ def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
     _require_hop(ctx)
     _recorded(ctx)
     _require_env(ctx, SPOOL_MAX_BYTES_ENV, "a small spool quota for the sandbox IDE")
-    ctx.hop.proxy.add(Rule("offline", path_prefix=BATCHES_PATH))
+    offline = ctx.hop.proxy.add(Rule("offline", path_prefix=BATCHES_PATH))
     managed = acp.entry_identity(ctx.run_path)
     for index in range(20):
         _chat(ctx, managed, _research_entries(ctx)[0], f"Offline chat {index + 1}: say hello.")
@@ -784,38 +784,37 @@ def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
     over_quota = any(ctx.spool_root().glob("*/spool_quota_exceeded*"))
     if not over_quota:
         raise StepFailure("the spool never reported spool_quota_exceeded")
-    dropped = _proxy_dropped(ctx)
+    deadline = time.monotonic() + 60  # the uploader polls every 5 s: an upload must really have met the outage
+    while time.monotonic() < deadline and offline.applied == 0:
+        time.sleep(0.5)
+    if offline.applied == 0:
+        raise StepFailure("no telemetry upload was refused while offline within 60 s")
+    losses = _proxy_losses(ctx)
     ctx.hop.proxy.clear()
     try:
-        drained = _wait_drained_with_drops(ctx, dropped)
+        drained = _wait_drained_with_drops(ctx, losses["dropped"])
     except StepFailure as error:
-        raise StepFailure(error.message, details={**error.details, "proxy_counters": _proxy_counters(ctx)})
+        raise StepFailure(error.message, details={**error.details, "proxy_losses": losses})
     return {"quota_indicator": True, **drained}
 
 
-def _proxy_counters(ctx: IdeContext) -> Dict[str, int]:
-    """How the proxies lost, spilled or delivered their batches (summed): says why a drop was counted."""
-    statuses = [proxy_status.read_status(path) for path in proxy_status.status_files(ctx.home / "system")]
-    return {key: sum(int(status[key] or 0) for status in statuses)
-            for key in ("enqueued", "delivered", "spilled", *proxy_status.LOSS)}
-
-
-def _proxy_dropped(ctx: IdeContext) -> int:
-    """The proxies' lost events, read as the plugin reads them (``chain.proxy_status``).
+def _proxy_losses(ctx: IdeContext) -> Dict[str, int]:
+    """The proxies' lost events (``dropped``) and how they were lost, read as the plugin reads them (``chain.proxy_status``).
 
     Each chat's proxy writes its own document under ``<status file>.d/`` (``folded.json`` holds ended
     proxies'); the shared file is their sum at a proxy's start and end only. Per status file: the
     per-proxy documents when there are any, else the shared one. An unreadable document is a failure,
     never a zero.
     """
-    total = 0
+    totals = {key: 0 for key in ("dropped", *proxy_status.LOSS, "spilled")}
     proxy_status.settle()  # a count of an event just past reaches its document within one publish window
     for status_file in proxy_status.status_files(ctx.home / "system"):
         status = proxy_status.read_status(status_file)
         if status["problems"]:
             raise StepFailure("a proxy status document is unreadable", details={"problems": status["problems"]})
-        total += int(status["dropped"] or 0)
-    return total
+        for key in totals:
+            totals[key] += int(status[key] or 0)
+    return totals
 
 
 def _wait_drained_with_drops(ctx: IdeContext, dropped: int, timeout: float = 600) -> Dict[str, Any]:

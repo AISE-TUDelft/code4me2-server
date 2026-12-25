@@ -39,12 +39,12 @@ class ProxyDropTests(unittest.TestCase):
             (sidecars / "p1.json").write_text(json.dumps({"dropped": 2, "dropped_full": 2, "pid": 1}))
             (sidecars / "folded.json").write_text(json.dumps({"dropped": 1, "dropped_shutdown": 1}))
             (research / "telemetry-status-b.json").write_text(json.dumps({"dropped": 4, "healthy": False}))
-            self.assertEqual(7, ide_steps._proxy_dropped(ctx), "a's per-proxy documents (3) + b's shared one (4)")
-            counters = ide_steps._proxy_counters(ctx)
-            self.assertEqual((2, 0, 1), tuple(counters[key] for key in ("dropped_full", "dropped_error", "dropped_shutdown")))
+            losses = ide_steps._proxy_losses(ctx)
+            self.assertEqual(7, losses["dropped"], "a's per-proxy documents (3) + b's shared one (4)")
+            self.assertEqual((2, 0, 1), tuple(losses[key] for key in ("dropped_full", "dropped_error", "dropped_shutdown")))
             (sidecars / "p2.json").write_text("{torn")
             with self.assertRaises(StepFailure):
-                ide_steps._proxy_dropped(ctx)
+                ide_steps._proxy_losses(ctx)
 
 
 class SelectionTests(unittest.TestCase):

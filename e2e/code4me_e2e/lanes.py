@@ -820,9 +820,8 @@ def _ide_step_groups() -> Tuple[IdeStepGroup, ...]:
     return (
         IdeStepGroup("concurrency", ("parallel_chats", "fault_sigkill_upload"), hop=True,
                      repeat=(("parallel_chats", PARALLEL_CHATS_REPEAT),)),
-        # No compaction pause here: the append that crosses the quota compacts while it holds the spool, and a 10 s
-        # pause there is as long as a proxy waits at a chat's end (2 x 5 s): on a slower runner it then gave up on
-        # the chat's last batches.
+        # No compaction pause here: the append that crosses the quota compacts while it holds the spool, and the UI
+        # test kills its chat's proxy after the same 10 s, so that chat's queued batches were counted as dropped.
         IdeStepGroup("spool-quota", ("fault_spool_quota",), hop=True,
                      switches=((SPOOL_MAX_BYTES_ENV, IDE_SPOOL_MAX_BYTES),)),
         IdeStepGroup("spool-compaction", ("fault_sigkill_compaction",), hop=True,
