@@ -51,7 +51,7 @@ class ProxyDropTests(unittest.TestCase):
 class SpoolQuotaStepTests(unittest.TestCase):
     """The quota step passes only on a real outage with journalled events (review of the nightly fix)."""
 
-    def run_step(self, *, refused_after=3.0, journalled=True, dropped=0):
+    def run_step(self, *, refused_after=3.0, emitter="chat", dropped=0, stored=True):
         clock = [0.0]
         rule = SimpleNamespace(applied=0)
         cleared = []
@@ -71,13 +71,15 @@ class SpoolQuotaStepTests(unittest.TestCase):
 
             def chat(*_args):
                 (spool / "spool_quota_exceeded").write_text("{}")
-                if journalled:
+                if emitter:
+                    (spool / "spool.log").write_text(json.dumps({"event_id": event, "emitter_id": emitter}) + "\n")
                     journal.write_text(event + "\n")
+                return {"emitter": "chat"}
 
             fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
             with mock.patch.multiple(ide_steps, _chat=chat, _research_entries=lambda _ctx: [{}], time=fake_time,
                                      _proxy_losses=lambda _ctx: {"dropped": dropped, "dropped_shutdown": dropped},
-                                     _stored=lambda _ctx, _where: [event] if journalled else []), \
+                                     _stored=lambda _ctx, _where: [event] if stored else []), \
                     mock.patch.object(ide_steps.acp, "entry_identity", return_value={}):
                 [result] = ide_steps.run_steps(ctx, ["fault_spool_quota"])
         return result, cleared
@@ -87,18 +89,27 @@ class SpoolQuotaStepTests(unittest.TestCase):
         self.assertEqual("PASS", result.status, result.details)
         self.assertGreaterEqual(cleared[0], 3.0)
 
-    def test_no_refused_upload_or_no_journalled_event_is_a_failure(self):
+    def test_without_a_refused_upload_it_fails(self):
         result, cleared = self.run_step(refused_after=1e9)
         self.assertEqual(("FAIL", []), (result.status, cleared))
         self.assertIn("no telemetry upload was refused", result.details["message"])
-        result, _ = self.run_step(journalled=False)
-        self.assertEqual("FAIL", result.status)
-        self.assertIn("spool journal", result.details["message"])
 
-    def test_a_drop_the_journal_does_not_explain_fails_and_says_how_it_was_lost(self):
+    def test_without_a_journalled_event_of_its_own_chats_it_fails(self):
+        for emitter in (None, "ide:x"):
+            with self.subTest(emitter=emitter):
+                result, _ = self.run_step(emitter=emitter)
+                self.assertEqual("FAIL", result.status)
+                self.assertIn("spool journal", result.details["message"])
+
+    def test_a_dropped_event_fails_and_says_how_it_was_lost(self):
         result, _ = self.run_step(dropped=7)
         self.assertEqual("FAIL", result.status)
         self.assertEqual({"dropped": 7, "dropped_shutdown": 7}, result.details["proxy_losses"])
+
+    def test_a_drop_count_never_excuses_an_event_that_was_not_uploaded(self):
+        for dropped in (0, 1):
+            with self.subTest(dropped=dropped):
+                self.assertEqual("FAIL", self.run_step(dropped=dropped, stored=False)[0].status)
 
 
 class SelectionTests(unittest.TestCase):

@@ -773,12 +773,13 @@ def step_fault_login_expiry(ctx: IdeContext) -> Dict[str, Any]:
 
 def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
     _require_hop(ctx)
-    before = set(_recorded(ctx))
+    _recorded(ctx)
     _require_env(ctx, SPOOL_MAX_BYTES_ENV, "a small spool quota for the sandbox IDE")
     offline = ctx.hop.proxy.add(Rule("offline", path_prefix=BATCHES_PATH))
     managed = acp.entry_identity(ctx.run_path)
+    chats = set()
     for index in range(20):
-        _chat(ctx, managed, _research_entries(ctx)[0], f"Offline chat {index + 1}: say hello.")
+        chats.add(_chat(ctx, managed, _research_entries(ctx)[0], f"Offline chat {index + 1}: say hello.")["emitter"])
         if any(ctx.spool_root().glob("*/spool_quota_exceeded*")):
             break
     over_quota = any(ctx.spool_root().glob("*/spool_quota_exceeded*"))
@@ -789,15 +790,15 @@ def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
         time.sleep(0.5)
     if offline.applied == 0:
         raise StepFailure("no telemetry upload was refused while offline within 60 s")
-    if not set(_recorded(ctx)) - before:
+    journalled = set(_recorded(ctx))
+    if not any(emitter in chats and event_id in journalled
+               for event_id, (emitter, _) in spool_record_ids(ctx.spool_root()).items()):
         raise StepFailure("the offline chats added no event to the spool journal")  # nothing to compare below
     losses = _proxy_losses(ctx)
     ctx.hop.proxy.clear()
-    try:
-        drained = _wait_drained_with_drops(ctx, losses["dropped"])
-    except StepFailure as error:
-        raise StepFailure(error.message, details={**error.details, "proxy_losses": losses})
-    return {"quota_indicator": True, **drained}
+    if losses["dropped"]:  # never journalled, so the drain below cannot see them
+        raise StepFailure("the proxies dropped telemetry", details={"proxy_losses": losses})
+    return {"quota_indicator": True, **_wait_drained(ctx, lambda: _recorded(ctx), timeout=600)}
 
 
 def _proxy_losses(ctx: IdeContext) -> Dict[str, int]:
@@ -817,19 +818,6 @@ def _proxy_losses(ctx: IdeContext) -> Dict[str, int]:
         for key in totals:
             totals[key] += int(status[key] or 0)
     return totals
-
-
-def _wait_drained_with_drops(ctx: IdeContext, dropped: int, timeout: float = 600) -> Dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    result: Dict[str, Any] = {}
-    while time.monotonic() < deadline:
-        ids = _recorded(ctx)
-        quoted = ",".join(f"'{uuid.UUID(item)}'" for item in ids) or "NULL"
-        result = evaluate_exactly_once(ids, _stored(ctx, f"event_id IN ({quoted})"), dropped=dropped)
-        if result["ok"]:
-            return result
-        time.sleep(2)
-    raise StepFailure("dropped events are not exactly the missing ones", details=result)
 
 
 IDE_STEPS: Dict[str, Callable[[IdeContext], Dict[str, Any]]] = {
