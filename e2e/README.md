@@ -213,12 +213,12 @@ python3 -m code4me_e2e readiness --level candidate --evidence <the candidate wor
   refuses to start (exit 2, `dirty_tree`) unless both repositories are clean.
   `--gate` belongs to the candidate lane only. A leg is `PASS`, `FAIL`, `BLOCKED` or
   `NOT_ATTEMPTED`. The IDE-layer steps are the long lanes' last leg, `ide_steps`
-  (`lanes.run_ide_steps`, after a passing `ui` leg): four groups, each on a fresh
+  (`lanes.run_ide_steps`, after a passing `ui` leg): five groups, each on a fresh
   stack in its own sandbox IDE on the lane's IDE version with the plugin's UI-test
-  switches set (spool journal; spool quota and compaction pause for the spool
-  group; the fault hop; a 600 s login for the login-expiry group), destructive steps
-  last: `parallel_chats` twenty times and the SIGKILL during an upload; the spool
-  quota and the SIGKILL during compaction; login expiry; capability expiry. Each
+  switches set (spool journal; the small spool quota for both spool groups, the
+  compaction pause for the SIGKILL one only; the fault hop; a 600 s login for the
+  login-expiry group), destructive steps last: `parallel_chats` twenty times and the SIGKILL during an upload; the spool
+  quota; the SIGKILL during compaction; login expiry; capability expiry. Each
   step is its own claim (`ide_steps.<name>@<version>`, plus
   `ide_steps.parallel_chats_managed`); a BLOCKED step proves nothing but does not
   void the steps that passed. `--ide-steps`/`--ide-repeat` cannot be combined with

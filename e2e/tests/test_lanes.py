@@ -734,21 +734,21 @@ class IdeStepsLegTest(unittest.TestCase):
         before = {name: os.environ.get(name) for name in (ide_steps.SPOOL_JOURNAL_ENV, ide_steps.SPOOL_MAX_BYTES_ENV)}
         result = self.run_leg()
         self.assertEqual(("PASS", ""), (result.status, result.reason))
-        self.assertEqual([["parallel_chats", "fault_sigkill_upload"], ["fault_spool_quota", "fault_sigkill_compaction"],
+        self.assertEqual([["parallel_chats", "fault_sigkill_upload"], ["fault_spool_quota"], ["fault_sigkill_compaction"],
                           ["fault_login_expiry"], ["fault_capability_expiry"]], [call["steps"] for call in self.calls])
-        self.assertEqual([40001, 40002, 0, 0], [call["hop"] for call in self.calls])
-        self.assertEqual([86400, 86400, 600, 86400], [call["login"] for call in self.calls])
+        self.assertEqual([40001, 40002, 40003, 0, 0], [call["hop"] for call in self.calls])
+        self.assertEqual([86400, 86400, 86400, 600, 86400], [call["login"] for call in self.calls])
         self.assertEqual({"2026.3.2"}, {call["ide_version"] for call in self.calls})
         self.assertTrue(all(call["keep_stack"] for call in self.calls))
         self.assertEqual({"parallel_chats": 20}, self.calls[0]["repeat"])
         for call in self.calls:
             self.assertTrue(call["env"][ide_steps.SPOOL_JOURNAL_ENV].endswith("spool-journal.txt"))
-        self.assertEqual((lanes.IDE_SPOOL_MAX_BYTES, lanes.IDE_COMPACTION_PAUSE_MS),
-                         (self.calls[1]["env"][ide_steps.SPOOL_MAX_BYTES_ENV],
-                          self.calls[1]["env"][ide_steps.COMPACTION_PAUSE_ENV]))
+        self.assertEqual([(lanes.IDE_SPOOL_MAX_BYTES, None), (lanes.IDE_SPOOL_MAX_BYTES, lanes.IDE_COMPACTION_PAUSE_MS)],
+                         [(call["env"][ide_steps.SPOOL_MAX_BYTES_ENV], call["env"][ide_steps.COMPACTION_PAUSE_ENV])
+                          for call in self.calls[1:3]], "the quota step's spool is never held by the compaction pause")
         self.assertIsNone(self.calls[0]["env"][ide_steps.SPOOL_MAX_BYTES_ENV], "no quota where no step needs it")
         self.assertEqual(before, {name: os.environ.get(name) for name in before}, "the switches are restored")
-        self.assertEqual([86400, 86400, 600, 86400, 86400], [scenario.stack.auth_token_seconds for scenario in self.downs],
+        self.assertEqual([86400, 86400, 86400, 600, 86400, 86400], [scenario.stack.auth_token_seconds for scenario in self.downs],
                          "a fresh stack before each group (one active enrollment per account), then the leg's own down")
         self.assertEqual(86400, self.scenario.stack.auth_token_seconds, "the lane's scenario is never changed")
         report = json.loads(Path(result.report).read_text())
@@ -777,12 +777,12 @@ class IdeStepsLegTest(unittest.TestCase):
         result = self.run_leg({"raise": "fault_login_expiry", "skip": ("fault_login_expiry",)})
         self.assertEqual("NOT_ATTEMPTED", result.checks["ide:fault_login_expiry"])
         self.assertEqual("PASS", result.checks["ide:fault_capability_expiry"])
-        self.assertEqual(4, len(self.calls))
-        self.assertEqual(86400, self.downs[3].stack.auth_token_seconds, "the next group's stack has the day again")
+        self.assertEqual(5, len(self.calls))
+        self.assertEqual(86400, self.downs[4].stack.auth_token_seconds, "the next group's stack has the day again")
 
     def test_keep_stack_leaves_the_last_stack_up(self):
         self.run_leg(keep_stack=True)
-        self.assertEqual(4, len(self.downs), "only the fresh stack before each group")
+        self.assertEqual(5, len(self.downs), "only the fresh stack before each group")
 
 
 class RegistryTest(unittest.TestCase):

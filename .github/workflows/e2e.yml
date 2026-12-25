@@ -286,7 +286,7 @@ jobs:
     name: ${{ inputs.lane || 'pr' }} lane
     if: ${{ inputs.serverRef || github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
-    # The long lanes end with the IDE-layer steps (four more sandbox IDEs; parallel chats twenty times, a
+    # The long lanes end with the IDE-layer steps (five more sandbox IDEs; parallel chats twenty times, a
     # 10-minute login expiry and a 16-minute capability expiry), so they get most of a hosted job's 6 hours.
     timeout-minutes: ${{ (inputs.lane || 'pr') == 'pr' && 150 || 330 }}
     outputs:
