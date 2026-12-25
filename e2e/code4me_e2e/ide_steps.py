@@ -786,8 +786,18 @@ def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
         raise StepFailure("the spool never reported spool_quota_exceeded")
     dropped = _proxy_dropped(ctx)
     ctx.hop.proxy.clear()
-    drained = _wait_drained_with_drops(ctx, dropped)
+    try:
+        drained = _wait_drained_with_drops(ctx, dropped)
+    except StepFailure as error:
+        raise StepFailure(error.message, details={**error.details, "proxy_counters": _proxy_counters(ctx)})
     return {"quota_indicator": True, **drained}
+
+
+def _proxy_counters(ctx: IdeContext) -> Dict[str, int]:
+    """How the proxies lost, spilled or delivered their batches (summed): says why a drop was counted."""
+    statuses = [proxy_status.read_status(path) for path in proxy_status.status_files(ctx.home / "system")]
+    return {key: sum(int(status[key] or 0) for status in statuses)
+            for key in ("enqueued", "delivered", "spilled", *proxy_status.LOSS)}
 
 
 def _proxy_dropped(ctx: IdeContext) -> int:
