@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from code4me_e2e import ide_steps
 from code4me_e2e.config import load_scenario
@@ -45,6 +46,59 @@ class ProxyDropTests(unittest.TestCase):
             (sidecars / "p2.json").write_text("{torn")
             with self.assertRaises(StepFailure):
                 ide_steps._proxy_losses(ctx)
+
+
+class SpoolQuotaStepTests(unittest.TestCase):
+    """The quota step passes only on a real outage with journalled events (review of the nightly fix)."""
+
+    def run_step(self, *, refused_after=3.0, journalled=True, dropped=0):
+        clock = [0.0]
+        rule = SimpleNamespace(applied=0)
+        cleared = []
+
+        def sleep(seconds):
+            clock[0] += seconds
+            rule.applied = int(clock[0] >= refused_after)
+
+        with tempfile.TemporaryDirectory() as directory:
+            hop = SimpleNamespace(proxy=SimpleNamespace(add=lambda _rule: rule, clear=lambda: cleared.append(clock[0])))
+            journal = Path(directory) / "journal"
+            ctx = _ctx(Path(directory), hop=hop, env={ide_steps.SPOOL_JOURNAL_ENV: str(journal),
+                                                      ide_steps.SPOOL_MAX_BYTES_ENV: "8192"})
+            spool = ctx.spool_root() / "spool-a"
+            spool.mkdir(parents=True)
+            event = "00000000-0000-0000-0000-0000000000aa"
+
+            def chat(*_args):
+                (spool / "spool_quota_exceeded").write_text("{}")
+                if journalled:
+                    journal.write_text(event + "\n")
+
+            fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep)
+            with mock.patch.multiple(ide_steps, _chat=chat, _research_entries=lambda _ctx: [{}], time=fake_time,
+                                     _proxy_losses=lambda _ctx: {"dropped": dropped, "dropped_shutdown": dropped},
+                                     _stored=lambda _ctx, _where: [event] if journalled else []), \
+                    mock.patch.object(ide_steps.acp, "entry_identity", return_value={}):
+                [result] = ide_steps.run_steps(ctx, ["fault_spool_quota"])
+        return result, cleared
+
+    def test_the_outage_ends_only_after_an_upload_was_refused(self):
+        result, cleared = self.run_step()
+        self.assertEqual("PASS", result.status, result.details)
+        self.assertGreaterEqual(cleared[0], 3.0)
+
+    def test_no_refused_upload_or_no_journalled_event_is_a_failure(self):
+        result, cleared = self.run_step(refused_after=1e9)
+        self.assertEqual(("FAIL", []), (result.status, cleared))
+        self.assertIn("no telemetry upload was refused", result.details["message"])
+        result, _ = self.run_step(journalled=False)
+        self.assertEqual("FAIL", result.status)
+        self.assertIn("spool journal", result.details["message"])
+
+    def test_a_drop_the_journal_does_not_explain_fails_and_says_how_it_was_lost(self):
+        result, _ = self.run_step(dropped=7)
+        self.assertEqual("FAIL", result.status)
+        self.assertEqual({"dropped": 7, "dropped_shutdown": 7}, result.details["proxy_losses"])
 
 
 class SelectionTests(unittest.TestCase):

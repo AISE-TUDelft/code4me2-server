@@ -773,7 +773,7 @@ def step_fault_login_expiry(ctx: IdeContext) -> Dict[str, Any]:
 
 def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
     _require_hop(ctx)
-    _recorded(ctx)
+    before = set(_recorded(ctx))
     _require_env(ctx, SPOOL_MAX_BYTES_ENV, "a small spool quota for the sandbox IDE")
     offline = ctx.hop.proxy.add(Rule("offline", path_prefix=BATCHES_PATH))
     managed = acp.entry_identity(ctx.run_path)
@@ -789,6 +789,8 @@ def step_fault_spool_quota(ctx: IdeContext) -> Dict[str, Any]:
         time.sleep(0.5)
     if offline.applied == 0:
         raise StepFailure("no telemetry upload was refused while offline within 60 s")
+    if not set(_recorded(ctx)) - before:
+        raise StepFailure("the offline chats added no event to the spool journal")  # nothing to compare below
     losses = _proxy_losses(ctx)
     ctx.hop.proxy.clear()
     try:
